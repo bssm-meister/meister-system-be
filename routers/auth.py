@@ -1,0 +1,918 @@
+"""
+routers/auth.py - Part A 인증 · 세션 · OTP · 회원가입 엔드포인트 (AUTH-01 ~ AUTH-11).
+"""
+
+from __future__ import annotations
+
+import secrets
+import time
+import uuid
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Body, Depends, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+try:
+    from asyncmy.cursors import DictCursor
+except (ImportError, ModuleNotFoundError):  # pragma: no cover
+    DictCursor = None  # type: ignore
+
+from core.audit import record_audit_log
+from core.authorization import (
+    VALID_TEACHER_POSITIONS,
+    Actor,
+    authenticate_bearer_token,
+    get_current_user,
+    get_current_user_allow_must_change,
+    normalize_role,
+    role_to_code,
+)
+from core.circuit_breaker import StrictRedisWrapper
+from core.config import get_settings
+from core.database import get_db, get_redis
+from core.email import mask_email, send_otp_email, validate_email_format
+from core.exceptions import AppException, ErrorCode
+from core.security import (
+    TokenPurpose,
+    blacklist_token,
+    check_rate_limit,
+    consume_refresh_token_rtr,
+    create_access_token,
+    create_purpose_token,
+    create_refresh_token,
+    decode_token,
+    ensure_password_complexity,
+    get_client_ip,
+    hash_password,
+    revoke_all_user_tokens,
+    store_refresh_token,
+    verify_and_track_otp_attempt,
+    verify_dummy_password,
+    verify_password,
+)
+from schemas.auth import (
+    ChangeEmailRequest,
+    ChangePasswordRequest,
+    ForceChangePasswordRequest,
+    ForgotPasswordRequest,
+    LoginRequest,
+    LogoutRequest,
+    RefreshRequest,
+    RegisterRequest,
+    SendOtpRequest,
+    VerifyOtpRequest,
+)
+from schemas.common import SrFormat, now_kst_iso
+
+auth_router = APIRouter(prefix="/auth", tags=["Part A - Platform & Auth"])
+_optional_bearer = HTTPBearer(auto_error=False)
+
+_LUA_CONSUME_ONCE = """
+local val = redis.call('GET', KEYS[1])
+if not val then
+    return nil
+end
+redis.call('DEL', KEYS[1])
+return val
+"""
+
+
+def _cursor_kwargs() -> Dict[str, Any]:
+    return {"cursor": DictCursor} if DictCursor is not None else {}
+
+
+def _build_profile_dict(actor_or_row: Dict[str, Any]) -> Dict[str, Any]:
+    return dict(actor_or_row)
+
+
+async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, Any]:
+    role_str = normalize_role(user_row["role"])
+    role_code = role_to_code(role_str)
+    profile: Dict[str, Any] = {
+        "uuid": user_row["uuid"],
+        "id": user_row["id"],
+        "name": user_row["id"],
+        "email": user_row.get("email"),
+        "role": role_str,
+        "role_code": role_code,
+        "must_change_password": bool(user_row.get("must_change_password")),
+    }
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        if role_str == "student":
+            await cur.execute(
+                """
+                SELECT student_id, name, email
+                FROM students
+                WHERE uuid = %s AND COALESCE(is_deleted, FALSE) = FALSE
+                LIMIT 1
+                """,
+                (user_row["uuid"],),
+            )
+            st = await cur.fetchone()
+            if st:
+                profile["student_id"] = st["student_id"]
+                profile["name"] = st["name"]
+                if not profile["email"]:
+                    profile["email"] = st.get("email")
+                await cur.execute(
+                    """
+                    SELECT sar.grade, sar.class AS class_no, sar.number
+                    FROM student_academic_records sar
+                    JOIN academic_years ay ON sar.year_id = ay.year_id
+                    WHERE sar.student_id = %s
+                    ORDER BY ay.is_activated DESC, ay.year DESC
+                    LIMIT 1
+                    """,
+                    (st["student_id"],),
+                )
+                rec = await cur.fetchone()
+                if rec:
+                    profile["grade"] = rec.get("grade")
+                    profile["class_no"] = rec.get("class_no")
+                    profile["number"] = rec.get("number")
+        else:
+            await cur.execute(
+                """
+                SELECT teachers_id, name, position, grade, class AS class_no, email
+                FROM teachers
+                WHERE uuid = %s AND COALESCE(is_deleted, FALSE) = FALSE
+                LIMIT 1
+                """,
+                (user_row["uuid"],),
+            )
+            tc = await cur.fetchone()
+            if tc:
+                t_id = tc["teachers_id"]
+                profile["teacher_id"] = t_id
+                profile["name"] = tc["name"]
+                if not profile["email"]:
+                    profile["email"] = tc.get("email")
+
+                position = (tc.get("position") or "일반교사").strip()
+                t_grade = tc.get("grade")
+                t_class = tc.get("class_no")
+
+                await cur.execute(
+                    """
+                    SELECT tya.position, tya.grade, tya.class AS class_no
+                    FROM teacher_yearly_assignments tya
+                    JOIN academic_years ay ON tya.year_id = ay.year_id
+                    WHERE tya.teacher_id = %s AND tya.is_active = TRUE AND ay.status = 'ACTIVE'
+                    LIMIT 1
+                    """,
+                    (t_id,),
+                )
+                tya = await cur.fetchone()
+                if tya:
+                    position = (tya.get("position") or position).strip()
+                    t_grade = tya.get("grade")
+                    t_class = tya.get("class_no")
+
+                if position not in VALID_TEACHER_POSITIONS:
+                    position = "일반교사"
+
+                await cur.execute(
+                    "SELECT permission_code FROM teacher_delegated_permissions WHERE teacher_id = %s",
+                    (t_id,),
+                )
+                perms = await cur.fetchall() or []
+                profile["position"] = position
+                profile["delegated_permissions"] = [
+                    p["permission_code"] for p in perms if p.get("permission_code")
+                ]
+                profile["grade"] = t_grade
+                profile["class_no"] = t_class
+
+    return profile
+
+
+@auth_router.post("/login")
+async def login(
+    req: LoginRequest,
+    request: Request,
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-01] 사용자 로그인 (IP Rate Limit, DUMMY_HASH 타이밍 방어, Access+Refresh 발급)."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:login:{client_ip}", limit=20, window_seconds=60)
+
+    identifier = req.username.strip()
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            """
+            SELECT uuid, id, password, email, role, must_change_password, is_deleted
+            FROM users
+            WHERE (id = %s OR email = %s)
+            LIMIT 1
+            """,
+            (identifier, identifier),
+        )
+        u_row = await cur.fetchone()
+
+    if not u_row or bool(u_row.get("is_deleted")):
+        await verify_dummy_password(req.password)
+        raise AppException(ErrorCode.UNAUTHORIZED, "아이디 또는 비밀번호가 일치하지 않습니다.")
+
+    valid = await verify_password(req.password, u_row.get("password"))
+    if not valid:
+        await record_audit_log(
+            conn,
+            actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": normalize_role(u_row["role"])},
+            action_type="LOGIN_FAILED",
+            target_type="users",
+            target_id=u_row["uuid"],
+            ip_address=client_ip,
+        )
+        raise AppException(ErrorCode.UNAUTHORIZED, "아이디 또는 비밀번호가 일치하지 않습니다.")
+
+    role_str = normalize_role(u_row["role"])
+    cfg = get_settings()
+    access_jti = str(uuid.uuid4())
+    refresh_jti = str(uuid.uuid4())
+
+    access_token = create_access_token(
+        u_row["uuid"],
+        login_id=u_row["id"],
+        role=role_str,
+        jti=access_jti,
+    )
+    refresh_token = create_refresh_token(u_row["uuid"], jti=refresh_jti)
+    await store_refresh_token(redis, u_row["uuid"], refresh_jti)
+
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            "UPDATE users SET last_login_at = NOW() WHERE uuid = %s",
+            (u_row["uuid"],),
+        )
+
+    user_profile = await _load_login_profile(conn, u_row)
+    await record_audit_log(
+        conn,
+        actor=user_profile,
+        action_type="LOGIN",
+        target_type="users",
+        target_id=u_row["uuid"],
+        target_name=user_profile.get("name"),
+        ip_address=client_ip,
+    )
+
+    return SrFormat.ok(
+        data={
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_type": "Bearer",
+            "expires_in": cfg.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            "user": user_profile,
+        },
+        message="로그인되었습니다.",
+        metadata={"server_time": now_kst_iso()},
+    ).model_dump()
+
+
+@auth_router.post("/refresh")
+async def refresh_session(
+    req: RefreshRequest,
+    request: Request,
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-02] Refresh Token Rotation(RTR) 원자적 소비 및 재발급."""
+    payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
+    user_uuid = str(payload["sub"])
+    old_jti = str(payload["jti"])
+    token_iat = float(payload["iat"])
+
+    await consume_refresh_token_rtr(redis, user_uuid, old_jti, token_iat=token_iat)
+
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            """
+            SELECT uuid, id, role, is_deleted
+            FROM users
+            WHERE uuid = %s AND is_deleted = FALSE
+            LIMIT 1
+            """,
+            (user_uuid,),
+        )
+        u_row = await cur.fetchone()
+
+    if not u_row:
+        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 사용자 계정입니다.")
+
+    role_str = normalize_role(u_row["role"])
+    cfg = get_settings()
+    new_access_token = create_access_token(user_uuid, login_id=u_row["id"], role=role_str)
+    new_refresh_jti = str(uuid.uuid4())
+    new_refresh_token = create_refresh_token(user_uuid, jti=new_refresh_jti)
+    await store_refresh_token(redis, user_uuid, new_refresh_jti)
+
+    await record_audit_log(
+        conn,
+        actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
+        action_type="TOKEN_REFRESH",
+        target_type="users",
+        target_id=user_uuid,
+        ip_address=get_client_ip(request),
+    )
+
+    return SrFormat.ok(
+        data={
+            "access_token": new_access_token,
+            "refresh_token": new_refresh_token,
+            "token_type": "Bearer",
+            "expires_in": cfg.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        },
+        message="토큰이 갱신되었습니다.",
+    ).model_dump()
+
+
+@auth_router.post("/logout")
+async def logout(
+    request: Request,
+    req: Optional[LogoutRequest] = Body(default=None),
+    actor: Actor = Depends(get_current_user_allow_must_change),
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-03] Access Token JTI 블랙리스트 등록 및 세션 로그아웃."""
+    remaining_ttl = max(1, int(actor.exp - time.time()))
+    await blacklist_token(redis, actor.jti, remaining_ttl)
+
+    if req and req.refresh_token:
+        try:
+            r_payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
+            if str(r_payload.get("sub")) == actor.uuid:
+                await redis.delete(f"refresh_token:{actor.uuid}:{r_payload['jti']}")
+        except AppException:
+            pass
+    else:
+        refresh_keys: list[str] = []
+        async for raw_key in redis.scan_iter(match=f"refresh_token:{actor.uuid}:*"):
+            key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+            refresh_keys.append(key_str)
+        if refresh_keys:
+            await redis.delete(*refresh_keys)
+
+    await record_audit_log(
+        conn,
+        actor=actor,
+        action_type="LOGOUT",
+        target_type="users",
+        target_id=actor.uuid,
+        target_name=actor.name,
+        ip_address=get_client_ip(request),
+    )
+    return SrFormat.ok(data=None, message="성공적으로 로그아웃되었습니다.").model_dump()
+
+
+@auth_router.get("/me")
+async def get_me(
+    actor: Actor = Depends(get_current_user_allow_must_change),
+) -> Dict[str, Any]:
+    """[AUTH-04] 현재 로그인 사용자 프로필 조회 (must_change_password=TRUE에서도 접근 가능)."""
+    data: Dict[str, Any] = {
+        "uuid": actor.uuid,
+        "id": actor.id,
+        "name": actor.name,
+        "email": actor.email,
+        "role": actor.role,
+        "role_code": actor.role_code,
+        "must_change_password": actor.must_change_password,
+    }
+    if actor.role == "student":
+        data.update(
+            {
+                "student_id": actor.student_id,
+                "student_uid": actor.student_uid,
+                "grade": actor.grade,
+                "class_no": actor.class_no,
+                "number": actor.number,
+            }
+        )
+    else:
+        data.update(
+            {
+                "teacher_id": actor.teachers_id,
+                "position": actor.position,
+                "delegated_permissions": list(actor.delegated_permissions),
+                "grade": actor.grade,
+                "class_no": actor.class_no,
+            }
+        )
+    return SrFormat.ok(data=data, message="사용자 프로필을 조회했습니다.").model_dump()
+
+
+@auth_router.post("/send-otp")
+async def send_otp(
+    req: SendOtpRequest,
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-05] 이메일 OTP 6자리 인증번호 발송 (60초 쿨다운, IP 10회/분)."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:otp:{client_ip}", limit=10, window_seconds=60)
+
+    email = req.email.strip().lower()
+    if not validate_email_format(email):
+        raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
+
+    user_name = "사용자"
+    if req.purpose == "email_change":
+        if not credentials or not credentials.credentials:
+            raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
+        actor = await authenticate_bearer_token(
+            token=credentials.credentials,
+            conn=conn,
+            redis=redis,
+            request=request,
+            allow_must_change=False,
+        )
+        user_name = actor.name
+    elif req.purpose == "forgot_password":
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                "SELECT uuid, id FROM users WHERE email = %s AND is_deleted = FALSE LIMIT 1",
+                (email,),
+            )
+            u_row = await cur.fetchone()
+        if not u_row:
+            raise AppException(ErrorCode.USER_NOT_FOUND, "등록되지 않은 이메일입니다.")
+        user_name = u_row["id"]
+
+    cooldown_key = f"otp_cooldown:{email}"
+    if await redis.get(cooldown_key):
+        raise AppException(ErrorCode.EMAIL_COOLDOWN_ACTIVE)
+
+    otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    otp_key = f"otp:{req.purpose}:{email}"
+    attempts_key = f"otp_attempts:{req.purpose}:{email}"
+
+    await redis.setex(otp_key, 300, otp_code)
+    await redis.delete(attempts_key)
+    await redis.setex(cooldown_key, 60, "1")
+    await send_otp_email(email, otp_code, user_name=user_name)
+
+    return SrFormat.ok(
+        data={"cooldown_seconds": 60, "expires_in": 300, "masked_email": mask_email(email)},
+        message="인증번호가 이메일로 발송되었습니다. (유효시간: 5분)",
+    ).model_dump()
+
+
+@auth_router.post("/verify-otp")
+async def verify_otp_code(
+    req: VerifyOtpRequest,
+    request: Request,
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-06] 이메일 OTP 검증 (최대 5회 제한) 및 10분 1회성 토큰 발급."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:otp_verify:{client_ip}", limit=10, window_seconds=60)
+
+    email = req.email.strip().lower()
+    otp_key = f"otp:{req.purpose}:{email}"
+    attempts_key = f"otp_attempts:{req.purpose}:{email}"
+
+    await verify_and_track_otp_attempt(redis, otp_key, attempts_key, req.code, max_attempts=5)
+
+    purpose_map = {
+        "forgot_password": TokenPurpose.RESET_PASSWORD,
+        "email_change": TokenPurpose.EMAIL_CHANGE,
+        "register": TokenPurpose.REGISTER,
+    }
+    token_purpose = purpose_map[req.purpose]
+
+    subject_uuid = email
+    if req.purpose == "forgot_password":
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                "SELECT uuid FROM users WHERE email = %s AND is_deleted = FALSE LIMIT 1",
+                (email,),
+            )
+            u_row = await cur.fetchone()
+        if not u_row:
+            raise AppException(ErrorCode.USER_NOT_FOUND, "등록되지 않은 이메일입니다.")
+        subject_uuid = str(u_row["uuid"])
+
+    token_jti = str(uuid.uuid4())
+    cfg = get_settings()
+    ttl_seconds = cfg.PURPOSE_TOKEN_EXPIRE_MINUTES * 60
+    purpose_token = create_purpose_token(
+        subject_uuid,
+        token_purpose,
+        jti=token_jti,
+        extra_claims={"email": email},
+    )
+    await redis.setex(f"one_time_token:{token_purpose.value}:{token_jti}", ttl_seconds, email)
+
+    return SrFormat.ok(
+        data={
+            "verified": True,
+            "reset_token": purpose_token,
+            "expires_in": ttl_seconds,
+        },
+        message="인증번호가 확인되었습니다.",
+    ).model_dump()
+
+
+@auth_router.post("/forgot-password")
+async def forgot_password(
+    req: ForgotPasswordRequest,
+    request: Request,
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-07] 1회성 reset_token 기반 비밀번호 재설정 및 전체 세션 무효화."""
+    email = req.email.strip().lower()
+    payload = decode_token(req.reset_token, TokenPurpose.RESET_PASSWORD)
+    token_email = str(payload.get("email") or "").strip().lower()
+    if token_email != email:
+        raise AppException(ErrorCode.UNAUTHORIZED, "재설정 토큰과 이메일 정보가 일치하지 않습니다.")
+
+    ensure_password_complexity(req.new_password)
+
+    consumed = await redis.eval(
+        _LUA_CONSUME_ONCE,
+        1,
+        f"one_time_token:{TokenPurpose.RESET_PASSWORD.value}:{payload['jti']}",
+    )
+    if not consumed:
+        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 재설정 토큰입니다.")
+
+    new_hash = await hash_password(req.new_password)
+    user_uuid = str(payload["sub"])
+
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            """
+            UPDATE users
+            SET password = %s,
+                must_change_password = FALSE,
+                password_changed_at = NOW()
+            WHERE uuid = %s AND email = %s AND is_deleted = FALSE
+            """,
+            (new_hash, user_uuid, email),
+        )
+        if getattr(cur, "rowcount", 0) == 0:
+            raise AppException(ErrorCode.USER_NOT_FOUND, "대상 사용자를 찾을 수 없습니다.")
+
+    await revoke_all_user_tokens(redis, user_uuid)
+    await record_audit_log(
+        conn,
+        actor={"uuid": user_uuid, "role": "system"},
+        action_type="PASSWORD_RESET_SELF",
+        target_type="users",
+        target_id=user_uuid,
+        ip_address=get_client_ip(request),
+    )
+
+    return SrFormat.ok(
+        data=None,
+        message="비밀번호가 재설정되었습니다. 새 비밀번호로 로그인해주세요.",
+    ).model_dump()
+
+
+@auth_router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register_with_invitation(
+    req: RegisterRequest,
+    request: Request,
+    conn: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """[AUTH-08] 초대 코드 기반 회원가입 (Bug 9 해소: 단일 MySQL 트랜잭션 원자 보장)."""
+    ensure_password_complexity(req.password)
+    email = req.email.strip().lower()
+    if not validate_email_format(email):
+        raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
+
+    login_id = req.id.strip()
+    inv_code = req.invitation_code.strip().upper()
+    pw_hash = await hash_password(req.password)
+    new_uuid = str(uuid.uuid4())
+
+    await conn.autocommit(False)
+    try:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                """
+                SELECT invitation_id, code, role, target_year, max_uses, used_count, is_used,
+                       expires_at, revoked_at,
+                       (expires_at <= NOW()) AS is_expired
+                FROM invitations
+                WHERE code = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (inv_code,),
+            )
+            inv = await cur.fetchone()
+            if (
+                not inv
+                or bool(inv.get("is_used"))
+                or bool(inv.get("is_expired"))
+                or inv.get("revoked_at") is not None
+                or int(inv.get("used_count", 0)) >= int(inv.get("max_uses", 1))
+            ):
+                raise AppException(ErrorCode.NOT_FOUND, "유효하지 않거나 만료된 초대 코드입니다.")
+
+            await cur.execute(
+                "SELECT uuid FROM users WHERE id = %s OR email = %s LIMIT 1",
+                (login_id, email),
+            )
+            if await cur.fetchone():
+                raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
+
+            next_used = int(inv.get("used_count", 0)) + 1
+            max_uses = int(inv.get("max_uses", 1))
+            await cur.execute(
+                """
+                UPDATE invitations
+                SET used_count = %s,
+                    is_used = %s
+                WHERE invitation_id = %s
+                """,
+                (next_used, next_used >= max_uses, inv["invitation_id"]),
+            )
+
+            role_str = normalize_role(inv["role"])
+            role_code = role_to_code(role_str)
+            target_year = int(inv["target_year"])
+
+            await cur.execute(
+                """
+                INSERT INTO users (uuid, id, password, email, role, must_change_password)
+                VALUES (%s, %s, %s, %s, %s, FALSE)
+                """,
+                (new_uuid, login_id, pw_hash, email, role_code),
+            )
+
+            if role_str == "student":
+                student_uid = (req.student_uid or f"S{target_year}-{new_uuid[:8].upper()}").strip()
+                await cur.execute(
+                    """
+                    INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)
+                    VALUES (%s, %s, %s, %s, %s, 'ENROLLED', FALSE)
+                    """,
+                    (new_uuid, student_uid, target_year, req.name.strip(), email),
+                )
+                student_id = cur.lastrowid
+
+                await cur.execute(
+                    """
+                    SELECT year_id
+                    FROM academic_years
+                    WHERE year = %s OR is_activated = TRUE OR status = 'ACTIVE'
+                    ORDER BY (year = %s) DESC, is_activated DESC
+                    LIMIT 1
+                    """,
+                    (target_year, target_year),
+                )
+                yr_row = await cur.fetchone()
+                if not yr_row:
+                    raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
+
+                await cur.execute(
+                    """
+                    INSERT INTO student_academic_records (student_id, year_id, grade, class, number, record_status)
+                    VALUES (%s, %s, %s, %s, %s, 'ACTIVE')
+                    """,
+                    (
+                        student_id,
+                        yr_row["year_id"],
+                        req.grade or 1,
+                        req.class_no or 1,
+                        req.number or 1,
+                    ),
+                )
+            else:
+                await cur.execute(
+                    """
+                    INSERT INTO teachers (uuid, name, position, grade, class, email, is_deleted)
+                    VALUES (%s, %s, '일반교사', NULL, NULL, %s, FALSE)
+                    """,
+                    (new_uuid, req.name.strip(), email),
+                )
+
+        await conn.commit()
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        try:
+            await conn.autocommit(True)
+        except Exception:
+            pass
+
+    await record_audit_log(
+        conn,
+        actor={"uuid": new_uuid, "id": login_id, "name": req.name.strip(), "role": role_str},
+        action_type="REGISTER",
+        target_type="users",
+        target_id=new_uuid,
+        target_name=req.name.strip(),
+        ip_address=get_client_ip(request),
+    )
+
+    return SrFormat.ok(
+        data={"uuid": new_uuid, "id": login_id, "email": email},
+        message="회원가입이 완료되었습니다. 로그인해주세요.",
+        status_code=201,
+    ).model_dump()
+
+
+@auth_router.patch("/force-change-password")
+async def force_change_password(
+    req: ForceChangePasswordRequest,
+    request: Request,
+    actor: Actor = Depends(get_current_user_allow_must_change),
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-09] must_change_password 강제 변경 완료 및 세션 갱신."""
+    ensure_password_complexity(req.new_password)
+    if req.current_password == req.new_password:
+        raise AppException(ErrorCode.VALIDATION_ERROR, "새 비밀번호는 현재 비밀번호와 달라야 합니다.")
+
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            "SELECT password FROM users WHERE uuid = %s AND is_deleted = FALSE LIMIT 1",
+            (actor.uuid,),
+        )
+        u_row = await cur.fetchone()
+    if not u_row:
+        raise AppException(ErrorCode.USER_NOT_FOUND)
+
+    if not await verify_password(req.current_password, u_row.get("password")):
+        raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+
+    new_hash = await hash_password(req.new_password)
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            """
+            UPDATE users
+            SET password = %s,
+                must_change_password = FALSE,
+                password_changed_at = NOW()
+            WHERE uuid = %s AND is_deleted = FALSE
+            """,
+            (new_hash, actor.uuid),
+        )
+
+    new_access_jti = str(uuid.uuid4())
+    await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti, exempt_jti=new_access_jti)
+    new_access = create_access_token(actor.uuid, login_id=actor.id, role=actor.role, jti=new_access_jti)
+    new_refresh_jti = str(uuid.uuid4())
+    new_refresh = create_refresh_token(actor.uuid, jti=new_refresh_jti)
+    await store_refresh_token(redis, actor.uuid, new_refresh_jti)
+
+    await record_audit_log(
+        conn,
+        actor=actor,
+        action_type="FORCE_CHANGE_PASSWORD",
+        target_type="users",
+        target_id=actor.uuid,
+        target_name=actor.name,
+        ip_address=get_client_ip(request),
+    )
+
+    return SrFormat.ok(
+        data={
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "must_change_password": False,
+        },
+        message="비밀번호가 안전하게 변경되었습니다. 정상 서비스를 이용하실 수 있습니다.",
+    ).model_dump()
+
+
+@auth_router.patch("/email")
+async def change_email(
+    req: ChangeEmailRequest,
+    request: Request,
+    actor: Actor = Depends(get_current_user),
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-10] 내 이메일 변경 (비밀번호 + 1회성 OTP 토큰 검증 후 전역 세션 무효화)."""
+    new_email = req.new_email.strip().lower()
+    if not validate_email_format(new_email):
+        raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
+
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            "SELECT password FROM users WHERE uuid = %s AND is_deleted = FALSE LIMIT 1",
+            (actor.uuid,),
+        )
+        u_row = await cur.fetchone()
+    if not u_row or not await verify_password(req.password, u_row.get("password")):
+        raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+
+    payload = decode_token(req.email_change_token, TokenPurpose.EMAIL_CHANGE)
+    if str(payload.get("email") or "").strip().lower() != new_email:
+        raise AppException(ErrorCode.UNAUTHORIZED, "이메일 인증 토큰이 새 이메일과 일치하지 않습니다.")
+
+    consumed = await redis.eval(
+        _LUA_CONSUME_ONCE,
+        1,
+        f"one_time_token:{TokenPurpose.EMAIL_CHANGE.value}:{payload['jti']}",
+    )
+    if not consumed:
+        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 이메일 인증 토큰입니다.")
+
+    await conn.autocommit(False)
+    try:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                "SELECT uuid FROM users WHERE email = %s AND uuid != %s LIMIT 1",
+                (new_email, actor.uuid),
+            )
+            if await cur.fetchone():
+                raise AppException(ErrorCode.DUPLICATE_LOGIN_ID, "이미 사용 중인 이메일 주소입니다.")
+
+            await cur.execute(
+                "UPDATE users SET email = %s WHERE uuid = %s AND is_deleted = FALSE",
+                (new_email, actor.uuid),
+            )
+            if actor.role == "student":
+                await cur.execute("UPDATE students SET email = %s WHERE uuid = %s", (new_email, actor.uuid))
+            else:
+                await cur.execute("UPDATE teachers SET email = %s WHERE uuid = %s", (new_email, actor.uuid))
+        await conn.commit()
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        try:
+            await conn.autocommit(True)
+        except Exception:
+            pass
+
+    await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
+    await record_audit_log(
+        conn,
+        actor=actor,
+        action_type="EMAIL_CHANGE",
+        target_type="users",
+        target_id=actor.uuid,
+        target_name=actor.name,
+        ip_address=get_client_ip(request),
+        details={"old_email": mask_email(actor.email or ""), "new_email": mask_email(new_email)},
+    )
+
+    return SrFormat.ok(
+        data=None,
+        message="이메일이 변경되었습니다. 모든 기기에서 로그아웃되었으니 다시 로그인해주세요.",
+    ).model_dump()
+
+
+@auth_router.patch("/password")
+async def change_password(
+    req: ChangePasswordRequest,
+    request: Request,
+    actor: Actor = Depends(get_current_user),
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[AUTH-11] 마이페이지 일반 비밀번호 변경 및 전체 기기 세션 무효화."""
+    ensure_password_complexity(req.new_password)
+    if req.current_password == req.new_password:
+        raise AppException(ErrorCode.VALIDATION_ERROR, "새 비밀번호는 현재 비밀번호와 달라야 합니다.")
+
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            "SELECT password FROM users WHERE uuid = %s AND is_deleted = FALSE LIMIT 1",
+            (actor.uuid,),
+        )
+        u_row = await cur.fetchone()
+    if not u_row or not await verify_password(req.current_password, u_row.get("password")):
+        raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+
+    new_hash = await hash_password(req.new_password)
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            """
+            UPDATE users
+            SET password = %s,
+                password_changed_at = NOW()
+            WHERE uuid = %s AND is_deleted = FALSE
+            """,
+            (new_hash, actor.uuid),
+        )
+
+    await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
+    await record_audit_log(
+        conn,
+        actor=actor,
+        action_type="PASSWORD_CHANGE",
+        target_type="users",
+        target_id=actor.uuid,
+        target_name=actor.name,
+        ip_address=get_client_ip(request),
+    )
+
+    return SrFormat.ok(
+        data=None,
+        message="비밀번호가 변경되었습니다. 모든 기기에서 세션이 무효화되었습니다.",
+    ).model_dump()

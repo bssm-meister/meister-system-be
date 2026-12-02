@@ -1,0 +1,99 @@
+"""
+routers/uploads.py - 파일 업로드 및 60초 1회용 다운로드 티켓 스트리밍 서빙 (STOR-01 ~ STOR-03).
+모든 파일 I/O는 `core/storage.py`로 단일 위임합니다 (`BSSM-FILE-005` 준수).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
+from fastapi.responses import StreamingResponse
+
+from core.audit import record_audit_log
+from core.authorization import Actor, authorize_file_ownership, get_current_user
+from core.circuit_breaker import StrictRedisWrapper
+from core.database import get_db, get_redis
+from core.security import consume_download_ticket, create_download_ticket, get_client_ip
+from core.storage import open_download_stream, save_upload_file
+from schemas.auth import UploadTicketRequest
+from schemas.common import SrFormat
+
+uploads_router = APIRouter(prefix="/uploads", tags=["Part A - Platform & Auth"])
+
+
+@uploads_router.post("", status_code=status.HTTP_201_CREATED)
+async def upload_file(
+    request: Request,
+    file: UploadFile = File(..., description="업로드할 파일 (최대 50MB, 19종 확장자 및 매직바이트 검증)"),
+    category: str = Form(default="submissions", description="업로드 도메인 (submissions | volunteer_plans | volunteer_records)"),
+    actor: Actor = Depends(get_current_user),
+    conn: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 검증)."""
+    saved = await save_upload_file(file, category=category)
+
+    await record_audit_log(
+        conn,
+        actor=actor,
+        action_type="FILE_UPLOAD",
+        target_type="uploads",
+        target_id=saved["relative_path"],
+        target_name=saved["original_filename"],
+        ip_address=get_client_ip(request),
+        details={"category": category, "file_size": saved["file_size"]},
+    )
+
+    return SrFormat.ok(
+        data={
+            "file_path": saved["relative_path"],
+            "original_filename": saved["original_filename"],
+            "file_size": saved["file_size"],
+            "content_type": saved["content_type"],
+        },
+        message="파일이 성공적으로 업로드되었습니다.",
+        status_code=201,
+    ).model_dump()
+
+
+@uploads_router.post("/ticket")
+async def issue_upload_ticket(
+    req: UploadTicketRequest,
+    request: Request,
+    actor: Actor = Depends(get_current_user),
+    conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[STOR-02] 파일 소유권 및 학급 스코프 검증 후 60초 일회용 다운로드 티켓 발급."""
+    await authorize_file_ownership(actor, req.file_path, conn, request=request)
+
+    clean_rel = req.file_path.strip().replace("\\", "/").lstrip("/")
+    if clean_rel.startswith("uploads/"):
+        clean_rel = clean_rel[8:]
+
+    ticket = await create_download_ticket(
+        redis,
+        user_uuid=actor.uuid,
+        role=actor.role,
+        file_path=clean_rel,
+        ttl_seconds=60,
+    )
+    return SrFormat.ok(
+        data={
+            "ticket": ticket,
+            "download_url": f"/api/v2/uploads/{clean_rel}?ticket={ticket}",
+            "expires_in": 60,
+        },
+        message="다운로드 티켓이 발급되었습니다. (유효시간: 60초, 1회용)",
+    ).model_dump()
+
+
+@uploads_router.get("/{file_path:path}")
+async def download_with_ticket(
+    file_path: str,
+    ticket: str = Query(..., min_length=1, description="60초 일회용 다운로드 티켓"),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> StreamingResponse:
+    """[STOR-03] Redis Lua 원자적 1회 소비 티켓 검증 후 파일 스트리밍 다운로드."""
+    await consume_download_ticket(redis, ticket, file_path)
+    return open_download_stream(file_path)

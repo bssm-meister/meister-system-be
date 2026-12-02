@@ -1,0 +1,207 @@
+"""
+core/middleware.py - 보안 응답 헤더 미들웨어, CORS 설정 및 전역 예외 핸들러.
+
+- 5종 보안 헤더 강제:
+  1. X-Content-Type-Options: nosniff
+  2. X-Frame-Options: DENY
+  3. Referrer-Policy: no-referrer
+  4. Cache-Control: no-store
+  5. X-Request-ID
+- 전역 예외 핸들러(AppException, RedisUnavailableError, HTTPException,
+  RequestValidationError -> 400 VALIDATION_ERROR, Exception -> 500 INTERNAL_SERVER_ERROR)
+  모두 SrFormat.fail 표준 8필드 응답을 반환하며 원시 예외/트레이스백 노출을 차단합니다.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from core.config import get_settings
+from core.exceptions import (
+    ERROR_DEFAULT_MESSAGES,
+    AppException,
+    ErrorCode,
+    RedisUnavailableError,
+    error_json_response,
+)
+
+logger = logging.getLogger("meister.middleware")
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_\-.]{1,64}$")
+
+
+def _resolve_request_id(raw_value: str | None) -> str:
+    if raw_value:
+        candidate = raw_value.strip()
+        if _SAFE_REQUEST_ID_RE.match(candidate):
+            return candidate
+    return str(uuid.uuid4())
+
+
+def apply_security_headers(headers: Any, request_id: str, is_https: bool = False) -> None:
+    """응답 헤더 맵에 필수 보안 헤더를 주입합니다."""
+    headers["X-Content-Type-Options"] = "nosniff"
+    headers["X-Frame-Options"] = "DENY"
+    headers["Referrer-Policy"] = "no-referrer"
+    headers["Cache-Control"] = "no-store"
+    headers["X-Request-ID"] = request_id
+    headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; object-src 'none';"
+    if is_https:
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+
+class SecurityHeadersMiddleware:
+    """모든 HTTP 응답(예외 응답 포함)에 보안 헤더 및 X-Request-ID를 주입하는 순수 ASGI 미들웨어."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = dict(scope.get("headers") or [])
+        incoming_rid = raw_headers.get(b"x-request-id", b"").decode("latin-1", errors="ignore")
+        request_id = _resolve_request_id(incoming_rid)
+        scope.setdefault("state", {})
+        if isinstance(scope["state"], dict):
+            scope["state"]["request_id"] = request_id
+
+        proto_raw = raw_headers.get(b"x-forwarded-proto", b"").decode("latin-1", errors="ignore")
+        proto_first = proto_raw.split(",")[0].strip().lower() if proto_raw else ""
+        is_https = scope.get("scheme") == "https" or proto_first == "https"
+
+        async def send_with_security_headers(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                from starlette.datastructures import MutableHeaders
+
+                mutable_headers = MutableHeaders(scope=message)
+                apply_security_headers(mutable_headers, request_id=request_id, is_https=is_https)
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+def _extract_request_id(request: Request) -> str:
+    state_rid = getattr(request.state, "request_id", None)
+    if isinstance(state_rid, str) and _SAFE_REQUEST_ID_RE.match(state_rid):
+        return state_rid
+    return _resolve_request_id(request.headers.get("X-Request-ID"))
+
+
+def _is_https_request(request: Request) -> bool:
+    proto_raw = request.headers.get("X-Forwarded-Proto", "")
+    proto_first = proto_raw.split(",")[0].strip().lower() if proto_raw else ""
+    return request.url.scheme == "https" or proto_first == "https"
+
+
+def _with_security_headers(request: Request, response: JSONResponse) -> JSONResponse:
+    apply_security_headers(
+        response.headers,
+        request_id=_extract_request_id(request),
+        is_https=_is_https_request(request),
+    )
+    return response
+
+
+async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+    """AppException을 SrFormat.fail 표준 JSON 응답으로 변환합니다."""
+    resp = error_json_response(
+        status_code=exc.status_code,
+        code=exc.error_code,
+        message=exc.message,
+    )
+    return _with_security_headers(request, resp)
+
+
+async def redis_unavailable_handler(request: Request, exc: RedisUnavailableError) -> JSONResponse:
+    """Redis 장애 또는 서킷 OPEN 시 503 SERVICE_UNAVAILABLE 응답을 반환합니다."""
+    resp = error_json_response(
+        status_code=503,
+        code=ErrorCode.SERVICE_UNAVAILABLE,
+        message=exc.message,
+    )
+    return _with_security_headers(request, resp)
+
+
+async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    """FastAPI HTTPException을 SrFormat.fail 표준 JSON 응답으로 변환합니다."""
+    if isinstance(exc.detail, dict) and "error" in exc.detail and "status" in exc.detail:
+        return _with_security_headers(request, JSONResponse(status_code=exc.status_code, content=exc.detail))
+    detail_msg = exc.detail if isinstance(exc.detail, str) and exc.detail else ERROR_DEFAULT_MESSAGES[ErrorCode.HTTP_ERROR]
+    resp = error_json_response(
+        status_code=exc.status_code,
+        code=ErrorCode.HTTP_ERROR,
+        message=detail_msg,
+    )
+    return _with_security_headers(request, resp)
+
+
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Pydantic/FastAPI 입력 검증 실패를 400 VALIDATION_ERROR SrFormat.fail 응답으로 변환합니다."""
+    errors = exc.errors()
+    if errors:
+        first = errors[0]
+        field = ".".join(str(part) for part in first.get("loc", []) if part != "body")
+        msg = str(first.get("msg", "입력 데이터가 올바르지 않습니다."))
+        message = f"[{field}] {msg}" if field else msg
+    else:
+        message = ERROR_DEFAULT_MESSAGES[ErrorCode.VALIDATION_ERROR]
+    resp = error_json_response(
+        status_code=400,
+        code=ErrorCode.VALIDATION_ERROR,
+        message=message,
+    )
+    return _with_security_headers(request, resp)
+
+
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """미처리 예외의 원시 문자열 및 스택트레이스를 외부에 절대 노출하지 않고 500을 반환합니다."""
+    request_id = _extract_request_id(request)
+    logger.critical(
+        "[UNHANDLED_EXCEPTION] request_id=%s method=%s path=%s exc_type=%s",
+        request_id,
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+        exc_info=True,
+    )
+    resp = error_json_response(
+        status_code=500,
+        code=ErrorCode.INTERNAL_SERVER_ERROR,
+        message=ERROR_DEFAULT_MESSAGES[ErrorCode.INTERNAL_SERVER_ERROR],
+    )
+    return _with_security_headers(request, resp)
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """FastAPI 앱에 V2 전역 예외 핸들러를 일괄 등록합니다."""
+    app.add_exception_handler(RedisUnavailableError, redis_unavailable_handler)
+    app.add_exception_handler(AppException, app_exception_handler)
+    app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    app.add_exception_handler(Exception, unhandled_exception_handler)
+
+
+def register_middlewares(app: FastAPI) -> None:
+    """FastAPI 앱에 CORS 및 보안 헤더 미들웨어를 등록합니다."""
+    cfg = get_settings()
+    origins = list(cfg.CORS_ORIGINS)
+    allow_creds = "*" not in origins
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=allow_creds,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.add_middleware(SecurityHeadersMiddleware)
