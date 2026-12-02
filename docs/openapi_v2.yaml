@@ -1,0 +1,6533 @@
+openapi: 3.0.3
+info:
+  title: 부산소프트웨어마이스터고 역량인증제 V2 백엔드 API (Meister V2 Backend API)
+  version: 2.0.0
+  description: '부산소프트웨어마이스터고등학교(BSSM) 역량인증제 시스템 V2 마스터 API 명세서입니다.
+
+
+    ### 주요 아키텍처 및 도메인 범위:
+
+    - **Part A (Platform & Auth)**: 공통 코어(SrFormat 래퍼, 에러코드 24종), 인증/보안(JWT RTR, must_change_password
+    강제 변경, OTP 쿨다운/횟수제한, RBAC 가드, 학급 격리), 스토리지(50MB/19종, 60s 일회용 티켓, 고아 파일 GC), 통합
+    감사 로그.
+
+    - **Part B (Certification Core)**: 학년도 관리/복제, 공식 5개 영역(10/30/20/20/20), 8종 배점/rule_config,
+    동적 등급(S/A/B) 급간, 단일 인증 집계 엔진(calculator SSOT), 증빙 제출/재제출/이의신청/삭제(낙관적 락 version),
+    공식 4단계 승인 절차(온라인입력→확인평가→인증위 심의→수여), 교사 임의 직접/일괄 등록(즉시 인정) 및 일회용 임시 항목, 관리자/지정교사 Excel 일괄 등록, 교사 대시보드 & 학급 격리 학생 조회,
+    3학년 1학기 월별 평가(3~7월).
+
+    - **Part C (Volunteer & Points)**: 봉사시간 통합 관리(사전계획서→승인→사후확인서, 교사 직접/단체 부여, 1365/NEIS
+    Excel 업로드, 85h 및 평일2h/휴일8h/교내20h 상한 검증, 징계/선도 봉사 분리), 상벌점/그린마일리지(생활규정 자동 점수,
+    교사 부여 및 부여교사 본인 수정·삭제/삭제 시 관리자 이관, 10/20점 단계 알림).
+
+    - **Part D (Admin Ops & AI)**: 진급 마법사(불변 고유키, Preview Dry-Run, 학적변동자 검수, 교사 권한
+    재배정, 졸업생 2년 보관), 명단/초대 관리, NEIS 연동, Excel 동기/SSE 비동기 배치(Task ID, 에러 CSV), 통계 내보내기
+    & 점수 재계산, AI 서비스 6종(5개 영역 맞춤 프롬프트, PII 마스킹).
+
+
+    **기본 Base URL**: `/api/v2`'
+  contact:
+    name: BSSM Meister System Team
+    email: meister@bssm.hs.kr
+servers:
+- url: /api/v2
+  description: Meister V2 Backend API Server
+tags:
+- name: Part A - Platform & Auth
+  description: 공통 인프라, 인증/세션, 강제 비밀번호 변경, 파일 스토리지 및 60초 티켓, 알림, 코드북
+- name: Part B - Certification Core
+  description: 학년도/평가기준 관리, 5대 공식 영역, 증빙 제출 4단계 절차, 교사 대시보드 및 학급 격리, 3학년 1학기 월별 평가
+- name: Part C - Volunteer & Points
+  description: 신규 봉사시간 통합 관리 (사전계획서/확인서, 85시간 상한 검증, 징계/선도 봉사 분리), 학교 생활규정 상벌점 마스터, 벌점
+    10/20점 단계 알림
+- name: Part D - Admin Ops & AI
+  description: 진급 마법사 Step 1~4, 학적 변동자 검수, 졸업생 2년 보관, 비동기 배치 및 SSE 스트림, NEIS 연동, AI
+    서비스 6종
+security:
+- BearerAuth: []
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 'JWT Access Token (240분 유효, Authorization: Bearer <token>)'
+    CookieAuth:
+      type: apiKey
+      in: cookie
+      name: access_token
+      description: HttpOnly JWT access token cookie (SSE 스트림 및 브라우저 다운로드 연동용)
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      description: 페이지 번호 (1부터 시작)
+      required: false
+      schema:
+        type: integer
+        default: 1
+        minimum: 1
+    SizeParam:
+      name: size
+      in: query
+      description: 페이지 당 항목 수 (최대 100)
+      required: false
+      schema:
+        type: integer
+        default: 20
+        minimum: 1
+        maximum: 100
+    YearParam:
+      name: year
+      in: query
+      description: 학년도 (미지정 시 현재 활성 학년도)
+      required: false
+      schema:
+        type: integer
+        example: 2026
+    GradeParam:
+      name: grade
+      in: query
+      description: 학년 (1, 2, 3)
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 3
+        example: 2
+    ClassNoParam:
+      name: class_no
+      in: query
+      description: 학급 번호 (1, 2, 3, 4)
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 4
+        example: 1
+    StudentIdPath:
+      name: student_id
+      in: path
+      description: 학생 고유 ID
+      required: true
+      schema:
+        type: integer
+        example: 101
+    SubmissionIdPath:
+      name: submission_id
+      in: path
+      description: 제출물 고유 ID
+      required: true
+      schema:
+        type: integer
+        example: 501
+    PlanIdPath:
+      name: plan_id
+      in: path
+      description: 봉사활동 사전 계획서 고유 ID
+      required: true
+      schema:
+        type: integer
+        example: 201
+    RecordIdPath:
+      name: record_id
+      in: path
+      description: 봉사활동 실적 원장 고유 ID
+      required: true
+      schema:
+        type: integer
+        example: 301
+    PointIdPath:
+      name: point_id
+      in: path
+      description: 상벌점 고유 ID
+      required: true
+      schema:
+        type: integer
+        example: 401
+    TaskIdPath:
+      name: task_id
+      in: path
+      description: 비동기 배치 작업 UUID
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: c77c6912-9286-446d-865b-906b54edf077
+    UserUuidPath:
+      name: user_uuid
+      in: path
+      description: 사용자 계정 고유 UUID
+      required: true
+      schema:
+        type: string
+        format: uuid
+        example: 550e8400-e29b-41d4-a716-446655440000
+  responses:
+    BadRequest:
+      description: 잘못된 요청 파라미터 또는 유효성 검증 실패 (VALIDATION_ERROR, INVALID_SCORE, INVALID_POINT_SIGN
+        등)
+      content:
+        application/json:
+          schema: &id001
+            $ref: '#/components/schemas/SrFormatError'
+    Unauthorized:
+      description: 인증 토큰 누락, 만료, 서명 위조 또는 Redis 블랙리스트 등록 토큰 (UNAUTHORIZED, INVALID_DOWNLOAD_TICKET)
+      content:
+        application/json:
+          schema: *id001
+    Forbidden:
+      description: 리소스 접근 권한 부족 또는 타 학생 리소스 IDOR 접근 차단 (FORBIDDEN, FORBIDDEN_EVALUATOR)
+      content:
+        application/json:
+          schema: *id001
+    MustChangePassword:
+      description: 최초 로그인 또는 관리자 초기화 계정으로 비밀번호 강제 변경 선행 필요 (MUST_CHANGE_PASSWORD)
+      content:
+        application/json:
+          schema: *id001
+    ForbiddenClassAccess:
+      description: 정담임/부담임 담당 학급 외 타 학급 학생 데이터 접근 및 승인 시도 차단 (FORBIDDEN_CLASS_ACCESS)
+      content:
+        application/json:
+          schema: *id001
+    NotFound:
+      description: 요청한 리소스 미존재 (NOT_FOUND, USER_NOT_FOUND, SUBMISSION_NOT_FOUND 등)
+      content:
+        application/json:
+          schema: *id001
+    Conflict:
+      description: 상태 충돌 또는 중복 데이터 충돌 (CONFLICT, DUPLICATE_LOGIN_ID, EVALUATION_PERIOD_CLOSED
+        등)
+      content:
+        application/json:
+          schema: *id001
+    OptimisticLockConflict:
+      description: 동시성 충돌 - 다른 사용자에 의해 데이터 버전이 변경됨 (OPTIMISTIC_LOCK_CONFLICT)
+      content:
+        application/json:
+          schema: *id001
+    UnprocessableEntity:
+      description: 의미론적 규칙 위반 (UNPROCESSABLE_ENTITY)
+      content:
+        application/json:
+          schema: *id001
+    RateLimitExceeded:
+      description: 요청 빈도 제한 초과 (RATE_LIMIT_EXCEEDED)
+      content:
+        application/json:
+          schema: *id001
+    ServiceUnavailable:
+      description: Redis/DB 장애 또는 서킷 브레이커 OPEN에 따른 안전한 Fail-Closed 요청 차단 (SERVICE_UNAVAILABLE)
+      content:
+        application/json:
+          schema: *id001
+  schemas:
+    ErrorDetail:
+      type: object
+      properties:
+        code:
+          type: string
+          example: VALIDATION_ERROR
+          enum: &id002
+          - VALIDATION_ERROR
+          - INVALID_SCORE
+          - INVALID_POINT_SIGN
+          - INVALID_FILE_TYPE
+          - FILE_TOO_LARGE
+          - INACTIVE_YEAR
+          - INVALID_PASSWORD_FORMAT
+          - INVALID_OTP_CODE
+          - OTP_MAX_ATTEMPTS_EXCEEDED
+          - EMAIL_COOLDOWN_ACTIVE
+          - VOLUNTEER_DAILY_LIMIT_EXCEEDED
+          - VOLUNTEER_ASSISTANT_SEMESTER_LIMIT_EXCEEDED
+          - UNAUTHORIZED
+          - INVALID_DOWNLOAD_TICKET
+          - TOKEN_REVOKED
+          - FORBIDDEN
+          - FORBIDDEN_CLASS_ACCESS
+          - FORBIDDEN_EVALUATOR
+          - TEMPORARY_ITEM_CONSUMED
+          - MUST_CHANGE_PASSWORD
+          - NOT_FOUND
+          - CONFLICT
+          - DUPLICATE_LOGIN_ID
+          - RATE_LIMIT_EXCEEDED
+          - SERVICE_UNAVAILABLE
+        message:
+          type: string
+          example: 요청 데이터가 올바르지 않습니다.
+      required:
+      - code
+      - message
+    PaginationMeta:
+      type: object
+      nullable: true
+      properties:
+        page:
+          type: integer
+          example: 1
+        size:
+          type: integer
+          example: 20
+        total_elements:
+          type: integer
+          example: 85
+        total_pages:
+          type: integer
+          example: 5
+        has_next:
+          type: boolean
+          example: true
+        has_prev:
+          type: boolean
+          example: false
+        server_time:
+          type: string
+          format: date-time
+          example: '2026-11-16T13:30:00Z'
+    SrFormatSuccess:
+      type: object
+      properties:
+        status:
+          type: integer
+          example: 200
+        code:
+          type: string
+          example: SUCCESS
+        message:
+          type: string
+          example: 요청이 성공적으로 처리되었습니다.
+        data:
+          type: object
+          nullable: true
+        metadata:
+          $ref: '#/components/schemas/PaginationMeta'
+        status_code:
+          type: integer
+          example: 200
+        success:
+          type: boolean
+          example: true
+        error:
+          type: object
+          nullable: true
+          example: null
+      required:
+      - status
+      - code
+      - message
+      - status_code
+      - success
+    SrFormatError:
+      type: object
+      properties:
+        status:
+          type: integer
+          example: 400
+        code:
+          type: string
+          example: VALIDATION_ERROR
+          enum: *id002
+        message:
+          type: string
+          example: 유효성 검증에 실패했습니다.
+        data:
+          type: object
+          nullable: true
+          example: null
+        metadata:
+          type: object
+          nullable: true
+          example: null
+        status_code:
+          type: integer
+          example: 400
+        success:
+          type: boolean
+          example: false
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+      required:
+      - status
+      - code
+      - message
+      - status_code
+      - success
+      - error
+    UserProfile:
+      type: object
+      properties:
+        uuid:
+          type: string
+          format: uuid
+          example: 550e8400-e29b-41d4-a716-446655440000
+        id:
+          type: string
+          example: student01
+        name:
+          type: string
+          example: 홍길동
+        email:
+          type: string
+          format: email
+          example: student01@bssm.hs.kr
+        role:
+          type: string
+          enum:
+          - student
+          - teacher
+          - admin
+          example: student
+        role_code:
+          type: integer
+          enum:
+          - 0
+          - 1
+          - 2
+          example: 0
+        must_change_password:
+          type: boolean
+          example: false
+        grade:
+          type: integer
+          nullable: true
+          example: 2
+        class_no:
+          type: integer
+          nullable: true
+          example: 1
+        number:
+          type: integer
+          nullable: true
+          example: 5
+        position:
+          type: string
+          enum:
+          - 정담임
+          - 부담임
+          - 일반교사
+          nullable: true
+          example: 정담임
+        delegated_permissions:
+          type: array
+          items:
+            type: string
+            enum:
+            - EXCEL_UPLOAD
+            - BATCH_CONFIRM
+            - COMMITTEE_DELIBERATE
+          nullable: true
+          example:
+          - BATCH_CONFIRM
+      required:
+      - uuid
+      - id
+      - name
+      - email
+      - role
+      - role_code
+      - must_change_password
+    AuthTokens:
+      type: object
+      properties:
+        access_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIs...
+        refresh_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIs...
+        token_type:
+          type: string
+          example: Bearer
+        expires_in:
+          type: integer
+          example: 14400
+        user:
+          $ref: '#/components/schemas/UserProfile'
+      required:
+      - access_token
+      - refresh_token
+      - token_type
+      - expires_in
+      - user
+    LoginRequest:
+      type: object
+      properties:
+        username:
+          type: string
+          example: student01@bssm.hs.kr
+        password:
+          type: string
+          format: password
+          example: Password123!
+      required:
+      - username
+      - password
+    RefreshRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIs...
+      required:
+      - refresh_token
+    SendOtpRequest:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+          example: student01@bssm.hs.kr
+        purpose:
+          type: string
+          enum:
+          - forgot_password
+          - register
+          - email_change
+          example: forgot_password
+      required:
+      - email
+      - purpose
+    VerifyOtpRequest:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+          example: student01@bssm.hs.kr
+        code:
+          type: string
+          minLength: 6
+          maxLength: 6
+          example: '582914'
+        purpose:
+          type: string
+          enum:
+          - forgot_password
+          - register
+          - email_change
+          example: forgot_password
+      required:
+      - email
+      - code
+      - purpose
+    OtpVerifyResult:
+      type: object
+      properties:
+        verified:
+          type: boolean
+          example: true
+        reset_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIs...
+        expires_in:
+          type: integer
+          example: 600
+      required:
+      - verified
+    ForgotPasswordRequest:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+          example: student01@bssm.hs.kr
+        reset_token:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIs...
+        new_password:
+          type: string
+          format: password
+          example: NewPassword123!
+      required:
+      - email
+      - reset_token
+      - new_password
+    RegisterRequest:
+      type: object
+      properties:
+        invitation_code:
+          type: string
+          example: INV-2026-BSSM-STUDENT-A1B2
+        id:
+          type: string
+          example: newstudent01
+        password:
+          type: string
+          format: password
+          example: Password123!
+        name:
+          type: string
+          example: 이학생
+        email:
+          type: string
+          format: email
+          example: newstudent01@bssm.hs.kr
+        register_token:
+          type: string
+          example: eyJhbGciOi...
+      required:
+      - invitation_code
+      - id
+      - password
+      - name
+      - email
+      - register_token
+    ForceChangePasswordRequest:
+      type: object
+      properties:
+        current_password:
+          type: string
+          format: password
+          example: InitialTempPassword123!
+        new_password:
+          type: string
+          format: password
+          example: MyNewPassword2026!
+      required:
+      - current_password
+      - new_password
+    UpdateEmailRequest:
+      type: object
+      properties:
+        new_email:
+          type: string
+          format: email
+          example: updated@bssm.hs.kr
+        password:
+          type: string
+          format: password
+          example: CurrentPassword123!
+        email_change_token:
+          type: string
+          example: eyJhbGciOi...
+      required:
+      - new_email
+      - password
+      - email_change_token
+    UpdatePasswordRequest:
+      type: object
+      properties:
+        current_password:
+          type: string
+          format: password
+          example: OldPassword123!
+        new_password:
+          type: string
+          format: password
+          example: NewSecretPassword123!
+      required:
+      - current_password
+      - new_password
+    AdminResetPasswordResponse:
+      type: object
+      properties:
+        user_uuid:
+          type: string
+          format: uuid
+          example: 550e8400-e29b-41d4-a716-446655440000
+        login_id:
+          type: string
+          example: student01
+        temp_password:
+          type: string
+          example: Tmp_8f3A!9k2
+        must_change_password:
+          type: boolean
+          example: true
+      required:
+      - user_uuid
+      - login_id
+      - temp_password
+      - must_change_password
+    DownloadTicketResponse:
+      type: object
+      properties:
+        ticket:
+          type: string
+          example: d7a8e2f9c4b14d2e8f1a9b2c3d4e5f6a
+        downloadUrl:
+          type: string
+          example: /uploads/submissions/2026/04/evidence.pdf?ticket=d7a8e2f9c4b14d2e8f1a9b2c3d4e5f6a
+        expiresIn:
+          type: integer
+          example: 60
+      required:
+      - ticket
+      - downloadUrl
+      - expiresIn
+    CodebookResponse:
+      type: object
+      properties:
+        academic_years:
+          type: array
+          items:
+            type: integer
+        grades:
+          type: array
+          items:
+            type: integer
+        classes:
+          type: array
+          items:
+            type: integer
+        positions:
+          type: array
+          items:
+            type: string
+          example:
+          - 정담임
+          - 부담임
+          - 일반교사
+        delegated_permissions:
+          type: array
+          items:
+            type: string
+          example:
+          - EXCEL_UPLOAD
+          - BATCH_CONFIRM
+          - COMMITTEE_DELIBERATE
+        merit_categories:
+          type: array
+          items:
+            type: string
+        criteria_areas:
+          type: array
+          items:
+            type: string
+    NotificationItem:
+      type: object
+      properties:
+        notification_id:
+          type: integer
+          example: 105
+        user_uuid:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - DEMERIT_THRESHOLD
+          - SUBMISSION_REVIEWED
+          - VOLUNTEER_REVIEWED
+          - APPEAL_RESULT
+          - BATCH_COMPLETED
+        title:
+          type: string
+          example: 누적 벌점 10점 도달 경고
+        message:
+          type: string
+          example: 학생(홍길동)의 누적 벌점이 10점에 도달하여 지도상담이 필요합니다.
+        is_read:
+          type: boolean
+          example: false
+        metadata:
+          type: object
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - notification_id
+      - type
+      - title
+      - message
+      - is_read
+      - created_at
+    AcademicYear:
+      type: object
+      properties:
+        year:
+          type: integer
+          example: 2026
+        status:
+          type: string
+          enum:
+          - ACTIVE
+          - GRACE_PERIOD
+          - CLOSED
+          example: ACTIVE
+        is_activated:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - year
+      - status
+      - is_activated
+    CertificationArea:
+      type: object
+      properties:
+        area_id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: 직업기초능력
+        ratio:
+          type: integer
+          example: 10
+        max_score:
+          type: number
+          example: 90.0
+        grade:
+          type: integer
+          example: 2
+        description:
+          type: string
+          example: 직업기초능력평가 및 관련 기초소양
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvaluationItem'
+      required:
+      - area_id
+      - name
+      - ratio
+      - max_score
+    EvaluationItem:
+      type: object
+      properties:
+        item_id:
+          type: integer
+          example: 101
+        area_id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: 정보처리기능사 취득
+        target_grade:
+          type: integer
+          example: 2
+        max_score:
+          type: number
+          example: 50.0
+        scoring_type:
+          type: integer
+          example: 1
+        requires_evidence:
+          type: boolean
+          example: true
+        rule_config:
+          $ref: '#/components/schemas/RuleConfig'
+        is_temporary:
+          type: boolean
+          default: false
+          example: false
+        created_by_teacher_id:
+          type: integer
+          nullable: true
+        is_consumed:
+          type: boolean
+          default: false
+          example: false
+        is_active:
+          type: boolean
+          example: true
+      required:
+      - item_id
+      - area_id
+      - name
+      - max_score
+      - scoring_type
+    RuleConfig:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+          - FIXED
+          - TIERED_DECAY
+          - COUNT_MULTIPLY
+          - SCORE_BRACKET
+          - LEVEL_BASE
+        rates:
+          type: array
+          items:
+            type: number
+        max_count:
+          type: integer
+        fixed_score:
+          type: number
+        unit_name:
+          type: string
+        brackets:
+          type: array
+          items:
+            type: object
+        base_score:
+          type: number
+    GradeThreshold:
+      type: object
+      properties:
+        area_id:
+          type: integer
+          example: 1
+        area_name:
+          type: string
+          example: 직업기초능력
+        grade:
+          type: integer
+          example: 2
+        s_threshold_pct:
+          type: number
+          example: 90.0
+        a_threshold_pct:
+          type: number
+          example: 80.0
+        b_threshold_pct:
+          type: number
+          example: 70.0
+      required:
+      - area_id
+      - area_name
+      - grade
+      - s_threshold_pct
+      - a_threshold_pct
+      - b_threshold_pct
+    VolunteerConfig:
+      type: object
+      properties:
+        goal_hours:
+          type: number
+          example: 85.0
+        weekday_regular_cap:
+          type: number
+          example: 2.0
+        weekday_special_cap:
+          type: number
+          example: 8.0
+        holiday_cap:
+          type: number
+          example: 8.0
+        assistant_semester_cap:
+          type: number
+          example: 20.0
+      required:
+      - goal_hours
+      - weekday_regular_cap
+      - weekday_special_cap
+      - holiday_cap
+      - assistant_semester_cap
+    StudentCertificationStatus:
+      type: object
+      properties:
+        year:
+          type: integer
+          example: 2026
+        grade:
+          type: integer
+          example: 2
+        class_no:
+          type: integer
+          example: 1
+        number:
+          type: integer
+          example: 5
+        total_score:
+          type: number
+          example: 750.0
+        max_possible_score:
+          type: number
+          example: 900.0
+        cert_status:
+          type: string
+          example: 달성
+        is_all_s:
+          type: boolean
+          example: false
+        can_print_evaluation:
+          type: boolean
+          example: true
+        unmet_areas:
+          type: array
+          items:
+            type: string
+        pending_count:
+          type: integer
+          example: 2
+        merit_total:
+          type: number
+          example: 8.0
+        demerit_total:
+          type: number
+          example: -2.0
+        net_point_total:
+          type: number
+          example: 6.0
+        volunteer_hours:
+          type: number
+          example: 32.5
+        areas:
+          type: array
+          items:
+            $ref: '#/components/schemas/AreaScoreSummary'
+      required:
+      - year
+      - grade
+      - class_no
+      - total_score
+      - max_possible_score
+      - cert_status
+      - areas
+    AreaScoreSummary:
+      type: object
+      properties:
+        area_id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          example: 직업기초능력
+        ratio:
+          type: integer
+          example: 10
+        score:
+          type: number
+          example: 85.0
+        max_score:
+          type: number
+          example: 90.0
+        grade:
+          type: string
+          enum:
+          - S
+          - A
+          - B
+          - 미달
+          example: S
+        status:
+          type: string
+          example: 달성
+        pending_count:
+          type: integer
+          example: 0
+      required:
+      - area_id
+      - name
+      - ratio
+      - score
+      - max_score
+      - grade
+      - status
+    CumulativeCertification:
+      type: object
+      properties:
+        student_id:
+          type: integer
+          example: 101
+        name:
+          type: string
+          example: 홍길동
+        student_number:
+          type: integer
+          example: 3105
+        target_graduation_year:
+          type: integer
+          example: 2026
+        cumulative_score:
+          type: number
+          example: 780.0
+        graduation_cert_eligible:
+          type: boolean
+          example: true
+        volunteer_requirement:
+          type: object
+          properties:
+            required_hours:
+              type: number
+              example: 85.0
+            completed_hours:
+              type: number
+              example: 88.0
+            is_satisfied:
+              type: boolean
+              example: true
+        demerit_requirement:
+          type: object
+          properties:
+            active_demerits:
+              type: number
+              example: 0.0
+            is_cleared:
+              type: boolean
+              example: true
+        yearly_summary:
+          type: array
+          items:
+            type: object
+            properties:
+              grade:
+                type: integer
+              year:
+                type: integer
+              score:
+                type: number
+              status:
+                type: string
+        area_cumulative:
+          type: array
+          items:
+            type: object
+            properties:
+              area_name:
+                type: string
+              total_score:
+                type: number
+              max_score:
+                type: number
+              grade:
+                type: string
+      required:
+      - student_id
+      - name
+      - cumulative_score
+      - graduation_cert_eligible
+    Submission:
+      type: object
+      properties:
+        submission_id:
+          type: integer
+          example: 501
+        student_id:
+          type: integer
+          example: 101
+        student_name:
+          type: string
+          example: 홍길동
+        student_number:
+          type: integer
+          example: 2105
+        item_id:
+          type: integer
+          example: 101
+        item_name:
+          type: string
+          example: 정보처리기능사 취득
+        area_name:
+          type: string
+          example: 전문기술역량
+        detail:
+          type: string
+          example: 2026년 정기 1회 정보처리기능사 최종 합격
+        activity_date:
+          type: string
+          format: date
+          example: '2026-04-15'
+        file_path:
+          type: string
+          nullable: true
+          example: /uploads/submissions/2026/04/license.pdf
+        original_filename:
+          type: string
+          nullable: true
+          example: 합격확인서.pdf
+        link_url:
+          type: string
+          nullable: true
+          example: https://q-net.or.kr
+        description:
+          type: string
+          example: 필기 및 실기 최종 합격 확인서 첨부
+        status_code:
+          type: integer
+          enum:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          - 6
+          - 7
+          - 8
+          example: 3
+        status_name:
+          type: string
+          example: 인정완료
+        granted_score:
+          type: number
+          nullable: true
+          example: 50.0
+        reviewer_id:
+          type: integer
+          nullable: true
+          example: 11
+        reviewer_name:
+          type: string
+          nullable: true
+          example: 김교사
+        reviewed_at:
+          type: string
+          format: date-time
+          nullable: true
+        teacher_comment:
+          type: string
+          nullable: true
+          example: 자격증 진위 확인 완료
+        appeal_reason:
+          type: string
+          nullable: true
+        appeal_submitted_at:
+          type: string
+          format: date-time
+          nullable: true
+        version:
+          type: integer
+          example: 1
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - submission_id
+      - student_id
+      - item_id
+      - status_code
+      - version
+      - created_at
+    SubmissionLog:
+      type: object
+      properties:
+        log_id:
+          type: integer
+          example: 1
+        submission_id:
+          type: integer
+          example: 501
+        modifier_uuid:
+          type: string
+          format: uuid
+        action_type:
+          type: string
+          example: REVIEW_APPROVE
+        old_status_code:
+          type: integer
+          example: 1
+        new_status_code:
+          type: integer
+          example: 3
+        old_score:
+          type: number
+          nullable: true
+          example: 0.0
+        new_score:
+          type: number
+          nullable: true
+          example: 50.0
+        comment:
+          type: string
+          example: 합격증 확인 승인
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - log_id
+      - submission_id
+      - action_type
+      - new_status_code
+      - created_at
+    VolunteerPlan:
+      type: object
+      properties:
+        plan_id:
+          type: integer
+          example: 201
+        student_id:
+          type: integer
+          example: 101
+        student_name:
+          type: string
+          example: 홍길동
+        student_number:
+          type: integer
+          example: 2105
+        year_id:
+          type: integer
+          example: 2026
+        title:
+          type: string
+          example: 지역 아동센터 코딩 멘토링
+        location_type:
+          type: string
+          enum:
+          - INSCHOOL
+          - OUTSCHOOL
+          example: OUTSCHOOL
+        category:
+          type: string
+          enum:
+          - GENERAL
+          - ASSISTANT
+          - DISCIPLINARY
+          example: GENERAL
+        organization:
+          type: string
+          example: 부산강서구아동복지센터
+        start_date:
+          type: string
+          format: date
+          example: '2026-04-10'
+        end_date:
+          type: string
+          format: date
+          example: '2026-04-10'
+        estimated_hours:
+          type: number
+          example: 4.0
+        is_holiday:
+          type: boolean
+          example: true
+        has_no_classes:
+          type: boolean
+          example: false
+        special_reason:
+          type: string
+          nullable: true
+        plan_content:
+          type: string
+          example: 스크래치 기초 코딩 교육 봉사
+        file_path:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum:
+          - SUBMITTED
+          - APPROVED
+          - REJECTED
+          - CANCELLED
+          example: APPROVED
+        reviewer_id:
+          type: integer
+          nullable: true
+          example: 11
+        reviewer_name:
+          type: string
+          nullable: true
+          example: 김교사
+        reviewed_at:
+          type: string
+          format: date-time
+          nullable: true
+        review_comment:
+          type: string
+          nullable: true
+          example: 계획서 적합 판정 승인
+        version:
+          type: integer
+          example: 1
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - plan_id
+      - student_id
+      - title
+      - location_type
+      - estimated_hours
+      - status
+      - version
+    VolunteerRecord:
+      type: object
+      properties:
+        volunteer_id:
+          type: integer
+          example: 301
+        student_id:
+          type: integer
+          example: 101
+        student_name:
+          type: string
+          example: 홍길동
+        student_number:
+          type: integer
+          example: 2105
+        plan_id:
+          type: integer
+          nullable: true
+          example: 201
+        year_id:
+          type: integer
+          example: 2026
+        semester:
+          type: integer
+          example: 1
+        activity_date:
+          type: string
+          format: date
+          example: '2026-04-10'
+        title:
+          type: string
+          example: 지역 아동센터 코딩 멘토링 봉사
+        location_type:
+          type: string
+          enum:
+          - INSCHOOL
+          - OUTSCHOOL
+          example: OUTSCHOOL
+        category:
+          type: string
+          enum:
+          - GENERAL
+          - ASSISTANT
+          - DISCIPLINARY
+          - OTHER
+          example: GENERAL
+        assistant_type:
+          type: string
+          enum:
+          - MEAL
+          - BROADCAST
+          - LIBRARY
+          - ENV
+          - NONE
+          example: NONE
+        organization:
+          type: string
+          example: 부산강서구아동복지센터
+        input_source:
+          type: string
+          enum:
+          - STUDENT_APPLICATION
+          - TEACHER_DIRECT
+          - TEACHER_BATCH
+          - EXCEL_1365
+          - EXCEL_NEIS
+          example: STUDENT_APPLICATION
+        applied_hours:
+          type: number
+          example: 4.0
+        approved_hours:
+          type: number
+          nullable: true
+          example: 4.0
+        is_holiday:
+          type: boolean
+          example: true
+        has_no_classes:
+          type: boolean
+          example: false
+        special_reason:
+          type: string
+          nullable: true
+        activity_content:
+          type: string
+          example: 아동 15명 대상 프로그래밍 기초 지도
+        file_path:
+          type: string
+          nullable: true
+        confirmation_number:
+          type: string
+          nullable: true
+          example: 1365-2026-0410-0981
+        status:
+          type: string
+          enum:
+          - SUBMITTED
+          - APPROVED
+          - REJECTED
+          - CANCELLED
+          example: APPROVED
+        is_counted_as_volunteer:
+          type: boolean
+          example: true
+        is_disciplinary:
+          type: boolean
+          example: false
+        rejection_reason:
+          type: string
+          nullable: true
+        reviewer_id:
+          type: integer
+          nullable: true
+          example: 11
+        reviewer_name:
+          type: string
+          nullable: true
+          example: 김교사
+        reviewed_at:
+          type: string
+          format: date-time
+          nullable: true
+        version:
+          type: integer
+          example: 1
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - volunteer_id
+      - student_id
+      - activity_date
+      - title
+      - applied_hours
+      - status
+      - is_counted_as_volunteer
+      - version
+    StudentVolunteerStats:
+      type: object
+      properties:
+        cumulative_hours:
+          type: number
+          example: 32.5
+        goal_hours:
+          type: number
+          example: 85.0
+        achievement_rate:
+          type: number
+          example: 38.2
+        remaining_hours:
+          type: number
+          example: 52.5
+        semester_hours:
+          type: array
+          items:
+            type: object
+            properties:
+              year:
+                type: integer
+              semester:
+                type: integer
+              hours:
+                type: number
+      required:
+      - cumulative_hours
+      - goal_hours
+      - achievement_rate
+    PointRule:
+      type: object
+      properties:
+        rule_id:
+          type: integer
+          example: 1
+        rule_code:
+          type: string
+          example: MR-01
+        category:
+          type: string
+          example: 기본생활습관
+        name:
+          type: string
+          example: 교내 환경정화 활동 우수
+        type:
+          type: string
+          enum:
+          - MERIT
+          - DEMERIT
+          example: MERIT
+        default_points:
+          type: number
+          example: 2.0
+        is_active:
+          type: boolean
+          example: true
+      required:
+      - rule_id
+      - rule_code
+      - category
+      - name
+      - type
+      - default_points
+      - is_active
+    PointItem:
+      type: object
+      properties:
+        merits_point_id:
+          type: integer
+          example: 205
+        student_id:
+          type: integer
+          example: 101
+        student_name:
+          type: string
+          example: 홍길동
+        student_number:
+          type: integer
+          example: 2105
+        teachers_id:
+          type: integer
+          example: 11
+        teacher_name:
+          type: string
+          example: 김교사
+        type:
+          type: string
+          enum:
+          - MERIT
+          - DEMERIT
+          example: DEMERIT
+        points:
+          type: number
+          example: -3.0
+        reason:
+          type: string
+          example: 소프트웨어 실습실 안전수칙 위반
+        related_area:
+          type: string
+          example: 인성/직업의식
+        occurred_at:
+          type: string
+          format: date
+          example: '2026-11-16'
+        is_reflected:
+          type: boolean
+          example: true
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - merits_point_id
+      - student_id
+      - type
+      - points
+      - occurred_at
+    DemeritThresholdAlert:
+      type: object
+      properties:
+        student_id:
+          type: integer
+          example: 101
+        student_name:
+          type: string
+          example: 홍길동
+        grade:
+          type: integer
+          example: 2
+        class_no:
+          type: integer
+          example: 1
+        number:
+          type: integer
+          example: 5
+        current_demerit_total:
+          type: number
+          example: 11.0
+        alert_level:
+          type: integer
+          enum:
+          - 10
+          - 20
+          example: 10
+        triggered_at:
+          type: string
+          format: date-time
+      required:
+      - student_id
+      - student_name
+      - grade
+      - class_no
+      - current_demerit_total
+      - alert_level
+    TeacherDashboardStats:
+      type: object
+      properties:
+        unreviewed_submissions_count:
+          type: integer
+          example: 7
+        appeals_count:
+          type: integer
+          example: 1
+        pending_volunteer_count:
+          type: integer
+          example: 4
+        threshold_alert_students_count:
+          type: integer
+          example: 2
+        class_achievement_rate:
+          type: number
+          example: 68.5
+      required:
+      - unreviewed_submissions_count
+      - appeals_count
+      - pending_volunteer_count
+      - threshold_alert_students_count
+    MonthlyEvaluationStatus:
+      type: object
+      properties:
+        academic_year:
+          type: integer
+          example: 2026
+        grade:
+          type: integer
+          example: 3
+        evaluation_month:
+          type: integer
+          minimum: 3
+          maximum: 7
+          example: 4
+        is_closed:
+          type: boolean
+          example: false
+        total_students:
+          type: integer
+          example: 36
+        evaluated_count:
+          type: integer
+          example: 32
+        pending_count:
+          type: integer
+          example: 4
+        items:
+          type: array
+          items:
+            type: object
+      required:
+      - academic_year
+      - grade
+      - evaluation_month
+      - is_closed
+      - total_students
+      - evaluated_count
+    PromotionPreview:
+      type: object
+      properties:
+        target_year:
+          type: integer
+          example: 2027
+        total_students:
+          type: integer
+          example: 150
+        normal_promotion_count:
+          type: integer
+          example: 142
+        transferred_in_count:
+          type: integer
+          example: 3
+        transferred_out_count:
+          type: integer
+          example: 2
+        repeating_count:
+          type: integer
+          example: 1
+        graduate_count:
+          type: integer
+          example: 50
+        anomalies:
+          type: array
+          items:
+            type: object
+        unmatched:
+          type: array
+          items:
+            type: object
+      required:
+      - target_year
+      - total_students
+      - normal_promotion_count
+    GraduateRecord:
+      type: object
+      properties:
+        student_id:
+          type: integer
+          example: 90
+        name:
+          type: string
+          example: 박졸업
+        student_number:
+          type: integer
+          example: 3201
+        graduated_at:
+          type: string
+          format: date
+          example: '2025-02-10'
+        retention_until:
+          type: string
+          format: date
+          example: '2027-02-10'
+        final_score:
+          type: number
+          example: 820.0
+        cert_status:
+          type: string
+          example: 수여완료
+        is_expired:
+          type: boolean
+          example: false
+      required:
+      - student_id
+      - name
+      - graduated_at
+      - retention_until
+      - final_score
+      - cert_status
+    BatchTask:
+      type: object
+      properties:
+        task_id:
+          type: string
+          format: uuid
+          example: c77c6912-9286-446d-865b-906b54edf077
+        task_type:
+          type: string
+          enum:
+          - EXCEL_STUDENTS_BATCH
+          - EXCEL_SUBMISSIONS_BATCH
+          - EXCEL_VOLUNTEER_BATCH
+          - RECALCULATE_SCORES
+          - NEIS_SYNC
+          example: EXCEL_VOLUNTEER_BATCH
+        status:
+          type: string
+          enum:
+          - PENDING
+          - PROCESSING
+          - COMPLETED
+          - FAILED
+          example: PROCESSING
+        progress_percentage:
+          type: integer
+          minimum: 0
+          maximum: 100
+          example: 85
+        processed_rows:
+          type: integer
+          example: 170
+        total_rows:
+          type: integer
+          example: 200
+        error_count:
+          type: integer
+          example: 2
+        report_ticket:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - task_id
+      - task_type
+      - status
+      - progress_percentage
+      - created_at
+    AuditLogItem:
+      type: object
+      properties:
+        log_id:
+          type: integer
+          example: 1024
+        actor_uuid:
+          type: string
+          format: uuid
+        actor_id:
+          type: string
+          example: admin01
+        actor_name:
+          type: string
+          example: 관리자
+        actor_role:
+          type: string
+          example: admin
+        action_type:
+          type: string
+          example: RECALCULATE_SCORES
+        target_type:
+          type: string
+          example: STUDENT_SCORES
+        target_id:
+          type: string
+          example: YEAR_2026
+        target_name:
+          type: string
+          example: 2026학년도 전교생 점수 재계산
+        ip_address:
+          type: string
+          example: 10.0.1.20
+        details:
+          type: object
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - log_id
+      - actor_id
+      - action_type
+      - ip_address
+      - created_at
+    AiClassifyResponse:
+      type: object
+      properties:
+        area:
+          type: string
+          example: 전문기술역량
+        area_id:
+          type: integer
+          example: 2
+        item_id:
+          type: integer
+          example: 105
+        item_name:
+          type: string
+          example: 정보처리기능사 취득
+        confidence:
+          type: number
+          example: 0.94
+        reason:
+          type: string
+          example: 한국산업인력공단 정기 기능사 합격증 키워드 매칭
+        analysis_source:
+          type: string
+          enum:
+          - LLM
+          - RULE_FALLBACK
+          example: LLM
+        fallback_used:
+          type: boolean
+          example: false
+      required:
+      - area
+      - area_id
+      - item_id
+      - item_name
+      - confidence
+      - analysis_source
+      - fallback_used
+    AiChatResponse:
+      type: object
+      properties:
+        reply:
+          type: string
+          example: 현재 외국어 능력 영역 점수가 140점으로 B등급에 해당합니다. TOEIC Bridge 60점 이상 달성 시 A등급으로
+            상향 가능합니다.
+        conversation_id:
+          type: string
+          format: uuid
+          example: 9f1c7d24-3a5e-4b8c-9d1a-2e3f4a5b6c7d
+        student_summary:
+          type: object
+        analysis_source:
+          type: string
+          example: LLM
+        fallback_used:
+          type: boolean
+          example: false
+      required:
+      - reply
+      - conversation_id
+      - analysis_source
+      - fallback_used
+    AiReviewDraftResponse:
+      type: object
+      properties:
+        submission_id:
+          type: integer
+          example: 501
+        recommended_status:
+          type: string
+          enum:
+          - APPROVE
+          - REJECT
+          - RESUBMIT
+          example: APPROVE
+        recommended_score:
+          type: number
+          example: 50.0
+        teacher_comment_draft:
+          type: string
+          example: 국가공인 자격 취득 사실이 공인 서류를 통해 검증되었습니다. 배점 50점 전액 인정을 권장합니다.
+        guideline_summary:
+          type: string
+          example: 2026학년도 자격증 취득 배점 기준(50점 만점)
+        analysis_source:
+          type: string
+          example: LLM
+      required:
+      - submission_id
+      - recommended_status
+      - recommended_score
+      - teacher_comment_draft
+      - analysis_source
+    AiSummaryReportResponse:
+      type: object
+      properties:
+        year:
+          type: integer
+          example: 2026
+        status:
+          type: string
+          example: SUCCESS
+        report_markdown:
+          type: string
+          example: '# 2026학년도 마이스터 역량인증제 종합 분석 보고서
+
+
+            ...'
+        kpi:
+          type: object
+        area_stats:
+          type: array
+          items:
+            type: object
+        recommendations:
+          type: array
+          items:
+            type: string
+        analysis_source:
+          type: string
+          example: LLM
+      required:
+      - year
+      - status
+      - report_markdown
+      - analysis_source
+    AiAnomalyAuditResponse:
+      type: object
+      properties:
+        year:
+          type: integer
+          example: 2026
+        status:
+          type: string
+          example: SUCCESS
+        overall_status:
+          type: string
+          example: WARNING
+        risk_score:
+          type: number
+          example: 24.5
+        anomaly_count:
+          type: integer
+          example: 3
+        anomalies:
+          type: array
+          items:
+            type: object
+        audit_analysis:
+          type: string
+          example: 비활성 평가 항목 승인 건 1건 및 3초 이내 초고속 심사 건 2건이 감지되었습니다.
+      required:
+      - year
+      - status
+      - risk_score
+      - anomaly_count
+      - anomalies
+paths:
+  /auth/login:
+    post:
+      tags: &id003
+      - Part A - Platform & Auth
+      summary: 사용자 로그인 및 토큰 발급
+      description: '사용자 아이디/비밀번호로 로그인합니다. 성공 시 240분 유효한 Access Token과 14일 유효한 Refresh
+        Token을 발급하며, 최초 로그인/초기화 시 must_change_password=true를 반환합니다. (IP Rate Limit:
+        분당 20회)'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 로그인 성공
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/refresh:
+    post:
+      tags: *id003
+      summary: 토큰 갱신 (RTR)
+      description: Refresh Token Rotation(RTR) 정책에 따라 기존 Refresh Token을 무효화하고 새로운
+        Access Token 및 Refresh Token 세트를 발급합니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: 토큰 갱신 성공
+          content:
+            application/json:
+              schema: &id004
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/logout:
+    post:
+      tags: *id003
+      summary: 사용자 로그아웃
+      description: 현재 사용 중인 Access Token의 JTI를 Redis 블랙리스트에 등록하고 관련 Refresh Token을
+        즉시 삭제 폐기합니다.
+      responses:
+        '200':
+          description: 로그아웃 성공
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/me:
+    get:
+      tags: *id003
+      summary: 현재 로그인 사용자 프로필 조회
+      description: 현재 인증된 사용자의 상세 프로필(학적 정보 또는 교원 직책/관리자 위임 권한 포함)을 조회합니다. must_change_password=true
+        상태에서도 호출 가능합니다.
+      responses:
+        '200':
+          description: 프로필 조회 성공
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/send-otp:
+    post:
+      tags: *id003
+      summary: 이메일 OTP 인증번호 발송
+      description: 지정된 이메일로 6자리 숫자 인증번호를 발송합니다. (이메일당 60초 쿨다운 적용, IP Rate Limit 10회/분)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendOtpRequest'
+      responses:
+        '200':
+          description: OTP 발송 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/verify-otp:
+    post:
+      tags: *id003
+      summary: 이메일 OTP 인증번호 검증
+      description: 발송된 OTP 번호를 검증합니다. 최대 5회 실패 시 해당 번호는 자동 폐기되며, 통과 시 10분 유효한 단기 토큰(reset_token
+        등)을 반환합니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyOtpRequest'
+      responses:
+        '200':
+          description: OTP 검증 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/forgot-password:
+    post:
+      tags: *id003
+      summary: 분실 비밀번호 재설정
+      description: OTP 검증 완료 토큰을 제시하여 새 비밀번호로 재설정합니다. 변경 완료 시 해당 사용자의 기존 세션 토큰은 전면
+        폐기됩니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForgotPasswordRequest'
+      responses:
+        '200':
+          description: 비밀번호 재설정 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/register:
+    post:
+      tags: *id003
+      summary: 초대 코드 기반 회원가입
+      description: 발급된 초대 코드와 이메일 인증 토큰을 통해 신규 계정을 등록합니다. 단일 트랜잭션 내에서 users, students/teachers,
+        student_academic_records를 원자적으로 생성합니다.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: 회원가입 완료
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/force-change-password:
+    patch:
+      tags: *id003
+      summary: 최초 로그인/초기화 계정 강제 비밀번호 변경
+      description: must_change_password=true 상태의 사용자가 비밀번호를 변경합니다. 성공 시 플래그가 해제되고
+        새로운 세션 토큰 세트를 발급합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForceChangePasswordRequest'
+      responses:
+        '200':
+          description: 강제 비밀번호 변경 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/email:
+    patch:
+      tags: *id003
+      summary: 내 이메일 주소 변경
+      description: 현재 비밀번호와 신규 이메일 OTP 검증 토큰을 통해 이메일을 변경합니다. 완료 시 보안을 위해 기존 세션 토큰이
+        폐기됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateEmailRequest'
+      responses:
+        '200':
+          description: 이메일 변경 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/password:
+    patch:
+      tags: *id003
+      summary: 내 비밀번호 변경 (마이페이지)
+      description: 현재 비밀번호 확인 후 새 비밀번호로 변경합니다. 변경 즉시 해당 계정의 모든 발급 토큰이 폐기됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePasswordRequest'
+      responses:
+        '200':
+          description: 비밀번호 변경 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /uploads:
+    post:
+      tags: *id003
+      summary: 증빙 및 서류 파일 업로드
+      description: 최대 50MB 용량, 19종 허용 확장자 화이트리스트 및 바이너리 매직 바이트를 검증하여 안전하게 서버에 파일을
+        저장합니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 업로드 파일 (최대 50MB)
+                category:
+                  type: string
+                  enum:
+                  - submissions
+                  - volunteer
+                  - system
+                  default: submissions
+              required:
+              - file
+      responses:
+        '201':
+          description: 파일 업로드 완료
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /uploads/ticket:
+    post:
+      tags: *id003
+      summary: 파일 다운로드용 60초 일회용 서명 티켓 발급
+      description: 파일 다운로드를 위해 60초 동안만 유효한 1회용 티켓을 발급합니다. Redis 원자적 GETDEL 또는 Lua
+        Script로 1회 소비 시 즉시 폐기됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                file_path:
+                  type: string
+                  example: /uploads/submissions/2026/04/file.pdf
+              required:
+              - file_path
+      responses:
+        '200':
+          description: 다운로드 티켓 발급 성공
+          content:
+            application/json:
+              schema: *id004
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /uploads/{file_path}:
+    get:
+      tags: *id003
+      summary: 티켓 기반 파일 스트리밍 다운로드
+      description: 발급된 60초 일회용 티켓을 제시하여 저장된 파일을 스트리밍으로 다운로드합니다. 단 1회 다운로드 성공 후 해당
+        티켓은 즉시 무효화됩니다.
+      security: []
+      parameters:
+      - name: file_path
+        in: path
+        required: true
+        description: 상대 파일 경로 (디렉터리 트래버설 차단)
+        schema:
+          type: string
+      - name: ticket
+        in: query
+        required: true
+        description: 60초 일회용 티켓 문자열
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 바이너리 파일 스트림 반환
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /codebook:
+    get:
+      tags:
+      - Part A - Platform & Auth
+      summary: 전역 기준 코드북 드롭다운 목록 조회
+      description: 프론트엔드 모달/화면 구성을 위한 학년도, 학급, 직책(정담임/부담임/일반교사), 관리자 위임 권한, 규정 항목 목록 등 전역 캐시성 코드북 데이터를
+        조회합니다.
+      responses:
+        '200':
+          description: 코드북 조회 성공
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /notifications:
+    get:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 내 알림 목록 페이징 조회
+      description: 벌점 10/20점 단계 알림, 증빙/봉사 심사 결과 알림 등 로그인 사용자에게 발송된 알림 목록을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      - name: unread_only
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      responses:
+        '200':
+          description: 알림 목록 조회 성공
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /notifications/unread-count:
+    get:
+      tags: *id003
+      summary: 읽지 않은 알림 개수 조회
+      description: 헤더 알림 배지용 읽지 않은 알림 건수를 조회합니다.
+      responses:
+        '200':
+          description: 알림 개수 조회 성공
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /notifications/{id}/read:
+    patch:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 개별 알림 읽음 처리
+      description: 특정 알림을 읽음 상태로 변경합니다.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 읽음 처리 완료
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /notifications/read-all:
+    patch:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 모든 알림 일괄 읽음 처리
+      description: 사용자의 모든 미확인 알림을 일괄 읽음 상태로 변경합니다.
+      responses:
+        '200':
+          description: 일괄 읽음 처리 완료
+          content:
+            application/json:
+              schema: *id004
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /students/{student_id}/certification-status:
+    get:
+      tags: &id005
+      - Part B - Certification Core
+      summary: 학생 당해 학년도 역량인증 현황 조회
+      description: 학생의 당해 학년도 5대 공식 영역(직업기초 10%, 전문기술 30%, 인성 20%, 인문 20%, 외국어 20%)
+        점수, S/A/B 등급, 총점, 미달 영역, 상벌점 및 인증서 출력 가능 여부를 종합 산출합니다. (학생 본인, 담당 정담임/부담임(학급 격리),
+        관리자 열람 가능)
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      - $ref: '#/components/parameters/YearParam'
+      responses:
+        '200':
+          description: 인증 현황 조회 성공
+          content:
+            application/json:
+              schema: &id006
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /students/{student_id}/cumulative-certification:
+    get:
+      tags: *id005
+      summary: 학생 3년 누적 역량인증 및 졸업 최종 사정 적격 판정 조회
+      description: 1~3학년 재학 전 기간 5대 영역 누적 점수, 3년 누적 봉사시간(85시간) 충족 여부, 순벌점 기준(상점 대체)을
+        종합 검증하여 졸업 최종 사정 적격 판정을 조회합니다. (학생 본인, 담당 정담임/부담임(학급 격리), 관리자 열람 가능)
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      responses:
+        '200':
+          description: 3년 누적 인증 현황 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /students/{student_id}/submissions:
+    get:
+      tags: *id005
+      summary: 특정 학생의 증빙 제출 목록 조회
+      description: 특정 학생의 증빙 제출 내역을 학년도, 상태 코드, 영역별로 필터링하여 페이징 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      - $ref: '#/components/parameters/YearParam'
+      - name: status_code
+        in: query
+        required: false
+        schema:
+          type: integer
+          enum:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          - 6
+          - 7
+          - 8
+      - name: area_id
+        in: query
+        required: false
+        schema:
+          type: integer
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 제출 목록 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /students/{student_id}/certificate:
+    get:
+      tags: *id005
+      summary: 역량인증서 및 졸업 평가표 인쇄용 공인 정형 데이터 조회
+      description: 인증 기준을 충족(can_print_evaluation=true)한 학생의 공식 역량인증서 및 졸업 평가표 인쇄용
+        정형 데이터(학교장 직인 메타 포함)를 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      - name: type
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - yearly
+          - graduation
+          default: yearly
+      responses:
+        '200':
+          description: 인증서 인쇄 데이터 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions:
+    get:
+      tags: *id005
+      summary: 증빙 제출 목록 종합 검색 (교사용 심사 목록 / 학생 본인 목록)
+      description: 권한에 따라 학생은 본인 제출물, 교사는 담당 학급 또는 심사 권한이 있는 영역의 증빙 제출물을 필터링하여 페이징
+        조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      - $ref: '#/components/parameters/ClassNoParam'
+      - name: status_code
+        in: query
+        required: false
+        schema:
+          type: integer
+          enum:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          - 6
+          - 7
+          - 8
+      - name: area_id
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: item_id
+        in: query
+        required: false
+        schema:
+          type: integer
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 제출 목록 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: *id005
+      summary: '학생 신규 증빙 제출 (1단계: 온라인 입력)'
+      description: 학생이 활동 세부사항, URL 또는 최대 50MB 증빙 파일을 첨부하여 역량인증 증빙을 신규 등록합니다. 초기 상태는
+        SUBMITTED(code 1), version=1로 생성됩니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                item_id:
+                  type: integer
+                  example: 101
+                detail:
+                  type: string
+                  example: 2026년 정보처리기능사 취득
+                activity_date:
+                  type: string
+                  format: date
+                  example: '2026-04-15'
+                description:
+                  type: string
+                  example: 합격확인서 첨부 제출합니다.
+                link_url:
+                  type: string
+                  example: https://q-net.or.kr
+                file:
+                  type: string
+                  format: binary
+                  description: 증빙 파일 (최대 50MB)
+              required:
+              - item_id
+              - detail
+              - activity_date
+      responses:
+        '201':
+          description: 증빙 제출 성공
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}:
+    get:
+      tags: *id005
+      summary: 증빙 제출 상세 정보 및 심사 로그 조회
+      description: 특정 제출물의 메타데이터, 첨부파일 경로, 교사 코멘트, 심사 로그 이력(submissions_logs) 및 동시성
+        제어용 version을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      responses:
+        '200':
+          description: 상세 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: *id005
+      summary: 제출물 및 교사 부여 건 삭제 (Soft Delete)
+      description: 미승인 상태(제출완료, 반려, 재제출요청)의 학생 제출물은 학생 본인 또는 관리자가 논리 삭제하며, 교사 직접 부여 건(TEACHER_DIRECT, status_code=3)은 부여 교사 본인(registered_by_uuid) 또는 관리자(부여 교사 삭제·NULL 시 이관)가 논리 삭제할 수 있습니다. 학생 제출 인정 완료(code 3) 건 또는 인증위 심의·수여 완료 건은 삭제할 수 없으며 409 CONFLICT를 반환합니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      - name: version
+        in: query
+        required: true
+        description: 낙관적 락 버전
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 삭제 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/resubmit:
+    post:
+      tags: *id005
+      summary: 보완 재제출
+      description: 반려(code 4) 또는 재제출요청(code 5)된 증빙에 대해 학생이 내용 또는 파일을 보완하여 재제출합니다.
+        상태는 검토중(code 2)으로 전이되며 version이 1 증가합니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                detail:
+                  type: string
+                activity_date:
+                  type: string
+                  format: date
+                description:
+                  type: string
+                link_url:
+                  type: string
+                file:
+                  type: string
+                  format: binary
+                version:
+                  type: integer
+                  description: 현재 데이터 버전
+              required:
+              - version
+      responses:
+        '200':
+          description: 재제출 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/score:
+    patch:
+      tags: *id005
+      summary: 인정 완료 증빙 및 부여 점수 수정
+      description: 부여 교사 본인(registered_by_uuid 또는 승인한 reviewer_id), 해당 학생의 정담임/부담임, 또는 관리자(부여 교사 삭제·미참조 시 이관)가 이미 인정된 건의 배점을 수정하고 submissions_logs에 변경 전/후 점수 및 수정 사유를 감사 로그로
+        기록합니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                score:
+                  type: number
+                  example: 45.0
+                reason:
+                  type: string
+                  example: 급간 재산정에 따른 점수 정정
+                version:
+                  type: integer
+                  example: 1
+              required:
+              - score
+              - reason
+              - version
+      responses:
+        '200':
+          description: 점수 수정 성공
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/appeal:
+    post:
+      tags: *id005
+      summary: 학생 이의신청 접수
+      description: 인정 완료(code 3) 또는 반려(code 4)된 제출물에 대해 학생이 공식 이의신청을 접수합니다. 상태는 이의신청(code
+        6)으로 전이됩니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                appealReason:
+                  type: string
+                  example: 점수 산정 기준(동일 자격증 상위 급수) 재검토 요청
+                version:
+                  type: integer
+                  example: 1
+              required:
+              - appealReason
+              - version
+      responses:
+        '200':
+          description: 이의신청 접수 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/appeal/review:
+    post:
+      tags: *id005
+      summary: 이의신청 심사 처리
+      description: 해당 학생의 정담임/부담임 또는 관리자가 이의신청 건을 심사하여 인용(승인, 점수 부여) 또는 기각(반려 유지)을 결정합니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+                  enum:
+                  - APPROVE
+                  - REJECT
+                  example: APPROVE
+                grantedScore:
+                  type: number
+                  nullable: true
+                  example: 50.0
+                comment:
+                  type: string
+                  example: 위원회 재심의 결과 인용 결정
+                version:
+                  type: integer
+                  example: 1
+              required:
+              - decision
+              - version
+      responses:
+        '200':
+          description: 이의신청 심사 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/direct:
+    post:
+      tags: *id005
+      summary: 교사 역량 실적 임의 직접 등록 (즉시 인정)
+      description: 모든 교사(role=teacher)가 학급 제한 없이 평가 항목 또는 일회용 임시 항목을 선택하여 학생의 역량 실적을 임의 부여하며, 부여 즉시 인정완료(status_code
+        3) 처리합니다. 일회용 임시 항목 사용 시 즉시 소비(is_consumed=true)됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                studentId:
+                  type: integer
+                  example: 101
+                itemId:
+                  type: integer
+                  example: 105
+                detail:
+                  type: string
+                  example: 교내 전공 프로그래밍 경진대회 은상 수상
+                activityDate:
+                  type: string
+                  format: date
+                  example: '2026-05-20'
+                score:
+                  type: number
+                  example: 30.0
+                comment:
+                  type: string
+                  example: 경진대회 심사위원 직접 등록
+              required:
+              - studentId
+              - itemId
+              - detail
+              - activityDate
+              - score
+      responses:
+        '201':
+          description: 직접 등록 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/batch:
+    post:
+      tags: *id005
+      summary: 다중 학생 역량 실적 임의 일괄 등록 (즉시 인정)
+      description: 모든 교사(role=teacher)가 다수 학생에게 동일 평가 항목 실적을 임의 부여하며, 부여 즉시 인정완료(status_code 3) 처리합니다. 부분 실패 시 failures
+        목록을 보고합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                studentIds:
+                  type: array
+                  items:
+                    type: integer
+                  example:
+                  - 101
+                  - 102
+                  - 103
+                itemId:
+                  type: integer
+                  example: 108
+                detail:
+                  type: string
+                  example: 마이스터 인성 캠프 수료 (20시간)
+                activityDate:
+                  type: string
+                  format: date
+                  example: '2026-05-15'
+                score:
+                  type: number
+                  example: 20.0
+                comment:
+                  type: string
+                  example: 단체 캠프 전원 수료 확인
+              required:
+              - studentIds
+              - itemId
+              - detail
+              - activityDate
+              - score
+      responses:
+        '200':
+          description: 일괄 등록 처리 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/excel:
+    post:
+      tags: *id005
+      summary: Excel 서식 기반 역량 실적 대량 일괄 등록
+      description: 관리자(admin) 및 관리자가 지정한 교사(EXCEL_UPLOAD 권한)가 표준 서식 엑셀 파일을 업로드하여 수백 명 학생의 실적을 일괄 검증 및 즉시 인정완료(status_code 3) 처리합니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 실적 엑셀 파일 (.xlsx)
+                year:
+                  type: integer
+                  example: 2026
+                itemId:
+                  type: integer
+                  example: 105
+              required:
+              - file
+              - year
+              - itemId
+      responses:
+        '200':
+          description: 엑셀 일괄 등록 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/batch-confirm:
+    post:
+      tags: *id005
+      summary: 2단계 확인평가 일괄 확정
+      description: 관리자(admin) 또는 관리자가 지정한 교사(BATCH_CONFIRM 권한)가 학급/영역별 미심사 제출물 목록을 일괄 확인 확정합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                grade:
+                  type: integer
+                  example: 2
+                areaId:
+                  type: integer
+                  example: 2
+                submissionIds:
+                  type: array
+                  items:
+                    type: integer
+                confirmComment:
+                  type: string
+                  example: 2026학년도 2분기 정기 확인 일괄 승인
+              required:
+              - year
+              - grade
+              - submissionIds
+      responses:
+        '200':
+          description: 2단계 일괄 확인 확정 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/committee-deliberate:
+    post:
+      tags: *id005
+      summary: 3단계 인증위원회 심의 확정
+      description: 관리자(admin) 및 관리자가 지정한 교사(COMMITTEE_DELIBERATE 권한)가 정기 심의 결과를 반영하여 학생들의 누적 인증 실적을 심의 승인(COMMITTEE_APPROVED)
+        처리합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                grade:
+                  type: integer
+                  example: 2
+                studentIds:
+                  type: array
+                  items:
+                    type: integer
+                decision:
+                  type: string
+                  enum:
+                  - APPROVED
+                  - REJECTED
+                  example: APPROVED
+                resolutionNo:
+                  type: string
+                  example: 2026-CERT-COMM-03
+              required:
+              - year
+              - grade
+              - studentIds
+              - decision
+              - resolutionNo
+      responses:
+        '200':
+          description: 위원회 심의 확정 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/award:
+    post:
+      tags: *id005
+      summary: 4단계 학교장 인증서 수여 확정
+      description: 최종 인증 심의를 통과한 학생들에게 학교장 명의의 공식 인증서를 발급 및 수여(AWARDED) 확정합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                graduateYear:
+                  type: integer
+                  example: 2026
+                studentIds:
+                  type: array
+                  items:
+                    type: integer
+                awardDate:
+                  type: string
+                  format: date
+                  example: '2026-12-20'
+                certificateSerialPrefix:
+                  type: string
+                  example: BSSM-2026-CERT-
+              required:
+              - year
+              - studentIds
+              - awardDate
+      responses:
+        '200':
+          description: 인증서 수여 확정 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/download-ticket:
+    post:
+      tags: *id005
+      summary: 개별 증빙 파일 다운로드 일회용 서명 티켓 발급
+      description: 제출물에 첨부된 증빙 파일을 안전하게 다운로드하기 위한 60초 일회용 티켓을 발급합니다.
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      responses:
+        '200':
+          description: 티켓 발급 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /teachers/dashboard:
+    get:
+      tags: *id005
+      summary: 교사 대시보드 요약 KPI 지표 조회
+      description: 미심사 증빙 건수, 이의신청 건수, 미승인 봉사 건수, 벌점 10/20점 단계 경고 학생 패널 및 담당 학급 역량인증
+        달성률 카드를 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      responses:
+        '200':
+          description: 교사 대시보드 KPI 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /teachers/students:
+    get:
+      tags: *id005
+      summary: 담당 학급 학생 목록 조회 (학급 격리 강제)
+      description: 정담임/부담임의 담당 학급 학생 목록 및 인증 현황을 조회합니다. 정담임/부담임은 본인 배정 학급으로 강제 격리되며,
+        쿼리 파라미터 변조 시 HTTP 403 FORBIDDEN_CLASS_ACCESS로 차단됩니다. (관리자 전체 조회 가능)
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      - $ref: '#/components/parameters/ClassNoParam'
+      - name: cert_status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - 달성
+          - 미달
+          - 심사진행중
+      - name: search
+        in: query
+        required: false
+        schema:
+          type: string
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 담당 학생 목록 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenClassAccess'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /teachers/students/{student_id}:
+    get:
+      tags: *id005
+      summary: 담당 학생 상세 역량 현황 및 3년 누적 요약 조회
+      description: 특정 학생의 당해 연도 및 3년 누적 역량인증 현황, 영역별 달성도 및 증빙 목록을 상세 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      responses:
+        '200':
+          description: 학생 상세 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenClassAccess'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /teachers/evaluations/monthly:
+    get:
+      tags: *id005
+      summary: 3학년 1학기 월별 평가 현황 관리 (3~7월)
+      description: 취업 전 조기 역량 점검을 위해 3학년 1학기에만 실시되는 월별 평가(3, 4, 5, 6, 7월) 회차별 학생 평가
+        현황 및 마감 여부를 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - name: month
+        in: query
+        required: true
+        description: 평가 대상 월 (3~7)
+        schema:
+          type: integer
+          minimum: 3
+          maximum: 7
+          example: 4
+      - $ref: '#/components/parameters/ClassNoParam'
+      responses:
+        '200':
+          description: 월별 평가 현황 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /teachers/evaluations/monthly/close:
+    post:
+      tags: *id005
+      summary: 3학년 1학기 특정 월별 평가 차수 마감 확정
+      description: 관리자(admin) 또는 관리자가 지정한 교사가 특정 월(3~7월)의 평가를 최종 마감 처리합니다. 마감 후 해당 월 건 수정
+        시 409 CONFLICT가 반환됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                month:
+                  type: integer
+                  minimum: 3
+                  maximum: 7
+                  example: 4
+                comment:
+                  type: string
+                  example: 2026학년도 3학년 4월 정기 평가 마감
+              required:
+              - year
+              - month
+      responses:
+        '200':
+          description: 월별 평가 마감 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /years:
+    get:
+      tags: *id005
+      summary: 운영 학년도 목록 및 상태 조회
+      description: '시스템에 등록된 학년도 목록과 운영 상태(ACTIVE: 활성, GRACE_PERIOD: 유예, CLOSED: 마감)를
+        조회합니다.'
+      responses:
+        '200':
+          description: 학년도 목록 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: *id005
+      summary: 신규 학년도 등록
+      description: 관리자가 새 학년도를 시스템에 등록합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2027
+                status:
+                  type: string
+                  enum:
+                  - ACTIVE
+                  - GRACE_PERIOD
+                  - CLOSED
+                  default: GRACE_PERIOD
+              required:
+              - year
+      responses:
+        '201':
+          description: 학년도 생성 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /years/{year}:
+    patch:
+      tags: *id005
+      summary: 학년도 운영 상태 변경
+      description: 특정 학년도의 상태(ACTIVE, GRACE_PERIOD, CLOSED) 또는 활성화 플래그를 갱신합니다.
+      parameters:
+      - name: year
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                  - ACTIVE
+                  - GRACE_PERIOD
+                  - CLOSED
+                is_activated:
+                  type: boolean
+      responses:
+        '200':
+          description: 학년도 갱신 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /years/{target_year}/copy-from/{source_year}:
+    post:
+      tags: *id005
+      summary: 기준 학년도 평가 기준 전체 복제
+      description: 이전 학년도의 5대 영역, 세부 항목, 폼 기반 rule_config, 급간
+        설정을 대상 학년도로 완벽 복제합니다. (교사 일회용 임시 항목 is_temporary=true 제외)
+      parameters:
+      - name: target_year
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: source_year
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 기준 복제 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /criteria:
+    get:
+      tags: *id005
+      summary: 5대 공식 영역 및 세부 평가 항목 트리 조회
+      description: 공식 5개 영역(10/30/20/20/20 비율) 및 하위 세부 평가 항목, 8종 배점 룰(rule_config
+        JSON) 트리를 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      responses:
+        '200':
+          description: 기준 트리 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /criteria/areas/{area_id}:
+    patch:
+      tags: *id005
+      summary: 인증 영역 정보 수정
+      description: 관리자가 인증 영역명, 배점 비율, 설명 등을 수정합니다.
+      parameters:
+      - name: area_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                ratio:
+                  type: integer
+                max_score:
+                  type: number
+                description:
+                  type: string
+      responses:
+        '200':
+          description: 영역 수정 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /criteria/areas/{area_id}/items:
+    post:
+      tags: *id005
+      summary: 세부 평가 항목 신규 생성
+      description: 특정 영역 하위에 세부 평가 항목(8종 배점 룰, rule_config JSON)을 추가합니다.
+      parameters:
+      - name: area_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  example: 정보처리기능사 취득
+                target_grade:
+                  type: integer
+                  example: 2
+                max_score:
+                  type: number
+                  example: 50.0
+                scoring_type:
+                  type: integer
+                  example: 1
+                requires_evidence:
+                  type: boolean
+                  example: true
+                rule_config:
+                  $ref: '#/components/schemas/RuleConfig'
+                is_active:
+                  type: boolean
+                  default: true
+              required:
+              - name
+              - target_grade
+              - max_score
+              - scoring_type
+      responses:
+        '201':
+          description: 항목 생성 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /criteria/items/temporary:
+    post:
+      tags: *id005
+      summary: 교사용 일회용 임시 평가 항목 생성
+      description: 교사(role=teacher)가 정규 기준표에 없는 수시/특별 활동에 대해 임의 부여할 일회용 임시 항목을 제작합니다.
+        일반 학생 기준표 카탈로그에는 노출되지 않으며, /submissions/direct 또는 /submissions/batch 사용 시 즉시 소비(is_consumed=true)되고 부여 점수는 즉시 인정 완료됩니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                area_id:
+                  type: integer
+                  example: 2
+                name:
+                  type: string
+                  example: 2026 산학협력 특별 해커톤 멘토링 우수
+                max_score:
+                  type: number
+                  example: 20.0
+                target_grade:
+                  type: integer
+                  nullable: true
+                  example: 2
+              required:
+              - area_id
+              - name
+              - max_score
+      responses:
+        '201':
+          description: 일회용 임시 평가 항목 생성 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /criteria/items/{item_id}:
+    patch:
+      tags: *id005
+      summary: 세부 평가 항목 수정
+      description: 세부 평가 항목의 명칭, 배점, rule_config, 활성 여부를 수정합니다.
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                max_score:
+                  type: number
+                rule_config:
+                  $ref: '#/components/schemas/RuleConfig'
+                is_active:
+                  type: boolean
+      responses:
+        '200':
+          description: 항목 수정 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: *id005
+      summary: 세부 평가 항목 삭제 (Soft Delete)
+      description: 평가 항목을 논리 삭제 처리(is_active=false)합니다. 제출물이 이미 존재하는 항목은 영구 삭제되지 않습니다.
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 항목 삭제 완료
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /criteria/grade-thresholds:
+    get:
+      tags: *id005
+      summary: 학년·영역별 동적 등급(S/A/B) 커트라인 급간 기준 조회
+      description: 하드코딩을 제거하고 데이터베이스 기반으로 관리되는 학년별/영역별 S, A, B 커트라인 비율 및 점수 기준을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      responses:
+        '200':
+          description: 급간 기준 조회 성공
+          content:
+            application/json:
+              schema: *id006
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags: *id005
+      summary: 학년·영역별 동적 등급(S/A/B) 커트라인 급간 일괄 설정
+      description: '관리자가 학년별/영역별 등급 컷오프 비율(예: S 90%, A 80%, B 70%)을 일괄 설정 및 저장합니다.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                thresholds:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/GradeThreshold'
+              required:
+              - year
+              - thresholds
+      responses:
+        '200':
+          description: 급간 일괄 설정 완료
+          content:
+            application/json:
+              schema: *id006
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/plans:
+    post:
+      tags: &id007
+      - Part C - Volunteer & Points
+      summary: 비포털 개인봉사활동 사전 계획서 제출
+      description: 1365/VMS 미이용 개인 봉사활동 사전 계획서를 작성하여 제출합니다. 평일 2시간 초과 시 특별 사유서 또는
+        수업 없는 날(has_no_classes=true) 검증을 거치며, 휴일은 최대 8시간까지 허용됩니다. 초기 상태는 SUBMITTED(대기),
+        version=1입니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  example: 지역 아동센터 프로그래밍 멘토링
+                location_type:
+                  type: string
+                  enum:
+                  - INSCHOOL
+                  - OUTSCHOOL
+                  example: OUTSCHOOL
+                category:
+                  type: string
+                  enum:
+                  - GENERAL
+                  - ASSISTANT
+                  - DISCIPLINARY
+                  default: GENERAL
+                organization:
+                  type: string
+                  example: 부산강서구아동복지센터
+                start_date:
+                  type: string
+                  format: date
+                  example: '2026-04-10'
+                end_date:
+                  type: string
+                  format: date
+                  example: '2026-04-10'
+                estimated_hours:
+                  type: number
+                  example: 4.0
+                is_holiday:
+                  type: boolean
+                  default: false
+                has_no_classes:
+                  type: boolean
+                  default: false
+                special_reason:
+                  type: string
+                  nullable: true
+                  example: 방과후 집중 실습 멘토링 특별 사유 첨부
+                plan_content:
+                  type: string
+                  example: 초등학생 15명 대상 스크래치 코딩 기초 교육 계획
+                file:
+                  type: string
+                  format: binary
+                  description: 계획서 첨부 파일 (최대 50MB)
+              required:
+              - title
+              - location_type
+              - organization
+              - start_date
+              - end_date
+              - estimated_hours
+              - plan_content
+      responses:
+        '201':
+          description: 사전 계획서 제출 완료
+          content:
+            application/json:
+              schema: &id008
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: *id007
+      summary: 봉사활동 사전 계획서 목록 조회
+      description: 학생 본인 또는 교사가 담당 학생의 사전 계획서 목록을 학년도, 상태별로 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - SUBMITTED
+          - APPROVED
+          - REJECTED
+          - CANCELLED
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 계획서 목록 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/plans/{plan_id}:
+    get:
+      tags: *id007
+      summary: 사전 계획서 상세 조회
+      description: 특정 사전 계획서의 활동 계획 내용, 첨부파일, 심사 상태 및 교사 코멘트를 상세 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/PlanIdPath'
+      responses:
+        '200':
+          description: 상세 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      tags: *id007
+      summary: 사전 계획서 수정
+      description: 대기(SUBMITTED) 상태의 사전 계획서를 학생이 수정합니다.
+      parameters:
+      - $ref: '#/components/parameters/PlanIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                estimated_hours:
+                  type: number
+                plan_content:
+                  type: string
+                version:
+                  type: integer
+              required:
+              - version
+      responses:
+        '200':
+          description: 수정 성공
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: *id007
+      summary: 사전 계획서 취소/삭제
+      description: 대기(SUBMITTED) 상태의 계획서를 취소(CANCELLED)하거나 삭제합니다.
+      parameters:
+      - $ref: '#/components/parameters/PlanIdPath'
+      - name: version
+        in: query
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 취소 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/plans/{plan_id}/review:
+    patch:
+      tags: *id007
+      summary: 교사 사전 계획서 심사 (승인 / 반려)
+      description: 교사가 학생의 비포털 봉사 사전 계획서를 검토 후 승인(APPROVED) 또는 반려(REJECTED) 처리합니다.
+        낙관적 락 version 검증을 수행합니다.
+      parameters:
+      - $ref: '#/components/parameters/PlanIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                  - APPROVED
+                  - REJECTED
+                  example: APPROVED
+                review_comment:
+                  type: string
+                  example: 기관 적합성 및 안전 계획 검토 완료 승인
+                version:
+                  type: integer
+                  example: 1
+              required:
+              - status
+              - version
+      responses:
+        '200':
+          description: 계획서 심사 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records:
+    post:
+      tags: *id007
+      summary: 봉사활동 사후 확인서 제출 / 실적 신청
+      description: 승인된 사전 계획서 기반 또는 1365/VMS 포털 봉사 확인서를 첨부하여 봉사시간 인정을 신청합니다. 일일 상한(평일
+        2h/최대8h, 휴일 8h) 및 교내 도우미 학기당 20h 상한 검증을 통과해야 합니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                plan_id:
+                  type: integer
+                  nullable: true
+                  description: 비포털 연계 시 승인된 사전 계획서 ID
+                title:
+                  type: string
+                  example: 지역 아동센터 코딩 멘토링 봉사
+                location_type:
+                  type: string
+                  enum:
+                  - INSCHOOL
+                  - OUTSCHOOL
+                  example: OUTSCHOOL
+                category:
+                  type: string
+                  enum:
+                  - GENERAL
+                  - ASSISTANT
+                  - DISCIPLINARY
+                  - OTHER
+                  default: GENERAL
+                assistant_type:
+                  type: string
+                  enum:
+                  - MEAL
+                  - BROADCAST
+                  - LIBRARY
+                  - ENV
+                  - NONE
+                  default: NONE
+                organization:
+                  type: string
+                  example: 부산강서구아동복지센터
+                activity_date:
+                  type: string
+                  format: date
+                  example: '2026-04-10'
+                applied_hours:
+                  type: number
+                  example: 4.0
+                is_holiday:
+                  type: boolean
+                  default: false
+                has_no_classes:
+                  type: boolean
+                  default: false
+                special_reason:
+                  type: string
+                  nullable: true
+                confirmation_number:
+                  type: string
+                  nullable: true
+                  example: 1365-2026-0410-0981
+                activity_content:
+                  type: string
+                  example: 초등학생 대상 스크래치 실습 4시간 지도 완료
+                file:
+                  type: string
+                  format: binary
+                  description: 확인서 증빙 파일 (최대 50MB)
+              required:
+              - title
+              - location_type
+              - organization
+              - activity_date
+              - applied_hours
+      responses:
+        '201':
+          description: 확인서 제출 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: *id007
+      summary: 봉사활동 실적 목록 조회
+      description: 학생 본인 또는 교사가 학생들의 봉사활동 실적 및 승인 내역을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - name: semester
+        in: query
+        required: false
+        schema:
+          type: integer
+          enum:
+          - 1
+          - 2
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - SUBMITTED
+          - APPROVED
+          - REJECTED
+          - CANCELLED
+      - name: category
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - GENERAL
+          - ASSISTANT
+          - DISCIPLINARY
+          - OTHER
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 실적 목록 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/{record_id}:
+    get:
+      tags: *id007
+      summary: 봉사활동 실적 단건 상세 조회
+      description: 특정 봉사 실적의 신청 시간, 승인 시간, 확인서 파일, 상한 검증 내역 및 version을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/RecordIdPath'
+      responses:
+        '200':
+          description: 실적 상세 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      tags: *id007
+      summary: 봉사활동 대기 건 수정
+      description: 대기(SUBMITTED) 상태의 봉사활동 신청 건에 대해 학생이 시간, 일자, 내용을 수정합니다.
+      parameters:
+      - $ref: '#/components/parameters/RecordIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                applied_hours:
+                  type: number
+                activity_content:
+                  type: string
+                version:
+                  type: integer
+              required:
+              - version
+      responses:
+        '200':
+          description: 수정 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: *id007
+      summary: 봉사활동 대기 건 삭제
+      description: 대기(SUBMITTED) 상태의 봉사활동 신청 건을 삭제합니다.
+      parameters:
+      - $ref: '#/components/parameters/RecordIdPath'
+      - name: version
+        in: query
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: 삭제 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/{record_id}/download-ticket:
+    post:
+      tags: *id007
+      summary: 봉사 확인서 증빙 다운로드 서명 티켓 발급
+      description: 봉사 확인서 첨부파일을 다운로드하기 위한 60초 일회용 서명 티켓을 발급합니다.
+      parameters:
+      - $ref: '#/components/parameters/RecordIdPath'
+      responses:
+        '200':
+          description: 티켓 발급 완료
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/{record_id}/review:
+    patch:
+      tags: *id007
+      summary: 교사 봉사 확인서 심사 (승인 / 인정시간 조정 / 반려)
+      description: 교사가 확인서를 검토하여 최종 인정 봉사시간을 확정 승인(APPROVED)하거나 사유와 함께 반려(REJECTED)합니다.
+        승인된 시간은 인성 영역 점수 및 3년 누적 85시간 게이지에 자동 합산됩니다.
+      parameters:
+      - $ref: '#/components/parameters/RecordIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                  - APPROVED
+                  - REJECTED
+                  example: APPROVED
+                approved_hours:
+                  type: number
+                  nullable: true
+                  example: 4.0
+                rejection_reason:
+                  type: string
+                  nullable: true
+                version:
+                  type: integer
+                  example: 1
+              required:
+              - status
+              - version
+      responses:
+        '200':
+          description: 확인서 심사 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/grant:
+    post:
+      tags: *id007
+      summary: 교사 직접 단일 학생 봉사시간 부여 (즉시 승인)
+      description: 교사가 특정 학생에게 봉사시간을 직접 부여하여 즉시 인정완료(APPROVED, input_source=TEACHER_DIRECT)
+        처리합니다. 일일 및 학기 상한 검증을 적용합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                student_id:
+                  type: integer
+                  example: 101
+                title:
+                  type: string
+                  example: 교내 방송실 음향 장비 정비 도우미
+                location_type:
+                  type: string
+                  enum:
+                  - INSCHOOL
+                  - OUTSCHOOL
+                  default: INSCHOOL
+                category:
+                  type: string
+                  enum:
+                  - GENERAL
+                  - ASSISTANT
+                  default: ASSISTANT
+                assistant_type:
+                  type: string
+                  enum:
+                  - BROADCAST
+                  - MEAL
+                  - LIBRARY
+                  - ENV
+                  - NONE
+                  default: BROADCAST
+                organization:
+                  type: string
+                  example: 부산소프트웨어마이스터고
+                activity_date:
+                  type: string
+                  format: date
+                  example: '2026-05-10'
+                approved_hours:
+                  type: number
+                  example: 2.0
+                activity_content:
+                  type: string
+                  example: 개교기념식 방송 음향 지원 활동 2시간
+              required:
+              - student_id
+              - title
+              - activity_date
+              - approved_hours
+      responses:
+        '201':
+          description: 봉사시간 직접 부여 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/batch-grant:
+    post:
+      tags: *id007
+      summary: 교사 다중 학생 단체 봉사시간 일괄 부여
+      description: 학급 전체 또는 동아리 학생들에게 단체 봉사활동 시간을 일괄 부여하여 즉시 인정 처리합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                student_ids:
+                  type: array
+                  items:
+                    type: integer
+                  example:
+                  - 101
+                  - 102
+                  - 103
+                  - 104
+                title:
+                  type: string
+                  example: 교내 환경정화 봉사활동
+                location_type:
+                  type: string
+                  default: INSCHOOL
+                category:
+                  type: string
+                  default: GENERAL
+                organization:
+                  type: string
+                  example: 부산소프트웨어마이스터고
+                activity_date:
+                  type: string
+                  format: date
+                  example: '2026-05-08'
+                approved_hours:
+                  type: number
+                  example: 2.0
+                activity_content:
+                  type: string
+                  example: 실습동 주변 분리수거 및 화단 정비 2시간
+              required:
+              - student_ids
+              - title
+              - activity_date
+              - approved_hours
+      responses:
+        '200':
+          description: 단체 일괄 부여 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/upload-excel:
+    post:
+      tags: *id007
+      summary: 1365 / NEIS 봉사 엑셀 일괄 업로드 미리보기 및 검증
+      description: 1365 나눔포털 또는 NEIS 표준 서식 엑셀 파일을 업로드하여 학번 매칭, 중복 등록 여부, 일일/학기 상한
+        위반 여부를 사전 검증하고 미리보기를 반환합니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 1365/NEIS 봉사 엑셀 파일 (.xlsx)
+                source_type:
+                  type: string
+                  enum:
+                  - '1365'
+                  - NEIS
+                  example: '1365'
+              required:
+              - file
+              - source_type
+      responses:
+        '200':
+          description: 엑셀 사전 검증 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/records/upload-excel/confirm:
+    post:
+      tags: *id007
+      summary: 1365 / NEIS 엑셀 검증 데이터 최종 일괄 반영
+      description: 미리보기를 통해 검증된 대량 봉사활동 데이터를 DB에 일괄 저장합니다. 대용량 건의 경우 비동기 Task ID를
+        발급합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                preview_token:
+                  type: string
+                  example: prev_vol_token_9f8e7d
+                skip_errors:
+                  type: boolean
+                  default: true
+              required:
+              - preview_token
+      responses:
+        '200':
+          description: 엑셀 데이터 최종 반영 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/stats/me:
+    get:
+      tags: *id007
+      summary: 학생 본인 3년 누적 85시간 게이지 및 봉사 통계 조회
+      description: 재학 3년 누적 총 승인 봉사시간, 목표(85시간) 대비 달성률(%), 잔여 시간, 학기별 이수 통계 및 인성 영역
+        환산 점수를 조회합니다.
+      responses:
+        '200':
+          description: 봉사 통계 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/stats/students/{student_id}:
+    get:
+      tags: *id007
+      summary: 교사용 특정 학생 봉사 상세 통계 조회
+      description: 교사가 특정 학생의 3년 누적 봉사시간 및 상한 잔여 현황을 상세 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      responses:
+        '200':
+          description: 학생 봉사 통계 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/stats/summary:
+    get:
+      tags: *id007
+      summary: 교사/관리자 담당 학생 봉사 통계 요약표 및 85시간 미달자 조회
+      description: 담당 학급 또는 전교생의 3년 누적 봉사시간 현황표를 조회하며, 85시간 미달 학생(unmet_only=true)
+        필터링을 지원합니다.
+      parameters:
+      - $ref: '#/components/parameters/GradeParam'
+      - $ref: '#/components/parameters/ClassNoParam'
+      - name: unmet_only
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 봉사 통계 요약표 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenClassAccess'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/penalty-offset:
+    post:
+      tags: *id007
+      summary: 징계(선도) 봉사활동 등록 (졸업 85시간 실적 완전 제외)
+      description: 선도처분 등 징계 목적의 봉사시간을 등록합니다. 본 건은 is_disciplinary=TRUE,
+        is_counted_as_volunteer=FALSE로 강제되어 졸업 85시간 및 역량인증제 평가 점수 계산에서 엄격히 원천 제외됩니다. (담당 정담임/부담임, admin 전용 — PNT-06 벌점 상쇄 기능 폐지)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                student_id:
+                  type: integer
+                  example: 101
+                volunteer_hours:
+                  type: number
+                  example: 5.0
+                activity_date:
+                  type: string
+                  format: date
+                  example: '2026-11-16'
+                reason:
+                  type: string
+                  example: 선도위원회 특별 교육 및 교내 징계(선도) 봉사 5시간 이수
+              required:
+              - student_id
+              - volunteer_hours
+              - activity_date
+              - reason
+      responses:
+        '201':
+          description: 징계(선도) 봉사 등록 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /points:
+    post:
+      tags: *id007
+      summary: 학교 생활규정 기반 상벌점 부여 (교사 전용 / 벌점 10·20점 알림 트리거)
+      description: 교사(role=teacher) 전용으로 학생에게 생활규정 기반 상점 또는 벌점을 부여합니다. 관리자(admin)는 부여 불가(403 FORBIDDEN)이며, 벌점 부여 즉시 누적 벌점이 10점 또는 20점에 도달하면
+        담당 정담임/부담임에게만 자동 알림 이벤트가 생성됩니다 (admin 미수신).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                student_id:
+                  type: integer
+                  example: 101
+                rule_id:
+                  type: integer
+                  example: 21
+                type:
+                  type: string
+                  enum:
+                  - MERIT
+                  - DEMERIT
+                  example: DEMERIT
+                points:
+                  type: number
+                  example: -3.0
+                reason:
+                  type: string
+                  example: 소프트웨어 실습실 안전수칙 위반
+                occurred_at:
+                  type: string
+                  format: date
+                  example: '2026-11-16'
+                related_area:
+                  type: string
+                  default: 인성/직업의식
+              required:
+              - student_id
+              - rule_id
+              - type
+              - points
+              - occurred_at
+      responses:
+        '201':
+          description: 상벌점 부여 성공
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: *id007
+      summary: 상벌점 원장 내역 페이징 조회
+      description: 상벌점 부여 내역을 조회합니다. (학생 본인, 담당 정담임/부담임(본인 학급 격리), 관리자(admin) 열람 가능)
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      - $ref: '#/components/parameters/YearParam'
+      - name: type
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - MERIT
+          - DEMERIT
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 상벌점 내역 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /points/{point_id}:
+    patch:
+      tags: *id007
+      summary: 상벌점 내역 수정
+      description: 부여 교사 본인만 상벌점 점수 및 사유를 수정합니다. 단, 부여 교사가 논리 삭제(is_deleted=true)되었거나 교사 참조가 없는(teachers_id IS NULL) 경우에만 관리자(admin)로 수정 권한이 이관됩니다. 수정 이력은 merits_log에
+        영구 보존됩니다.
+      parameters:
+      - $ref: '#/components/parameters/PointIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                points:
+                  type: number
+                  example: -2.0
+                reason:
+                  type: string
+                  example: 사안 참작하여 벌점 1점 감경 조정
+                occurred_at:
+                  type: string
+                  format: date
+                  example: '2026-11-16'
+              required:
+              - points
+              - reason
+      responses:
+        '200':
+          description: 상벌점 수정 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      tags: *id007
+      summary: 상벌점 내역 삭제 (Soft Delete)
+      description: 부여 교사 본인만 상벌점 레코드를 논리 삭제 처리합니다. 단, 부여 교사가 논리 삭제(is_deleted=true)되었거나 teachers_id IS NULL인 경우에만 관리자(admin)로 삭제 권한이 이관되며, merits_log에 삭제 이력을 기록합니다.
+      parameters:
+      - $ref: '#/components/parameters/PointIdPath'
+      responses:
+        '200':
+          description: 상벌점 삭제 완료
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /points/notifications/threshold:
+    get:
+      tags: *id007
+      summary: 누적 벌점 10점 / 20점 임계치 초과 학생 알림 패널
+      description: 담당 정담임/부담임 전용(본인 학급 격리, admin 미수신)으로 누적 벌점 10점 또는 20점에 도달한 집중 지도 대상 학생 목록을
+        조회합니다.
+      parameters:
+      - name: level
+        in: query
+        required: false
+        schema:
+          type: integer
+          enum:
+          - 10
+          - 20
+      - $ref: '#/components/parameters/GradeParam'
+      - $ref: '#/components/parameters/ClassNoParam'
+      responses:
+        '200':
+          description: 임계치 알림 목록 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenClassAccess'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/graduates:
+    get:
+      tags: &id009
+      - Part D - Admin Ops & AI
+      summary: 졸업생 2년 보관 이력 및 만료 예정 목록 조회
+      description: 졸업일로부터 2년간 보관 중인 졸업생의 최종 점수, 인증 수여 상태 및 보관 만료 예정일(retention_until)을
+        조회합니다.
+      parameters:
+      - name: graduation_year
+        in: query
+        required: false
+        schema:
+          type: integer
+          example: 2025
+      - name: retention_expired_only
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 졸업생 보관 이력 조회 성공
+          content:
+            application/json:
+              schema: &id010
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/graduates/purge:
+    post:
+      tags: *id009
+      summary: 졸업생 2년 보관 만료 데이터 영구 정리 (GC/익명화)
+      description: 보관 기한(졸업 후 2년)이 만료된 졸업생의 개인정보 및 제출 증빙을 영구 삭제하거나 안전하게 익명화 처리합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dry_run:
+                  type: boolean
+                  default: true
+                retention_cutoff_date:
+                  type: string
+                  format: date
+                  example: '2024-02-28'
+              required:
+              - dry_run
+      responses:
+        '200':
+          description: 보관 만료 정리 완료
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/{user_uuid}/reset-password:
+    post:
+      tags: *id009
+      summary: 관리자 사용자 비밀번호 강제 초기화
+      description: 관리자가 특정 사용자의 비밀번호를 난수 임시 비밀번호로 초기화하고, must_change_password=true로
+        강제 설정하며 기존 발급 토큰을 전면 폐기합니다.
+      parameters:
+      - $ref: '#/components/parameters/UserUuidPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notify_email:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: 비밀번호 초기화 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/system/purge:
+    post:
+      tags:
+      - Part A - Platform & Auth
+      summary: 소프트 삭제 데이터 영구 정리 (Purge)
+      description: '유예 기간(예: 30일)이 경과한 논리 삭제(is_deleted=true) 레코드를 DB에서 영구 삭제합니다.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target:
+                  type: string
+                  enum:
+                  - users
+                  - submissions
+                  - points
+                  - all
+                  default: all
+                retention_days:
+                  type: integer
+                  default: 30
+              required:
+              - target
+      responses:
+        '200':
+          description: 영구 정리 완료
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/overview:
+    get:
+      tags: *id009
+      summary: 학교 역량인증 총괄 현황 통계 조회
+      description: 전교생 수, 학년별/영역별 인증 달성자 수, 미달자 수, 미심사 건수 및 최근 감사 로그 요약을 대시보드 형태로
+        조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      responses:
+        '200':
+          description: 총괄 통계 조회 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/export/stats:
+    get:
+      tags: *id009
+      summary: 학교 인증 통계 파일 내보내기 (다운로드 서명 티켓 발급)
+      description: 전교생 역량인증 및 상벌점 통계를 XLSX, CSV 또는 PDF로 내보내기 위한 60초 일회용 다운로드 티켓을 발급합니다.
+        학년별 영역 배점 차이를 엄격히 분리하여 왜곡을 방지합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      - name: format
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - xlsx
+          - csv
+          - pdf
+          default: xlsx
+      responses:
+        '200':
+          description: 통계 내보내기 티켓 발급 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/recalculate:
+    post:
+      tags: *id009
+      summary: 전교생 점수 일괄 재계산 및 이상치 보정
+      description: 평가 기준이나 등급 급간 변경 시 전교생(또는 특정 학년)의 점수를 calculator SSOT 엔진으로 일괄 재집계합니다.
+        fix_anomalies=true 시 이상치를 submissions_logs 스키마에 맞춰 정확히 기록 및 보정합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                grade:
+                  type: integer
+                  nullable: true
+                student_id:
+                  type: integer
+                  nullable: true
+                fix_anomalies:
+                  type: boolean
+                  default: false
+              required:
+              - year
+      responses:
+        '200':
+          description: 점수 재계산 완료
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /batch/tasks:
+    post:
+      tags: *id009
+      summary: 비동기 대용량 배치 작업 생성
+      description: 대용량 학생 등록, 실적 엑셀 등록, 전교생 재계산 등 장시간 소요 작업을 백그라운드 태스크로 등록하고 task_id를
+        발급합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                task_type:
+                  type: string
+                  enum:
+                  - EXCEL_STUDENTS_BATCH
+                  - EXCEL_SUBMISSIONS_BATCH
+                  - EXCEL_VOLUNTEER_BATCH
+                  - RECALCULATE_SCORES
+                  - NEIS_SYNC
+                payload:
+                  type: object
+              required:
+              - task_type
+              - payload
+      responses:
+        '202':
+          description: 배치 작업 등록 완료 (비동기 처리 시작)
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /batch/tasks/{task_id}:
+    get:
+      tags: *id009
+      summary: 비동기 작업 상태 및 진행률 폴링 조회
+      description: 발급된 task_id의 진행률(0~100%), 처리 건수, 총 건수, 오류 건수 및 완료 시 오류 CSV 다운로드
+        티켓을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/TaskIdPath'
+      responses:
+        '200':
+          description: 작업 상태 조회 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /batch/tasks/{task_id}/progress:
+    get:
+      tags: *id009
+      summary: SSE 기반 비동기 작업 진행률 실시간 스트림
+      description: Server-Sent Events (SSE)를 통해 백그라운드 배치 작업의 진행 상황을 실시간 스트리밍으로 수신합니다.
+        (3초 주기 keep-alive ping 포함)
+      parameters:
+      - $ref: '#/components/parameters/TaskIdPath'
+      responses:
+        '200':
+          description: SSE 이벤트 스트림 연결 성공
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: 'event: progress
+
+                  data: {"percentage": 85, "processed": 170, "total": 200}
+
+
+                  '
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /notifications/stream:
+    get:
+      tags:
+      - Part C - Volunteer & Points
+      summary: SSE 기반 실시간 사용자 알림 스트림
+      description: 벌점 10/20점 단계 경고 알림, 증빙 심사 완료 알림 등을 실시간 SSE 채널로 푸시 수신합니다.
+      responses:
+        '200':
+          description: SSE 알림 스트림 연결 성공
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: 'event: notification
+
+                  data: {"type": "DEMERIT_THRESHOLD", "level": 10, "message": "벌점
+                  10점 도달"}
+
+
+                  '
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/classify-submission:
+    post:
+      tags: *id009
+      summary: 증빙자료 평가 영역 및 세부 항목 AI 자동 분류
+      description: 학생이 입력한 활동명과 설명을 분석하여 가장 부합하는 5대 공식 영역 및 세부 평가 항목을 자동 추천합니다. PII
+        자동 마스킹 및 LLM 지연 시 내장 규칙 엔진 자동 폴백을 적용합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                detail:
+                  type: string
+                  example: 2026년 정기 정보처리기능사 실기 최종 합격
+                description:
+                  type: string
+                  example: 한국산업인력공단 발행 국가기술자격증 합격확인서 첨부
+              required:
+              - detail
+      responses:
+        '200':
+          description: AI 분류 추천 성공
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/student/chat:
+    post:
+      tags: *id009
+      summary: 학생 맞춤형 역량 달성 상담 AI 챗봇
+      description: 학생의 당해 학년도 및 3년 누적 역량인증 취득 현황과 봉사시간 데이터를 RAG 컨텍스트로 결합하여 1:1 맞춤형
+        취득 전략 상담을 제공합니다. (대화방 소유권 엄격 격리)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+                  example: 제가 3학년 졸업까지 어떤 영역을 더 보완해야 하나요?
+                conversation_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+              required:
+              - message
+      responses:
+        '200':
+          description: AI 상담 응답 성공
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/student/recommendations:
+    post:
+      tags: *id009
+      summary: 학생 미달 영역 진단 및 맞춤 활동 추천
+      description: 학생의 현재 등급 미달 영역(unmet_areas)을 진단하고, 취득 가능한 교내외 자격증, 프로그램, 봉사활동을
+        추천합니다.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                student_id:
+                  type: integer
+                  nullable: true
+      responses:
+        '200':
+          description: AI 활동 추천 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/teacher/review-draft:
+    post:
+      tags: *id009
+      summary: 교사용 증빙 심사의견 및 배점 AI 초안 작성
+      description: 교사가 증빙을 심사할 때 지침 기준과 학생 제출 내용을 대조 분석하여 권장 승인 상태, 배점 제안, 검토 의견 초안을
+        생성합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                submission_id:
+                  type: integer
+                  example: 501
+                area:
+                  type: string
+                  example: 전문기술역량
+                item_name:
+                  type: string
+                  example: 정보처리기능사 취득
+                detail:
+                  type: string
+                  example: 2026년 정기 1회 기능사 합격
+                description:
+                  type: string
+                  example: 합격확인서 첨부
+                max_score:
+                  type: number
+                  example: 50.0
+              required:
+              - submission_id
+              - area
+              - item_name
+              - max_score
+      responses:
+        '200':
+          description: AI 심사 초안 생성 완료
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/teacher/chat:
+    post:
+      tags: *id009
+      summary: 교사용 학급 지도 Copilot 챗봇
+      description: 정담임/부담임의 담당 학급(또는 관리자의 전교) 학생 인증 및 상벌점 현황 데이터를 기반으로 미달자 지도 방안, 집중 관리 대상을 상담하는
+        Copilot 챗봇입니다. (정담임/부담임의 타 학급 조회 시 403 FORBIDDEN_CLASS_ACCESS 차단)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+                  example: 우리 반에서 벌점 10점 초과자 및 봉사 미달 위험군 학생 현황 알려줘
+                conversation_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+                grade:
+                  type: integer
+                  nullable: true
+                class_no:
+                  type: integer
+                  nullable: true
+              required:
+              - message
+      responses:
+        '200':
+          description: AI 교사 상담 응답 성공
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenClassAccess'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/admin/summary-report:
+    post:
+      tags: *id009
+      summary: 관리자 학년도 종합 분석 보고서 AI 자동 생성
+      description: 전교생 인증 통계, 영역별 취득률, 취약 영역 및 전년 대비 추세를 종합 분석하여 마크다운 포맷의 총괄 보고서 및
+        학교장 결재용 개선 권고안을 생성합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                grade:
+                  type: integer
+                  nullable: true
+              required:
+              - year
+      responses:
+        '200':
+          description: AI 총괄 리포트 생성 성공
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /ai/admin/audit-anomalies:
+    post:
+      tags: *id009
+      summary: 부정 의심 제출 및 이상 징후 AI 교차 감사
+      description: 5대 감사 룰(배점 만점 초과, 비활성 항목 승인, 동일 증빙 중복 제출, 3초 이내 초고속 심사, 과다 상벌점
+        몰아주기)을 기반으로 전체 제출 데이터를 교차 분석하여 이상치 리포트를 생성합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                threshold:
+                  type: number
+                  default: 20.0
+                limit:
+                  type: integer
+                  default: 50
+              required:
+              - year
+      responses:
+        '200':
+          description: 이상 징후 감사 완료
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/audit-logs:
+    get:
+      tags:
+      - Part A - Platform & Auth
+      summary: 통합 감사 로그 조회
+      description: 시스템 변경, 증빙 심사, 상벌점 부여/수정, 학적 진급, 봉사시간 승인 이력 등 통합 감사 로그를 다차원 필터링으로
+        페이징 조회합니다.
+      parameters:
+      - name: log_type
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - SYSTEM
+          - SUBMISSIONS
+          - POINTS
+          - PROMOTION
+          - VOLUNTEER
+      - name: actor_role
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - student
+          - teacher
+          - admin
+      - name: start_date
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: end_date
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 감사 로그 조회 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/storage/gc:
+    post:
+      tags:
+      - Part A - Platform & Auth
+      summary: 스토리지 고아 파일 정리 (GC)
+      description: 디스크에 저장되었으나 DB 레코드에 바인딩되지 않고 유예 기간(기본 1시간)이 경과한 임시 파일들을 검사하고 삭제합니다.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                dry_run:
+                  type: boolean
+                  default: true
+                grace_period_hours:
+                  type: integer
+                  default: 1
+      responses:
+        '200':
+          description: 스토리지 GC 완료
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /volunteer/criteria:
+    get:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 봉사시간 목표 및 상한 규칙 기준 조회
+      description: 공식 봉사시간 목표(85시간) 및 일일(평일 2h/최대8h, 휴일 8h), 학기(교내도우미 20h) 상한 기준을
+        조회합니다.
+      responses:
+        '200':
+          description: 봉사 기준 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 봉사시간 목표 및 상한 규칙 설정 수정
+      description: 관리자가 봉사시간 목표치 및 상한 규정을 수정합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VolunteerConfig'
+      responses:
+        '200':
+          description: 봉사 기준 수정 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /merit/rules:
+    get:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 생활규정 상벌점 항목 및 배점 목록 조회
+      description: 학교 생활규정에 정의된 상점 및 벌점 항목 마스터 목록(항목명, 기본 배점, 유형)을 드롭다운 선택용으로 조회합니다.
+      parameters:
+      - name: type
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - MERIT
+          - DEMERIT
+      - name: category
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 생활규정 목록 조회 성공
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 생활규정 상벌점 항목 추가 (관리자)
+      description: 관리자가 학교 생활인권규정 상벌점 항목(항목명, 코드, 유형, 기본 점수)을 등록하거나 수정합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rule_code:
+                  type: string
+                  example: MR-15
+                category:
+                  type: string
+                  example: 기본생활습관
+                name:
+                  type: string
+                  example: 모범 기숙사 생활 실천
+                type:
+                  type: string
+                  enum:
+                  - MERIT
+                  - DEMERIT
+                  example: MERIT
+                default_points:
+                  type: number
+                  example: 2.0
+                is_active:
+                  type: boolean
+                  default: true
+              required:
+              - rule_code
+              - category
+              - name
+              - type
+              - default_points
+      responses:
+        '201':
+          description: 생활규정 항목 등록 완료
+          content:
+            application/json:
+              schema: *id008
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /merit/rules/{id}:
+    delete:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 생활규정 상벌점 항목 삭제 (관리자)
+      description: 관리자가 특정 생활규정 항목을 비활성화(Soft Delete)합니다.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+        description: 생활규정 항목 ID
+      responses:
+        '200':
+          description: 항목 비활성화 완료
+          content:
+            application/json:
+              schema: *id008
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    put:
+      tags:
+      - Part C - Volunteer & Points
+      summary: 생활규정 상벌점 항목 수정 (관리자)
+      description: 관리자가 기존 생활규정 상벌점 항목의 명칭, 배점, 유형을 수정합니다.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+        description: 생활규정 항목 ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  example: 실습실 안전수칙 위반
+                type:
+                  type: string
+                  enum:
+                  - MERIT
+                  - DEMERIT
+                  example: DEMERIT
+                points:
+                  type: number
+                  example: -3.0
+                description:
+                  type: string
+                  example: 실습실 보호장구 미착용 등
+                is_active:
+                  type: boolean
+                  example: true
+      responses:
+        '200':
+          description: 규칙 수정 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/approve:
+    patch:
+      tags:
+      - Part B - Certification Core
+      summary: 교사 확인 평가 승인 (2단계 확인 평가)
+      description: '해당 학생의 정담임/부담임(전용)이 학생 증빙 제출물을 확인하고 점수를 부여하여 승인(status_code: 3)합니다. 타 학급 담임·일반교사·관리자 승인 시 403 반환 및
+        낙관적 락 version 검증을 수행합니다.'
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                score:
+                  type: number
+                  example: 50.0
+                  description: 부여 점수
+                comment:
+                  type: string
+                  example: 자격증 취득 및 등록대장 대조 확인
+                  description: 확인 평가 의견
+                version:
+                  type: integer
+                  example: 1
+                  description: 낙관적 락 버전
+              required:
+              - score
+              - version
+      responses:
+        '200':
+          description: 증빙 확인 승인 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /submissions/{submission_id}/reject:
+    patch:
+      tags:
+      - Part B - Certification Core
+      summary: 교사 증빙 반려 또는 재제출 요청
+      description: '해당 학생의 정담임/부담임(전용)이 증빙 제출물을 반려(status_code: 4)하거나 보완 재제출 요청(status_code:
+        5)을 처리합니다.'
+      parameters:
+      - $ref: '#/components/parameters/SubmissionIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status_code:
+                  type: integer
+                  enum:
+                  - 4
+                  - 5
+                  example: 5
+                  description: '4: 반려, 5: 재제출요청'
+                comment:
+                  type: string
+                  example: 자격증 취득일자가 누락되어 있으니 재첨부 바랍니다.
+                  description: 반려/재제출 사유
+                version:
+                  type: integer
+                  example: 1
+                  description: 낙관적 락 버전
+              required:
+              - status_code
+              - comment
+              - version
+      responses:
+        '200':
+          description: 반려 또는 재제출 요청 처리 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/OptimisticLockConflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/invitations:
+    get:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 회원가입 초대 코드 목록 조회
+      description: 생성된 회원가입 초대 코드 목록, 역할, 만료일 및 사용 여부를 조회합니다.
+      parameters:
+      - name: role
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - student
+          - teacher
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 초대 코드 목록 조회 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 회원가입 초대 코드 일괄 생성
+      description: 지정된 역할(학생 또는 교사)의 회원가입용 일회용 초대 코드를 N개 일괄 발급합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role:
+                  type: string
+                  enum:
+                  - student
+                  - teacher
+                  example: student
+                count:
+                  type: integer
+                  minimum: 1
+                  maximum: 200
+                  example: 80
+                expires_days:
+                  type: integer
+                  default: 14
+                memo:
+                  type: string
+                  example: 2026학년도 신입생 가입 초대
+              required:
+              - role
+              - count
+      responses:
+        '201':
+          description: 초대 코드 생성 완료
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/invitations/{code}:
+    delete:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 초대 코드 폐기
+      description: 미사용 상태의 초대 코드를 강제 만료/폐기합니다.
+      parameters:
+      - name: code
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 초대 코드 폐기 완료
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/{user_uuid}/soft-delete:
+    patch:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 사용자 계정 비활성화 (Soft-Delete)
+      description: 관리자가 사용자 계정을 비활성화(is_deleted=true) 처리하고 모든 활성 세션을 즉시 무효화합니다.
+      parameters:
+      - $ref: '#/components/parameters/UserUuidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  example: 전출/퇴학 처리에 따른 계정 비활성화
+              required:
+              - reason
+      responses:
+        '200':
+          description: 계정 비활성화 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/{user_uuid}/restore:
+    patch:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 사용자 계정 복구
+      description: 비활성화(Soft-Delete) 상태인 사용자 계정을 정상 복구(is_deleted=false)합니다.
+      parameters:
+      - $ref: '#/components/parameters/UserUuidPath'
+      responses:
+        '200':
+          description: 계정 복구 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/neis/school-info:
+    get:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: NEIS 학교 / 학급 / 교원 정보 연동 조회
+      description: 교육행정정보시스템(NEIS) Open API를 연동하여 학교 기본 정보, 학급 목록, 교원 명단을 조회합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      responses:
+        '200':
+          description: NEIS 정보 조회 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/neis/sync-students:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: NEIS 학급 학생 일괄 동기화
+      description: NEIS 학급 명렬 데이터를 바탕으로 학생 계정 및 학적 레코드를 일괄 동기화/생성합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                year:
+                  type: integer
+                  example: 2026
+                grade:
+                  type: integer
+                  example: 1
+                class_no:
+                  type: integer
+                  example: 1
+              required:
+              - year
+              - grade
+              - class_no
+      responses:
+        '200':
+          description: NEIS 학생 동기화 완료
+          content:
+            application/json:
+              schema: *id010
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/neis/export-record:
+    get:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: NEIS 생활기록부 입력 양식 결과 내보내기
+      description: 인증제 최종 평가 결과를 NEIS 생활기록부 '개인별 세부능력 및 특기사항' 입력 서식에 맞춰 XLSX/TXT 파일로
+        내보내기 위한 다운로드 티켓을 발급합니다.
+      parameters:
+      - $ref: '#/components/parameters/YearParam'
+      - $ref: '#/components/parameters/GradeParam'
+      - name: format
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - xlsx
+          - txt
+          default: xlsx
+      responses:
+        '200':
+          description: NEIS 결과 내보내기 티켓 발급 성공
+          content:
+            application/json:
+              schema: *id010
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/neis/classes:
+    get:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: NEIS 개설 학급 목록 조회
+      description: NEIS API를 통해 학교에 등록된 학년별 개설 학급 목록 및 담임교사 정보를 조회합니다.
+      parameters:
+      - name: year
+        in: query
+        required: false
+        schema:
+          type: integer
+          example: 2026
+        description: 조회 학년도
+      - name: grade
+        in: query
+        required: false
+        schema:
+          type: integer
+          enum:
+          - 1
+          - 2
+          - 3
+          example: 2
+        description: 조회 학년
+      responses:
+        '200':
+          description: 학급 목록 조회 성공
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/promotions/prepare:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: '진급 Step 1: 대상연도 준비 및 기준 복제'
+      description: 새 학년도 진급을 시작하기 위해 대상 학년도를 GRACE_PERIOD 상태로 준비하고 이전 연도 평가 기준 및 배점
+        규칙을 복제합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_year:
+                  type: integer
+                  example: 2027
+                  description: 진급 대상 학년도
+                source_year:
+                  type: integer
+                  example: 2026
+                  description: 기준 복제 원본 학년도
+              required:
+              - target_year
+              - source_year
+      responses:
+        '200':
+          description: 대상 학년도 준비 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/promotions/assignments/upload:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: '진급 Step 2: 반편성 엑셀 업로드'
+      description: 새 학년도 반편성 명렬 엑셀 파일을 업로드하여 불변 고유키 매칭 버퍼에 적재하고 roster_token을 발급받습니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 반편성 Excel (.xlsx)
+                target_year:
+                  type: integer
+                  example: 2027
+                  description: 대상 학년도
+              required:
+              - file
+              - target_year
+      responses:
+        '200':
+          description: 반편성 엑셀 업로드 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/promotions/preview:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: '진급 Step 3: 시뮬레이션 미리보기 (Dry-Run Preview)'
+      description: 업로드된 반편성 roster_token을 바탕으로 정상 진급, 전입, 전출, 유급, 휴학, 자퇴, 졸업생 분류 매칭
+        결과를 시뮬레이션하여 반환합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                roster_token:
+                  type: string
+                  example: roster_token_9f8a1b2c
+                  description: 반편성 토큰
+                target_year:
+                  type: integer
+                  example: 2027
+                  description: 대상 학년도
+              required:
+              - roster_token
+              - target_year
+      responses:
+        '200':
+          description: 진급 시뮬레이션 미리보기 생성 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/promotions/students/{student_id}/status:
+    patch:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: '진급 Step 3-1: 학적 변동자 상태 수동 지정'
+      description: 진급 시뮬레이션 중 전입/전출/유급/휴학/자퇴 등 학적 변동자의 상태를 수동으로 지정하고 사유를 기록합니다.
+      parameters:
+      - $ref: '#/components/parameters/StudentIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                roster_token:
+                  type: string
+                  example: roster_token_9f8a1b2c
+                enrollment_status:
+                  type: string
+                  enum:
+                  - ENROLLED
+                  - LEAVE
+                  - DROPOUT
+                  - TRANSFERRED_OUT
+                  - GRADUATED
+                  example: TRANSFERRED_OUT
+                reason:
+                  type: string
+                  example: 타 시도 마이스터고 전출 확정
+              required:
+              - roster_token
+              - enrollment_status
+      responses:
+        '200':
+          description: 학적 변동 상태 지정 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/promotions/teachers/reassign:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: '진급 Step 4-1: 교사 담임/위임 권한 재배정'
+      description: 새 학년도에 맞춰 교사의 담당 학년/반, 직책(정담임/부담임/일반교사) 및 관리자 위임 권한을 일괄 재배정합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_year:
+                  type: integer
+                  example: 2027
+                mappings:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      teacher_id:
+                        type: integer
+                        example: 11
+                      grade:
+                        type: integer
+                        example: 2
+                      class_num:
+                        type: integer
+                        example: 1
+                      position:
+                        type: string
+                        enum:
+                        - 정담임
+                        - 부담임
+                        - 일반교사
+                        example: 정담임
+                      delegated_permissions:
+                        type: array
+                        items:
+                          type: string
+                          enum:
+                          - EXCEL_UPLOAD
+                          - BATCH_CONFIRM
+                          - COMMITTEE_DELIBERATE
+                        example:
+                        - BATCH_CONFIRM
+                    required:
+                    - teacher_id
+                    - position
+              required:
+              - target_year
+              - mappings
+      responses:
+        '200':
+          description: 교사 권한 재배정 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/promotions/confirm:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: '진급 Step 4-2: 새 학년도 진급 최종 확정 처리'
+      description: 검수가 완료된 진급 시뮬레이션 데이터를 최종 확정하여 새 학년도 학적 레코드를 원자적으로 생성하고 학년/반/번호를
+        갱신합니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_year:
+                  type: integer
+                  example: 2027
+                roster_token:
+                  type: string
+                  example: roster_token_9f8a1b2c
+              required:
+              - target_year
+              - roster_token
+      responses:
+        '200':
+          description: 진급 최종 확정 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users:
+    get:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 사용자 계정 목록 페이징 조회
+      description: 관리자가 가입된 전체 사용자(학생, 교원, 관리자) 목록을 역할, 삭제 여부, 검색어로 필터링하여 페이징 조회합니다.
+      parameters:
+      - name: role
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - student
+          - teacher
+          - admin
+        description: 역할 필터
+      - name: is_deleted
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+        description: 비활성화(Soft-Delete) 계정 포함 여부
+      - name: search
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 이름 또는 ID/이메일 검색어
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/SizeParam'
+      responses:
+        '200':
+          description: 사용자 목록 조회 성공
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/batch/students:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 학생 명단 Excel 일괄 등록
+      description: 관리자가 신입생 및 재학생 명단 Excel 파일을 일괄 업로드하여 학생 사용자 계정과 기본 학적 정보를 일괄 생성합니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 학생 명단 Excel 파일 (.xlsx)
+                target_year:
+                  type: integer
+                  example: 2026
+                  description: 등록 대상 학년도
+              required:
+              - file
+              - target_year
+      responses:
+        '200':
+          description: 학생 명단 일괄 등록 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /admin/users/batch/teachers:
+    post:
+      tags:
+      - Part D - Admin Ops & AI
+      summary: 교원 명단 Excel 일괄 등록
+      description: 관리자가 교원 명단 Excel 파일을 업로드하여 교사 계정 및 직책(정담임/부담임/일반교사), 담당학급을 일괄 등록합니다.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 교원 명단 Excel 파일 (.xlsx)
+              required:
+              - file
+      responses:
+        '200':
+          description: 교원 명단 일괄 등록 완료
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrFormatSuccess'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
