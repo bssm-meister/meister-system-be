@@ -418,6 +418,7 @@ components:
             - EXCEL_UPLOAD
             - BATCH_CONFIRM
             - COMMITTEE_DELIBERATE
+            - DEMERIT_ALERT_RECEIVER
           nullable: true
           example:
           - BATCH_CONFIRM
@@ -689,6 +690,7 @@ components:
           - EXCEL_UPLOAD
           - BATCH_CONFIRM
           - COMMITTEE_DELIBERATE
+          - DEMERIT_ALERT_RECEIVER
         merit_categories:
           type: array
           items:
@@ -6350,6 +6352,7 @@ paths:
                           - EXCEL_UPLOAD
                           - BATCH_CONFIRM
                           - COMMITTEE_DELIBERATE
+                          - DEMERIT_ALERT_RECEIVER
                         example:
                         - BATCH_CONFIRM
                     required:
