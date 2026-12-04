@@ -8,9 +8,24 @@ import json
 import logging
 from typing import Any, Dict, Optional, Union
 
+from core.exceptions import AppException, ErrorCode
+
 logger = logging.getLogger("meister.audit")
 
 REDACTED_VALUE = "[REDACTED]"
+
+CRITICAL_AUDIT_ACTIONS = frozenset(
+    {
+        "ADMIN_RESET_PASSWORD",
+        "PASSWORD_CHANGE",
+        "FORCE_CHANGE_PASSWORD",
+        "ROLE_CHANGE",
+        "DELEGATED_PERMISSION_CHANGE",
+        "SCORE_MODIFY",
+        "PROMOTION_CONFIRM",
+        "PII_PURGE",
+    }
+)
 
 SENSITIVE_KEYS = frozenset(
     {
@@ -78,10 +93,13 @@ async def write_audit_log(
     target_name: Optional[str] = None,
     ip_address: Optional[str] = None,
     details: Optional[Any] = None,
+    raise_on_error: Optional[bool] = None,
 ) -> None:
     """
     `system_audit_logs` 테이블에 파라미터 바인딩으로 감사 로그를 기록합니다.
     details 내 민감 정보는 저장 전에 자동으로 `[REDACTED]` 처리됩니다.
+    - `raise_on_error=True` 또는 `CRITICAL_AUDIT_ACTIONS`에 해당하는 민감 액션은
+      감사 로그 기록 실패 시 예외를 삼키지 않고 즉시 전파하여 트랜잭션을 중단합니다.
     """
     details_json: Optional[str] = None
     if details is not None:
@@ -126,7 +144,17 @@ async def write_audit_log(
                 ),
             )
     except Exception as exc:
-        logger.warning("감사 로그 기록 실패 [%s/%s]: %s", action_type, target_type, type(exc).__name__)
+        logger.error("감사 로그 기록 실패 [%s/%s]: %s", action_type, target_type, type(exc).__name__)
+        should_raise = (
+            raise_on_error
+            if raise_on_error is not None
+            else (action_type.strip().upper() in CRITICAL_AUDIT_ACTIONS)
+        )
+        if should_raise:
+            raise AppException(
+                ErrorCode.INTERNAL_SERVER_ERROR,
+                "감사 로그 기록에 실패하여 보안상 요청을 중단했습니다.",
+            ) from exc
 
 
 async def record_audit_log(
@@ -138,6 +166,7 @@ async def record_audit_log(
     target_name: Optional[str] = None,
     details: Optional[Any] = None,
     ip_address: Optional[str] = None,
+    raise_on_error: Optional[bool] = None,
 ) -> None:
     """Actor 객체 또는 dict를 받아 `write_audit_log`로 위임하는 편의 래퍼."""
     actor_uuid = None
@@ -169,4 +198,5 @@ async def record_audit_log(
         target_name=target_name,
         ip_address=ip_address,
         details=details,
+        raise_on_error=raise_on_error,
     )
