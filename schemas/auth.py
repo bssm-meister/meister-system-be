@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from schemas.common import StrictBaseModel
 
@@ -109,3 +109,20 @@ class SystemPurgeRequest(StrictBaseModel):
 
     retention_days: int = Field(default=730, ge=1, le=3650, description="보관 일수 기준 (기본 2년)")
     dry_run: bool = Field(default=False, description="시뮬레이션 모드 여부")
+
+
+class UploadFileResponse(BaseModel):
+    """[STOR-01] 파일 업로드 응답 DTO."""
+
+    file_path: str
+    original_filename: str
+    file_size: int
+    content_type: str
+
+
+class UploadTicketResponse(BaseModel):
+    """[STOR-02] 60초 일회용 다운로드 티켓 응답 DTO."""
+
+    ticket: str
+    download_url: str
+    expires_in: int

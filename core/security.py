@@ -343,6 +343,15 @@ end
 return {'OK', attempts, otp}
 """
 
+_LUA_CONSUME_ONCE = """
+local val = redis.call('GET', KEYS[1])
+if not val then
+    return nil
+end
+redis.call('DEL', KEYS[1])
+return val
+"""
+
 
 async def store_refresh_token(
     redis: Any,
@@ -515,6 +524,14 @@ async def verify_and_track_otp_attempt(
         raise AppException(ErrorCode.OTP_MAX_ATTEMPTS_EXCEEDED)
 
     raise AppException(ErrorCode.INVALID_OTP_CODE)
+
+
+async def consume_one_time_key(redis: Any, key: str) -> Optional[str]:
+    """Redis에서 일회용 키를 Lua 스크립트로 원자적으로 조회 및 삭제합니다."""
+    raw = await redis.eval(_LUA_CONSUME_ONCE, 1, key)
+    if raw is None:
+        return None
+    return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
 
 
 async def blacklist_token(redis: Any, jti: str, ttl_seconds: int) -> None:

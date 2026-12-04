@@ -5,7 +5,7 @@ routers/uploads.py - 파일 업로드 및 60초 1회용 다운로드 티켓 스�
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -22,14 +22,18 @@ from core.security import (
     get_client_ip,
 )
 from core.storage import open_download_stream, save_upload_file
-from schemas.auth import UploadTicketRequest
+from schemas.auth import UploadFileResponse, UploadTicketRequest, UploadTicketResponse
 from schemas.common import SrFormat
 
 uploads_router = APIRouter(prefix="/uploads", tags=["Part A - Platform & Auth"])
 _ADMIN_ONLY_UPLOAD_CATEGORIES = frozenset({"system", "exports"})
 
 
-@uploads_router.post("", status_code=status.HTTP_201_CREATED)
+@uploads_router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SrFormat[UploadFileResponse],
+)
 async def upload_file(
     request: Request,
     file: UploadFile = File(..., description="업로드할 파일 (최대 50MB, 19종 확장자 및 매직바이트 검증)"),
@@ -37,7 +41,7 @@ async def upload_file(
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> SrFormat[UploadFileResponse]:
     """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 / Rate Limit / 카테고리 RBAC 검증)."""
     await check_rate_limit(redis, f"rl:upload:{actor.uuid}", limit=30, window_seconds=60)
 
@@ -59,25 +63,28 @@ async def upload_file(
     )
 
     return SrFormat.ok(
-        data={
-            "file_path": saved["relative_path"],
-            "original_filename": saved["original_filename"],
-            "file_size": saved["file_size"],
-            "content_type": saved["content_type"],
-        },
+        data=UploadFileResponse(
+            file_path=saved["relative_path"],
+            original_filename=saved["original_filename"],
+            file_size=saved["file_size"],
+            content_type=saved["content_type"],
+        ),
         message="파일이 성공적으로 업로드되었습니다.",
         status_code=201,
-    ).model_dump()
+    )
 
 
-@uploads_router.post("/ticket")
+@uploads_router.post(
+    "/ticket",
+    response_model=SrFormat[UploadTicketResponse],
+)
 async def issue_upload_ticket(
     req: UploadTicketRequest,
     request: Request,
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> SrFormat[UploadTicketResponse]:
     """[STOR-02] 파일 소유권 및 학급 스코프 검증 후 60초 일회용 다운로드 티켓 발급."""
     await authorize_file_ownership(actor, req.file_path, conn, request=request)
 
@@ -93,13 +100,13 @@ async def issue_upload_ticket(
         ttl_seconds=60,
     )
     return SrFormat.ok(
-        data={
-            "ticket": ticket,
-            "download_url": f"/api/v2/uploads/{clean_rel}?ticket={ticket}",
-            "expires_in": 60,
-        },
+        data=UploadTicketResponse(
+            ticket=ticket,
+            download_url=f"/api/v2/uploads/{clean_rel}?ticket={ticket}",
+            expires_in=60,
+        ),
         message="다운로드 티켓이 발급되었습니다. (유효시간: 60초, 1회용)",
-    ).model_dump()
+    )
 
 
 @uploads_router.get("/{file_path:path}")
