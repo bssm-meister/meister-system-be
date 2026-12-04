@@ -409,3 +409,223 @@ async def test_audit_redaction_pagination_and_optimistic_lock(db_conn: Any, db_s
     with pytest.raises(AppException) as e_conflict:
         await assert_optimistic_lock(db_conn, "submissions", "submission_id", 55, 1, rowcount=0)
     assert e_conflict.value.error_code == ErrorCode.OPTIMISTIC_LOCK_CONFLICT
+
+
+@pytest.mark.security
+@pytest.mark.asyncio
+async def test_audit_critical_action_raises_on_db_error() -> None:
+    class _BrokenConn:
+        def cursor(self) -> Any:
+            raise RuntimeError("db down")
+
+    # 비핵심 액션은 기본적으로 예외를 삼켜 서비스 중단을 방지
+    await write_audit_log(
+        _BrokenConn(),
+        actor_uuid="u1",
+        action_type="LOGIN",
+        target_type="users",
+    )
+
+    # 민감 액션(CRITICAL_AUDIT_ACTIONS) 또는 raise_on_error=True는 즉시 실패 전파
+    with pytest.raises(AppException) as e_crit:
+        await write_audit_log(
+            _BrokenConn(),
+            actor_uuid="u1",
+            action_type="ADMIN_RESET_PASSWORD",
+            target_type="users",
+        )
+    assert e_crit.value.error_code == ErrorCode.INTERNAL_SERVER_ERROR
+
+    with pytest.raises(AppException) as e_forced:
+        await write_audit_log(
+            _BrokenConn(),
+            actor_uuid="u1",
+            action_type="CUSTOM_ACTION",
+            target_type="users",
+            raise_on_error=True,
+        )
+    assert e_forced.value.error_code == ErrorCode.INTERNAL_SERVER_ERROR
+
+
+@pytest.mark.security
+def test_trusted_proxy_does_not_trust_arbitrary_docker_subnet() -> None:
+    from core.security import is_trusted_proxy
+
+    assert is_trusted_proxy("127.0.0.1") is True
+    assert is_trusted_proxy("::1") is True
+    # 기본 설정(TRUSTED_PROXIES에 172.16.0.0/12 미포함)에서 임의 172.x 사설망은 신뢰하지 않아야 함
+    assert is_trusted_proxy("172.18.0.5") is False
+
+
+@pytest.mark.security
+def test_security_utils_excel_zipbomb_and_ssrf() -> None:
+    import zipfile
+    from decimal import Decimal
+    from core.security_utils import (
+        contains_excel_formula,
+        is_blocked_ip,
+        sanitize_excel_cell,
+        sanitize_excel_row,
+        validate_external_url,
+        validate_zip_bomb,
+    )
+
+    # 1) Excel 수식 인젝션 방어
+    assert contains_excel_formula("=cmd|'/C calc'!A0") is True
+    assert sanitize_excel_cell("=SUM(A1:A2)") == "'=SUM(A1:A2)"
+    assert sanitize_excel_cell("+1+1") == "'+1+1"
+    assert sanitize_excel_cell("@SUM(1,1)") == "'@SUM(1,1)"
+    assert sanitize_excel_cell(-10) == -10
+    assert sanitize_excel_cell(Decimal("-5.50")) == Decimal("-5.50")
+    assert sanitize_excel_row(["홍길동", "=1+1", 95]) == ["홍길동", "'=1+1", 95]
+
+    # 2) Zip Bomb & 경로순회 방어
+    buf_bomb = io.BytesIO()
+    with zipfile.ZipFile(buf_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb.txt", b"A" * (1024 * 512))
+    with pytest.raises(AppException) as e_ratio:
+        validate_zip_bomb(buf_bomb.getvalue(), max_ratio=10.0)
+    assert e_ratio.value.error_code == ErrorCode.INVALID_FILE_TYPE
+
+    buf_trav = io.BytesIO()
+    with zipfile.ZipFile(buf_trav, "w") as zf:
+        zf.writestr("../../evil.txt", b"hello")
+    with pytest.raises(AppException) as e_trav:
+        validate_zip_bomb(buf_trav.getvalue())
+    assert e_trav.value.error_code == ErrorCode.INVALID_FILE_TYPE
+
+    # 3) SSRF 방어 (사설·루프백·메타데이터·IPv4-mapped IPv6·비허용 스킴 차단)
+    assert is_blocked_ip("127.0.0.1") is True
+    assert is_blocked_ip("169.254.169.254") is True
+    assert is_blocked_ip("10.0.0.1") is True
+    assert is_blocked_ip("::ffff:127.0.0.1") is True
+    assert is_blocked_ip("8.8.8.8") is False
+
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://open.neis.go.kr/hub/schoolInfo",
+        "https://localhost/admin",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1:8000/health",
+    ):
+        with pytest.raises(AppException):
+            validate_external_url(bad_url, resolve_dns=False)
+
+    assert (
+        validate_external_url(
+            "https://open.neis.go.kr/hub/schoolInfo",
+            allowed_hosts=["open.neis.go.kr"],
+            resolve_dns=False,
+        )
+        == "https://open.neis.go.kr/hub/schoolInfo"
+    )
+
+
+@pytest.mark.asyncio
+async def test_performance_redis_mget_get_db_skip_rollback_and_pool_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import database as db_mod
+    from tests.conftest import InMemoryRawRedis
+
+    # 1) StrictRedisWrapper.mget 정상 반환 및 장애 시 Fail-Closed
+    raw = InMemoryRawRedis()
+    await raw.set("k1", "v1")
+    await raw.set("k3", "v3")
+    wrapper = StrictRedisWrapper(raw, breaker=CircuitBreaker(failure_threshold=2, window_seconds=5.0))
+    assert await wrapper.mget("k1", "k2", "k3") == ["v1", None, "v3"]
+    assert await wrapper.mget() == []
+
+    raw.fail_with = TimeoutError("redis timeout")
+    with pytest.raises(RedisUnavailableError):
+        await wrapper.mget("k1", "k2")
+
+    # 2) get_db()가 autocommit=True 커넥션에서 불필요한 rollback/autocommit(True) 왕복을 생략하는지 검증
+    class _SpyConn:
+        def __init__(self, autocommit_state: bool) -> None:
+            self._ac = autocommit_state
+            self.rollback_calls = 0
+            self.autocommit_calls = 0
+
+        def get_autocommit(self) -> bool:
+            return self._ac
+
+        async def rollback(self) -> None:
+            self.rollback_calls += 1
+
+        async def autocommit(self, flag: bool) -> None:
+            self.autocommit_calls += 1
+            self._ac = flag
+
+    class _FakePool:
+        def __init__(self, conn_obj: _SpyConn) -> None:
+            self._conn = conn_obj
+
+        def acquire(self) -> Any:
+            conn_obj = self._conn
+
+            class _Ctx:
+                async def __aenter__(self) -> _SpyConn:
+                    return conn_obj
+
+                async def __aexit__(self, *_args: Any) -> None:
+                    return None
+
+            return _Ctx()
+
+    read_conn = _SpyConn(autocommit_state=True)
+    monkeypatch.setattr(db_mod, "pool", _FakePool(read_conn))
+    gen = db_mod.get_db()
+    yielded = await anext(gen)
+    assert yielded is read_conn
+    with pytest.raises(StopAsyncIteration):
+        await anext(gen)
+    assert read_conn.rollback_calls == 0
+    assert read_conn.autocommit_calls == 0
+
+    tx_conn = _SpyConn(autocommit_state=False)
+    monkeypatch.setattr(db_mod, "pool", _FakePool(tx_conn))
+    gen2 = db_mod.get_db()
+    yielded2 = await anext(gen2)
+    assert yielded2 is tx_conn
+    with pytest.raises(StopAsyncIteration):
+        await anext(gen2)
+    assert tx_conn.rollback_calls == 1
+    assert tx_conn.autocommit_calls == 1
+
+    # 3) 4워커 기준 기본 커넥션 풀 상한 검증
+    cfg = load_settings({})
+    assert cfg.DATABASE_POOL_MIN == 2
+    assert cfg.DATABASE_POOL_MAX == 15
+    assert cfg.REDIS_POOL_MAX == 25
+
+
+@pytest.mark.asyncio
+async def test_dynamic_settings_reload_and_consume_one_time_key() -> None:
+    from core.config import reload_settings, reset_settings_cache
+    from core.security import consume_one_time_key
+    from tests.conftest import InMemoryRawRedis
+
+    try:
+        reloaded = reload_settings(
+            {
+                "AI_PROVIDER": "gemini",
+                "AI_MODEL": "gemini-2.5-pro",
+                "AI_TIMEOUT_SECONDS": "15",
+            }
+        )
+        assert reloaded.AI_PROVIDER == "gemini"
+        assert reloaded.AI_MODEL == "gemini-2.5-pro"
+        assert reloaded.AI_TIMEOUT_SECONDS == 15.0
+        assert get_settings().AI_PROVIDER == "gemini"
+    finally:
+        reset_settings_cache()
+
+    assert get_settings().AI_PROVIDER == "none"
+
+    raw = InMemoryRawRedis()
+    await raw.set("one_time_token:reset_password:jti1", "u-123")
+    wrapper = StrictRedisWrapper(raw, breaker=CircuitBreaker(failure_threshold=2, window_seconds=5.0))
+    assert await consume_one_time_key(wrapper, "one_time_token:reset_password:jti1") == "u-123"
+    assert await consume_one_time_key(wrapper, "one_time_token:reset_password:jti1") is None
+
+
+

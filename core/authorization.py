@@ -160,9 +160,14 @@ async def _load_actor_from_db(
         if role_str == "student":
             await cur.execute(
                 """
-                SELECT student_id, student_uid, admission_year, name, email, enrollment_status, is_deleted
-                FROM students
-                WHERE uuid = %s AND COALESCE(is_deleted, FALSE) = FALSE
+                SELECT s.student_id, s.student_uid, s.admission_year, s.name, s.email,
+                       s.enrollment_status, s.is_deleted,
+                       sar.grade, sar.class AS class_no, sar.number, sar.year_id
+                FROM students s
+                LEFT JOIN student_academic_records sar ON sar.student_id = s.student_id
+                LEFT JOIN academic_years ay ON sar.year_id = ay.year_id
+                WHERE s.uuid = %s AND COALESCE(s.is_deleted, FALSE) = FALSE
+                ORDER BY ay.is_activated DESC, ay.year DESC
                 LIMIT 1
                 """,
                 (user_uuid,),
@@ -176,31 +181,26 @@ async def _load_actor_from_db(
                 actor_data["enrollment_status"] = st_row["enrollment_status"]
                 if not actor_data["email"]:
                     actor_data["email"] = st_row.get("email")
-
-                await cur.execute(
-                    """
-                    SELECT sar.grade, sar.class AS class_no, sar.number, sar.year_id
-                    FROM student_academic_records sar
-                    JOIN academic_years ay ON sar.year_id = ay.year_id
-                    WHERE sar.student_id = %s
-                    ORDER BY ay.is_activated DESC, ay.year DESC
-                    LIMIT 1
-                    """,
-                    (st_row["student_id"],),
-                )
-                rec = await cur.fetchone()
-                if rec:
-                    actor_data["grade"] = rec.get("grade")
-                    actor_data["class_no"] = rec.get("class_no")
-                    actor_data["number"] = rec.get("number")
-                    actor_data["year_id"] = rec.get("year_id")
+                if st_row.get("year_id") is not None:
+                    actor_data["grade"] = st_row.get("grade")
+                    actor_data["class_no"] = st_row.get("class_no")
+                    actor_data["number"] = st_row.get("number")
+                    actor_data["year_id"] = st_row.get("year_id")
 
         else:
             await cur.execute(
                 """
-                SELECT teachers_id, name, position, grade, class AS class_no, email, is_deleted
-                FROM teachers
-                WHERE uuid = %s AND COALESCE(is_deleted, FALSE) = FALSE
+                SELECT t.teachers_id, t.name, t.position, t.grade, t.class AS class_no,
+                       t.email, t.is_deleted,
+                       tya.position AS tya_position, tya.grade AS tya_grade,
+                       tya.class AS tya_class_no, tya.year_id AS tya_year_id
+                FROM teachers t
+                LEFT JOIN academic_years ay ON ay.status = 'ACTIVE'
+                LEFT JOIN teacher_yearly_assignments tya
+                       ON tya.teacher_id = t.teachers_id
+                      AND tya.year_id = ay.year_id
+                      AND tya.is_active = TRUE
+                WHERE t.uuid = %s AND COALESCE(t.is_deleted, FALSE) = FALSE
                 LIMIT 1
                 """,
                 (user_uuid,),
@@ -217,22 +217,11 @@ async def _load_actor_from_db(
                 t_grade = t_row.get("grade")
                 t_class = t_row.get("class_no")
 
-                await cur.execute(
-                    """
-                    SELECT tya.position, tya.grade, tya.class AS class_no, tya.year_id
-                    FROM teacher_yearly_assignments tya
-                    JOIN academic_years ay ON tya.year_id = ay.year_id
-                    WHERE tya.teacher_id = %s AND tya.is_active = TRUE AND ay.status = 'ACTIVE'
-                    LIMIT 1
-                    """,
-                    (t_id,),
-                )
-                tya_row = await cur.fetchone()
-                if tya_row:
-                    position = (tya_row.get("position") or position).strip()
-                    t_grade = tya_row.get("grade")
-                    t_class = tya_row.get("class_no")
-                    actor_data["year_id"] = tya_row.get("year_id")
+                if t_row.get("tya_year_id") is not None:
+                    position = (t_row.get("tya_position") or position).strip()
+                    t_grade = t_row.get("tya_grade")
+                    t_class = t_row.get("tya_class_no")
+                    actor_data["year_id"] = t_row.get("tya_year_id")
 
                 if position not in VALID_TEACHER_POSITIONS:
                     position = "일반교사"
@@ -280,17 +269,19 @@ async def authenticate_bearer_token(
     iat = float(payload["iat"])
     exp = int(float(payload["exp"]))
 
-    # Fail-Closed Redis 확인 (장애 시 StrictRedisWrapper가 RedisUnavailableError(503) 즉시 raise)
-    if await redis.get(f"blacklist:{jti}"):
+    # Fail-Closed Redis 단일 MGET 왕복 확인 (장애 시 StrictRedisWrapper가 RedisUnavailableError(503) 즉시 raise)
+    blacklisted, revoked_raw, is_exempt = await redis.mget(
+        f"blacklist:{jti}",
+        f"user_token_revoked_at:{user_uuid}",
+        f"token_exempt:{jti}",
+    )
+    if blacklisted:
         raise AppException(ErrorCode.UNAUTHORIZED, "로그아웃되었거나 폐기된 토큰입니다.")
 
-    revoked_raw = await redis.get(f"user_token_revoked_at:{user_uuid}")
     if revoked_raw is not None:
         revoked_at = float(revoked_raw.decode("utf-8") if isinstance(revoked_raw, bytes) else str(revoked_raw))
-        if iat <= revoked_at:
-            is_exempt = await redis.get(f"token_exempt:{jti}")
-            if not is_exempt:
-                raise AppException(ErrorCode.TOKEN_REVOKED)
+        if iat <= revoked_at and not is_exempt:
+            raise AppException(ErrorCode.TOKEN_REVOKED)
 
     actor = await _load_actor_from_db(conn, user_uuid, jti=jti, iat=iat, exp=exp, token=token)
 

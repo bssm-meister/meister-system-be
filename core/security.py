@@ -343,6 +343,15 @@ end
 return {'OK', attempts, otp}
 """
 
+_LUA_CONSUME_ONCE = """
+local val = redis.call('GET', KEYS[1])
+if not val then
+    return nil
+end
+redis.call('DEL', KEYS[1])
+return val
+"""
+
 
 async def store_refresh_token(
     redis: Any,
@@ -517,6 +526,14 @@ async def verify_and_track_otp_attempt(
     raise AppException(ErrorCode.INVALID_OTP_CODE)
 
 
+async def consume_one_time_key(redis: Any, key: str) -> Optional[str]:
+    """Redis에서 일회용 키를 Lua 스크립트로 원자적으로 조회 및 삭제합니다."""
+    raw = await redis.eval(_LUA_CONSUME_ONCE, 1, key)
+    if raw is None:
+        return None
+    return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+
+
 async def blacklist_token(redis: Any, jti: str, ttl_seconds: int) -> None:
     """단일 Access Token JTI를 남은 수명 동안 Redis 블랙리스트에 등록합니다."""
     if jti and ttl_seconds > 0:
@@ -556,7 +573,6 @@ async def revoke_all_user_tokens(
 _DEFAULT_TRUSTED_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 _PRIVATE_PROXY_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("::1/128"),
 )
 
