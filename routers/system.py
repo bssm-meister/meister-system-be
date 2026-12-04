@@ -296,7 +296,12 @@ async def get_codebook(
         data={
             "years": years,
             "positions": ["정담임", "부담임", "일반교사"],
-            "delegated_permissions": ["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE"],
+            "delegated_permissions": [
+                "EXCEL_UPLOAD",
+                "BATCH_CONFIRM",
+                "COMMITTEE_DELIBERATE",
+                "DEMERIT_ALERT_RECEIVER",
+            ],
             "merit_rules": merit_rules,
         },
         message="전역 코드북 데이터를 조회했습니다.",
