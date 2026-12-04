@@ -123,8 +123,13 @@ class Settings(BaseModel):
     BREVO_API_KEY: str = ""
     BREVO_SENDER_EMAIL: str = ""
 
-    # External
+    # External & Part D AI
     NEIS_API_KEY: str = ""
+    AI_PROVIDER: str = "none"
+    OPENAI_API_KEY: str = ""
+    GEMINI_API_KEY: str = ""
+    AI_MODEL: str = ""
+    AI_TIMEOUT_SECONDS: float = 30.0
 
     @property
     def is_production(self) -> bool:
@@ -210,6 +215,11 @@ def load_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = T
         BREVO_API_KEY=(source.get("BREVO_API_KEY") or "").strip(),
         BREVO_SENDER_EMAIL=(source.get("BREVO_SENDER_EMAIL") or "").strip(),
         NEIS_API_KEY=(source.get("NEIS_API_KEY") or "").strip(),
+        AI_PROVIDER=(source.get("AI_PROVIDER") or "none").strip().lower(),
+        OPENAI_API_KEY=(source.get("OPENAI_API_KEY") or "").strip(),
+        GEMINI_API_KEY=(source.get("GEMINI_API_KEY") or "").strip(),
+        AI_MODEL=(source.get("AI_MODEL") or "").strip(),
+        AI_TIMEOUT_SECONDS=_parse_float(source.get("AI_TIMEOUT_SECONDS"), 30.0),
     )
 
     if validate:
@@ -222,5 +232,17 @@ settings: Settings = load_settings()
 
 
 def get_settings() -> Settings:
-    """전역 Settings 싱글톤을 반환합니다."""
+    """전역 Settings 인스턴스를 반환합니다."""
     return settings
+
+
+def reload_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = True) -> Settings:
+    """환경변수 매핑으로부터 Settings를 다시 로드해 전역 캐시를 갱신합니다."""
+    global settings
+    settings = load_settings(env=env, validate=validate)
+    return settings
+
+
+def reset_settings_cache() -> Settings:
+    """현재 os.environ 기준으로 전역 Settings 캐시를 초기화합니다."""
+    return reload_settings(env=None, validate=True)
