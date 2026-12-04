@@ -95,13 +95,13 @@ class Settings(BaseModel):
     DATABASE_USER: str = "meister_app"
     DATABASE_PASSWORD: str = ""
     DATABASE_CHARSET: str = "utf8mb4"
-    DATABASE_POOL_MIN: int = 5
-    DATABASE_POOL_MAX: int = 30
+    DATABASE_POOL_MIN: int = 2
+    DATABASE_POOL_MAX: int = 15
 
     # Redis 7
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_PASSWORD: str = ""
-    REDIS_POOL_MAX: int = 50
+    REDIS_POOL_MAX: int = 25
     REDIS_SOCKET_TIMEOUT: float = 3.0
     REDIS_SOCKET_CONNECT_TIMEOUT: float = 2.0
 
@@ -188,11 +188,11 @@ def load_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = T
         DATABASE_USER=(source.get("DATABASE_USER") or "meister_app").strip(),
         DATABASE_PASSWORD=source.get("DATABASE_PASSWORD") or "",
         DATABASE_CHARSET=(source.get("DATABASE_CHARSET") or "utf8mb4").strip(),
-        DATABASE_POOL_MIN=_parse_int(source.get("DATABASE_POOL_MIN"), 5),
-        DATABASE_POOL_MAX=_parse_int(source.get("DATABASE_POOL_MAX"), 30),
+        DATABASE_POOL_MIN=_parse_int(source.get("DATABASE_POOL_MIN"), 2),
+        DATABASE_POOL_MAX=_parse_int(source.get("DATABASE_POOL_MAX"), 15),
         REDIS_URL=(source.get("REDIS_URL") or "redis://localhost:6379/0").strip(),
         REDIS_PASSWORD=source.get("REDIS_PASSWORD") or "",
-        REDIS_POOL_MAX=_parse_int(source.get("REDIS_POOL_MAX"), 50),
+        REDIS_POOL_MAX=_parse_int(source.get("REDIS_POOL_MAX"), 25),
         REDIS_SOCKET_TIMEOUT=_parse_float(source.get("REDIS_SOCKET_TIMEOUT"), 3.0),
         REDIS_SOCKET_CONNECT_TIMEOUT=_parse_float(source.get("REDIS_SOCKET_CONNECT_TIMEOUT"), 2.0),
         JWT_SECRET_KEY=raw_jwt_secret,
