@@ -520,3 +520,81 @@ def test_security_utils_excel_zipbomb_and_ssrf() -> None:
         == "https://open.neis.go.kr/hub/schoolInfo"
     )
 
+
+@pytest.mark.asyncio
+async def test_performance_redis_mget_get_db_skip_rollback_and_pool_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import database as db_mod
+    from tests.conftest import InMemoryRawRedis
+
+    # 1) StrictRedisWrapper.mget 정상 반환 및 장애 시 Fail-Closed
+    raw = InMemoryRawRedis()
+    await raw.set("k1", "v1")
+    await raw.set("k3", "v3")
+    wrapper = StrictRedisWrapper(raw, breaker=CircuitBreaker(failure_threshold=2, window_seconds=5.0))
+    assert await wrapper.mget("k1", "k2", "k3") == ["v1", None, "v3"]
+    assert await wrapper.mget() == []
+
+    raw.fail_with = TimeoutError("redis timeout")
+    with pytest.raises(RedisUnavailableError):
+        await wrapper.mget("k1", "k2")
+
+    # 2) get_db()가 autocommit=True 커넥션에서 불필요한 rollback/autocommit(True) 왕복을 생략하는지 검증
+    class _SpyConn:
+        def __init__(self, autocommit_state: bool) -> None:
+            self._ac = autocommit_state
+            self.rollback_calls = 0
+            self.autocommit_calls = 0
+
+        def get_autocommit(self) -> bool:
+            return self._ac
+
+        async def rollback(self) -> None:
+            self.rollback_calls += 1
+
+        async def autocommit(self, flag: bool) -> None:
+            self.autocommit_calls += 1
+            self._ac = flag
+
+    class _FakePool:
+        def __init__(self, conn_obj: _SpyConn) -> None:
+            self._conn = conn_obj
+
+        def acquire(self) -> Any:
+            conn_obj = self._conn
+
+            class _Ctx:
+                async def __aenter__(self) -> _SpyConn:
+                    return conn_obj
+
+                async def __aexit__(self, *_args: Any) -> None:
+                    return None
+
+            return _Ctx()
+
+    read_conn = _SpyConn(autocommit_state=True)
+    monkeypatch.setattr(db_mod, "pool", _FakePool(read_conn))
+    gen = db_mod.get_db()
+    yielded = await anext(gen)
+    assert yielded is read_conn
+    with pytest.raises(StopAsyncIteration):
+        await anext(gen)
+    assert read_conn.rollback_calls == 0
+    assert read_conn.autocommit_calls == 0
+
+    tx_conn = _SpyConn(autocommit_state=False)
+    monkeypatch.setattr(db_mod, "pool", _FakePool(tx_conn))
+    gen2 = db_mod.get_db()
+    yielded2 = await anext(gen2)
+    assert yielded2 is tx_conn
+    with pytest.raises(StopAsyncIteration):
+        await anext(gen2)
+    assert tx_conn.rollback_calls == 1
+    assert tx_conn.autocommit_calls == 1
+
+    # 3) 4워커 기준 기본 커넥션 풀 상한 검증
+    cfg = load_settings({})
+    assert cfg.DATABASE_POOL_MIN == 2
+    assert cfg.DATABASE_POOL_MAX == 15
+    assert cfg.REDIS_POOL_MAX == 25
+
+

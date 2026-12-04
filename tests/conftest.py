@@ -47,6 +47,15 @@ class InMemoryRawRedis:
         item = self._store.get(key)
         return item[0] if item else None
 
+    async def mget(self, *keys: str) -> List[Optional[str]]:
+        self._maybe_fail()
+        out: List[Optional[str]] = []
+        for k in keys:
+            self._purge_if_expired(k)
+            item = self._store.get(k)
+            out.append(item[0] if item else None)
+        return out
+
     async def set(
         self,
         key: str,
@@ -693,6 +702,38 @@ class FakeCursor:
             return
 
         # students / academic_records / teachers
+        if "FROM STUDENTS S LEFT JOIN STUDENT_ACADEMIC_RECORDS SAR" in norm_upper:
+            u_uuid = params[0]
+            yr_map = {y["year_id"]: y for y in db.academic_years}
+            out = []
+            for s in db.students:
+                if s["uuid"] == u_uuid and not s["is_deleted"]:
+                    recs = [r for r in db.student_academic_records if r["student_id"] == s["student_id"]]
+                    recs.sort(
+                        key=lambda r: (
+                            bool(yr_map.get(r["year_id"], {}).get("is_activated")),
+                            int(yr_map.get(r["year_id"], {}).get("year", 0)),
+                        ),
+                        reverse=True,
+                    )
+                    rec = recs[0] if recs else None
+                    row = dict(s)
+                    if rec:
+                        row.update(
+                            {
+                                "grade": rec.get("grade"),
+                                "class_no": rec.get("class"),
+                                "number": rec.get("number"),
+                                "year_id": rec.get("year_id"),
+                            }
+                        )
+                    else:
+                        row.update({"grade": None, "class_no": None, "number": None, "year_id": None})
+                    out.append(row)
+                    break
+            self._results = out[:1]
+            return
+
         if "FROM STUDENTS WHERE UUID = %S" in norm_upper:
             u_uuid = params[0]
             self._results = [dict(s) for s in db.students if s["uuid"] == u_uuid and not s["is_deleted"]][:1]
@@ -725,6 +766,37 @@ class FakeCursor:
                     }
                 )
             self._results = matches[:1]
+            return
+
+        if "FROM TEACHERS T LEFT JOIN ACADEMIC_YEARS AY" in norm_upper:
+            u_uuid = params[0]
+            yr_map = {y["year_id"]: y for y in db.academic_years}
+            out = []
+            for t in db.teachers:
+                if t["uuid"] == u_uuid and not t["is_deleted"]:
+                    tya_match = None
+                    for a in db.teacher_yearly_assignments:
+                        ay = yr_map.get(a["year_id"], {})
+                        if a["teacher_id"] == t["teachers_id"] and a.get("is_active") and ay.get("status") == "ACTIVE":
+                            tya_match = a
+                            break
+                    out.append(
+                        {
+                            "teachers_id": t["teachers_id"],
+                            "name": t["name"],
+                            "position": t["position"],
+                            "grade": t["grade"],
+                            "class_no": t["class"],
+                            "email": t["email"],
+                            "is_deleted": t["is_deleted"],
+                            "tya_position": tya_match.get("position") if tya_match else None,
+                            "tya_grade": tya_match.get("grade") if tya_match else None,
+                            "tya_class_no": tya_match.get("class") if tya_match else None,
+                            "tya_year_id": tya_match.get("year_id") if tya_match else None,
+                        }
+                    )
+                    break
+            self._results = out[:1]
             return
 
         if "FROM TEACHERS WHERE UUID = %S" in norm_upper:
