@@ -44,6 +44,7 @@ pythonpath = ["."]
 asyncio_mode = "auto"
 markers = [
     "security: security regression tests",
+    "integration: real Docker MySQL 8.0 / Redis integration tests (RUN_INTEGRATION_TESTS=1)",
 ]
 
 [tool.ruff]

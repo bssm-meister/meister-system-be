@@ -36,6 +36,7 @@ from core.security import (
     TokenPurpose,
     blacklist_token,
     check_rate_limit,
+    consume_one_time_key,
     consume_refresh_token_rtr,
     create_access_token,
     create_purpose_token,
@@ -67,22 +68,9 @@ from schemas.common import SrFormat, now_kst_iso
 auth_router = APIRouter(prefix="/auth", tags=["Part A - Platform & Auth"])
 _optional_bearer = HTTPBearer(auto_error=False)
 
-_LUA_CONSUME_ONCE = """
-local val = redis.call('GET', KEYS[1])
-if not val then
-    return nil
-end
-redis.call('DEL', KEYS[1])
-return val
-"""
-
 
 def _cursor_kwargs() -> Dict[str, Any]:
     return {"cursor": DictCursor} if DictCursor is not None else {}
-
-
-def _build_profile_dict(actor_or_row: Dict[str, Any]) -> Dict[str, Any]:
-    return dict(actor_or_row)
 
 
 async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, Any]:
@@ -534,9 +522,8 @@ async def forgot_password(
 
     ensure_password_complexity(req.new_password)
 
-    consumed = await redis.eval(
-        _LUA_CONSUME_ONCE,
-        1,
+    consumed = await consume_one_time_key(
+        redis,
         f"one_time_token:{TokenPurpose.RESET_PASSWORD.value}:{payload['jti']}",
     )
     if not consumed:
@@ -813,9 +800,8 @@ async def change_email(
     if str(payload.get("email") or "").strip().lower() != new_email:
         raise AppException(ErrorCode.UNAUTHORIZED, "이메일 인증 토큰이 새 이메일과 일치하지 않습니다.")
 
-    consumed = await redis.eval(
-        _LUA_CONSUME_ONCE,
-        1,
+    consumed = await consume_one_time_key(
+        redis,
         f"one_time_token:{TokenPurpose.EMAIL_CHANGE.value}:{payload['jti']}",
     )
     if not consumed:
