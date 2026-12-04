@@ -250,7 +250,7 @@ CREATE TABLE teacher_delegated_permissions
 (
   delegation_id   INT         NOT NULL AUTO_INCREMENT COMMENT '위임 권한 고유 ID',
   teacher_id      INT         NOT NULL COMMENT '위임 대상 교사 ID',
-  permission_code ENUM('EXCEL_UPLOAD', 'BATCH_CONFIRM', 'COMMITTEE_DELIBERATE') NOT NULL COMMENT '관리자 위임 권한 코드',
+  permission_code ENUM('EXCEL_UPLOAD', 'BATCH_CONFIRM', 'COMMITTEE_DELIBERATE', 'DEMERIT_ALERT_RECEIVER') NOT NULL COMMENT '관리자 위임 권한 코드',
   granted_by_uuid VARCHAR(36) NOT NULL COMMENT '권한 부여 관리자 UUID',
   created_at      DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (delegation_id),
@@ -535,7 +535,7 @@ CREATE TABLE merit_alert_thresholds
   year_id           INT          NOT NULL COMMENT '대상 학년도 ID',
   threshold_points  DECIMAL(5,2) NOT NULL COMMENT '발동 기준 누적 벌점 (예: 10.00, 20.00)',
   alert_level       VARCHAR(20)  NOT NULL COMMENT '경고 단계 (예: CAUTION, WARNING, CRITICAL)',
-  target_roles_json JSON         NOT NULL COMMENT '알림 수신 대상 (정담임/부담임 전용: ["HOMEROOM"], admin 제외)',
+  target_roles_json JSON         NOT NULL COMMENT '알림 수신 대상 (기본 정담임/부담임 ["HOMEROOM"] + teacher_delegated_permissions DEMERIT_ALERT_RECEIVER 지정 교사, admin 제외)',
   message_template  VARCHAR(255) NOT NULL COMMENT '알림 메시지 템플릿',
   is_active         BOOL         NOT NULL DEFAULT TRUE COMMENT '활성 여부',
   PRIMARY KEY (threshold_id),
