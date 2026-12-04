@@ -556,7 +556,6 @@ async def revoke_all_user_tokens(
 _DEFAULT_TRUSTED_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 _PRIVATE_PROXY_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("::1/128"),
 )
 

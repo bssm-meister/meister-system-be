@@ -14,12 +14,19 @@ from core.audit import record_audit_log
 from core.authorization import Actor, authorize_file_ownership, get_current_user
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
-from core.security import consume_download_ticket, create_download_ticket, get_client_ip
+from core.exceptions import AppException, ErrorCode
+from core.security import (
+    check_rate_limit,
+    consume_download_ticket,
+    create_download_ticket,
+    get_client_ip,
+)
 from core.storage import open_download_stream, save_upload_file
 from schemas.auth import UploadTicketRequest
 from schemas.common import SrFormat
 
 uploads_router = APIRouter(prefix="/uploads", tags=["Part A - Platform & Auth"])
+_ADMIN_ONLY_UPLOAD_CATEGORIES = frozenset({"system", "exports"})
 
 
 @uploads_router.post("", status_code=status.HTTP_201_CREATED)
@@ -29,9 +36,16 @@ async def upload_file(
     category: str = Form(default="submissions", description="업로드 도메인 (submissions | volunteer_plans | volunteer_records)"),
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
-    """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 검증)."""
-    saved = await save_upload_file(file, category=category)
+    """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 / Rate Limit / 카테고리 RBAC 검증)."""
+    await check_rate_limit(redis, f"rl:upload:{actor.uuid}", limit=30, window_seconds=60)
+
+    norm_category = (category or "submissions").strip().lower()
+    if norm_category in _ADMIN_ONLY_UPLOAD_CATEGORIES and actor.role != "admin":
+        raise AppException(ErrorCode.FORBIDDEN, "해당 카테고리에 파일을 업로드할 권한이 없습니다.")
+
+    saved = await save_upload_file(file, category=norm_category)
 
     await record_audit_log(
         conn,

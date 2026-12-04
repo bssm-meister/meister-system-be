@@ -291,7 +291,16 @@ async def test_uploads_ticket_stream_codebook_audit_gc_purge_notifications(
         await api_client.post("/api/v2/auth/login", json={"username": "admin01", "password": "AdminPass123!"})
     ).json()["data"]["access_token"]
 
-    # 1. Upload valid PDF as student21
+    # 1. Upload valid PDF as student21 (system 카테고리는 403 차단)
+    r_up_forbid = await api_client.post(
+        "/api/v2/uploads",
+        headers={"Authorization": f"Bearer {stu_tok}"},
+        files={"file": ("evidence.pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "application/pdf")},
+        data={"category": "system"},
+    )
+    assert r_up_forbid.status_code == 403
+    assert r_up_forbid.json()["code"] == "FORBIDDEN"
+
     r_up = await api_client.post(
         "/api/v2/uploads",
         headers={"Authorization": f"Bearer {stu_tok}"},
