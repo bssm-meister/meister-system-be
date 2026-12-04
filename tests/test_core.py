@@ -598,3 +598,34 @@ async def test_performance_redis_mget_get_db_skip_rollback_and_pool_defaults(mon
     assert cfg.REDIS_POOL_MAX == 25
 
 
+@pytest.mark.asyncio
+async def test_dynamic_settings_reload_and_consume_one_time_key() -> None:
+    from core.config import reload_settings, reset_settings_cache
+    from core.security import consume_one_time_key
+    from tests.conftest import InMemoryRawRedis
+
+    try:
+        reloaded = reload_settings(
+            {
+                "AI_PROVIDER": "gemini",
+                "AI_MODEL": "gemini-2.5-pro",
+                "AI_TIMEOUT_SECONDS": "15",
+            }
+        )
+        assert reloaded.AI_PROVIDER == "gemini"
+        assert reloaded.AI_MODEL == "gemini-2.5-pro"
+        assert reloaded.AI_TIMEOUT_SECONDS == 15.0
+        assert get_settings().AI_PROVIDER == "gemini"
+    finally:
+        reset_settings_cache()
+
+    assert get_settings().AI_PROVIDER == "none"
+
+    raw = InMemoryRawRedis()
+    await raw.set("one_time_token:reset_password:jti1", "u-123")
+    wrapper = StrictRedisWrapper(raw, breaker=CircuitBreaker(failure_threshold=2, window_seconds=5.0))
+    assert await consume_one_time_key(wrapper, "one_time_token:reset_password:jti1") == "u-123"
+    assert await consume_one_time_key(wrapper, "one_time_token:reset_password:jti1") is None
+
+
+
