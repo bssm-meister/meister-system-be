@@ -119,14 +119,17 @@ async def get_db() -> AsyncGenerator[Any, None]:
         try:
             yield conn
         finally:
-            try:
-                await conn.rollback()
-            except Exception:
-                pass
-            try:
-                await conn.autocommit(True)
-            except Exception:
-                pass
+            get_ac = getattr(conn, "get_autocommit", None)
+            needs_reset = (not callable(get_ac)) or (not bool(get_ac()))
+            if needs_reset:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    await conn.autocommit(True)
+                except Exception:
+                    pass
 
 
 async def get_redis() -> AsyncGenerator[StrictRedisWrapper, None]:
