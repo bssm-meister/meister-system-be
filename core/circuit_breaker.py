@@ -131,6 +131,12 @@ class StrictRedisWrapper:
     async def get(self, key: str) -> Optional[str]:
         return await self._execute("get", lambda: self._raw_redis.get(key))
 
+    async def mget(self, *keys: str) -> List[Optional[str]]:
+        if not keys:
+            return []
+        res = await self._execute("mget", lambda: self._raw_redis.mget(*keys))
+        return list(res) if res is not None else [None] * len(keys)
+
     async def set(
         self,
         key: str,
