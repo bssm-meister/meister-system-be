@@ -628,4 +628,136 @@ async def test_dynamic_settings_reload_and_consume_one_time_key() -> None:
     assert await consume_one_time_key(wrapper, "one_time_token:reset_password:jti1") is None
 
 
+@pytest.mark.asyncio
+async def test_sec05_no_hardcoded_admin_seed_and_bootstrap_cli(db_conn: Any, db_state: Any) -> None:
+    from scripts.bootstrap_admin import bootstrap_admin
+
+    sql_path = Path(__file__).resolve().parents[1] / "databases_v2.sql"
+    sql_text = sql_path.read_text(encoding="utf-8")
+    assert "admin123!" not in sql_text
+    assert "00000000-0000-0000-0000-000000000001" not in sql_text
+
+    for bad_pw in ("", "admin123!", "change_this_pw", "weakpass"):
+        with pytest.raises(RuntimeError):
+            await bootstrap_admin(db_conn, admin_password=bad_pw)
+
+    db_state.users = [u for u in db_state.users if u["role"] != 2]
+    created = await bootstrap_admin(
+        db_conn,
+        admin_id="initadmin",
+        admin_email="initadmin@bssm.hs.kr",
+        admin_name="초기관리자",
+        admin_password="StrongAdminPass1!",
+    )
+    assert created["created"] is True
+    new_admin = next(u for u in db_state.users if u["id"] == "initadmin")
+    assert new_admin["role"] == 2 and new_admin["must_change_password"] is True
+
+    skipped = await bootstrap_admin(db_conn, admin_password="StrongAdminPass1!")
+    assert skipped["created"] is False
+    assert skipped["uuid"] == created["uuid"]
+
+
+@pytest.mark.asyncio
+async def test_sec02_cross_year_homeroom_idor_and_inactive_assignment_fallback(
+    db_conn: Any,
+    db_state: Any,
+) -> None:
+    from core.authorization import _load_actor_from_db
+
+    # 1) teacher_yearly_assignments 비활성화 시 teachers 구 컬럼으로 폴백하지 않고 일반교사로 강등
+    db_state.teacher_yearly_assignments[0]["is_active"] = False
+    demoted_actor = await _load_actor_from_db(
+        db_conn,
+        "11111111-1111-1111-1111-111111111111",
+        jti="jti-demoted",
+        iat=100.0,
+        exp=9999999999,
+        token="tok",
+    )
+    assert demoted_actor.position == "일반교사"
+    assert demoted_actor.grade is None and demoted_actor.class_no is None
+
+    # 2) 2026년 2-1 정담임 교사가 학생(101)의 2025년(year=2025, year_id=2) 2-1 학적/제출물에 교차 접근 시 차단
+    db_state.teacher_yearly_assignments[0]["is_active"] = True
+    active_actor = await _load_actor_from_db(
+        db_conn,
+        "11111111-1111-1111-1111-111111111111",
+        jti="jti-active",
+        iat=100.0,
+        exp=9999999999,
+        token="tok",
+    )
+    assert active_actor.position == "정담임" and active_actor.year_id == 1
+
+    db_state.student_academic_records.append(
+        {"record_id": 99, "student_id": 101, "year_id": 2, "grade": 2, "class": 1, "number": 5, "record_status": "PROMOTED"}
+    )
+    db_state.submissions.append(
+        {
+            "submission_id": 301,
+            "student_id": 101,
+            "item_id": 1,
+            "activity_year_id": 2,
+            "status_code": 1,
+            "granted_score": None,
+            "reviewer_id": None,
+            "registered_by_uuid": None,
+            "data_source": "STUDENT_SUBMISSION",
+            "approval_stage": "SUBMITTED",
+            "file_path": "/uploads/submissions/2025/04/old.pdf",
+            "version": 1,
+            "is_deleted": False,
+        }
+    )
+
+    assert await authorize_student_access(active_actor, 101, db_conn, year=2026, action="read") == 101
+
+    with pytest.raises(AppException) as e_cross_year_stu:
+        await authorize_student_access(active_actor, 101, db_conn, year=2025, action="read")
+    assert e_cross_year_stu.value.error_code == ErrorCode.FORBIDDEN_CLASS_ACCESS
+
+    with pytest.raises(AppException) as e_cross_year_sub:
+        await authorize_submission_review(active_actor, 301, db_conn)
+    assert e_cross_year_sub.value.error_code == ErrorCode.FORBIDDEN_CLASS_ACCESS
+
+
+@pytest.mark.asyncio
+async def test_sec11d_production_config_and_email_guard() -> None:
+    from core.config import reload_settings, reset_settings_cache
+    from core.email import send_email
+
+    with pytest.raises(RuntimeError):
+        load_settings({"ENVIRONMENT": "development", "JWT_ALGORITHM": "none"})
+
+    base_prod = {
+        "ENVIRONMENT": "production",
+        "JWT_SECRET_KEY": "a" * 40,
+        "DATABASE_PASSWORD": "real-db-password",
+        "REDIS_PASSWORD": "real-redis-password",
+        "CORS_ORIGINS": "https://meister.bssm.hs.kr",
+        "EMAIL_PROVIDER": "smtp",
+    }
+    valid_cfg = load_settings(base_prod)
+    assert valid_cfg.is_production is True
+
+    with pytest.raises(RuntimeError):
+        load_settings({**base_prod, "CORS_ORIGINS": "*"})
+
+    with pytest.raises(RuntimeError):
+        load_settings({**base_prod, "EMAIL_PROVIDER": "console"})
+
+    with pytest.raises(RuntimeError):
+        load_settings({**base_prod, "EMAIL_PROVIDER": "mock"})
+
+    try:
+        reload_settings({**base_prod, "EMAIL_PROVIDER": "console"}, validate=False)
+        with pytest.raises(AppException) as e_mail:
+            await send_email("user@bssm.hs.kr", "제목", "<p>본문</p>")
+        assert e_mail.value.error_code == ErrorCode.SERVICE_UNAVAILABLE
+    finally:
+        reset_settings_cache()
+
+
+
 

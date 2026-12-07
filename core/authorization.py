@@ -213,18 +213,20 @@ async def _load_actor_from_db(
                 if not actor_data["email"]:
                     actor_data["email"] = t_row.get("email")
 
-                position = (t_row.get("position") or "일반교사").strip()
-                t_grade = t_row.get("grade")
-                t_class = t_row.get("class_no")
+                position = "일반교사"
+                t_grade = None
+                t_class = None
 
                 if t_row.get("tya_year_id") is not None:
-                    position = (t_row.get("tya_position") or position).strip()
+                    position = (t_row.get("tya_position") or "일반교사").strip()
                     t_grade = t_row.get("tya_grade")
                     t_class = t_row.get("tya_class_no")
                     actor_data["year_id"] = t_row.get("tya_year_id")
 
                 if position not in VALID_TEACHER_POSITIONS:
                     position = "일반교사"
+                    t_grade = None
+                    t_class = None
 
                 actor_data["position"] = position
                 actor_data["grade"] = t_grade
@@ -576,9 +578,7 @@ async def get_student_academic_record(
                 """,
                 (student_id, year_id),
             )
-            row = await cur.fetchone()
-            if row:
-                return row
+            return await cur.fetchone()
 
         if year is not None:
             await cur.execute(
@@ -591,9 +591,7 @@ async def get_student_academic_record(
                 """,
                 (student_id, year),
             )
-            row = await cur.fetchone()
-            if row:
-                return row
+            return await cur.fetchone()
 
         await cur.execute(
             """
@@ -662,22 +660,17 @@ async def authorize_student_access(
         if action in ("teacher_direct_grant", "manage_points"):
             return resolved_student_id
 
-        if actor.position not in HOMEROOM_POSITIONS or actor.grade is None or actor.class_no is None:
-            await _log_class_scope_violation(
-                conn,
-                actor,
-                target_type="STUDENT",
-                target_id=resolved_student_id,
-                request=request,
-                details={"action": action, "student_id": resolved_student_id},
-            )
-            raise AppException(ErrorCode.FORBIDDEN_CLASS_ACCESS)
-
         record = await get_student_academic_record(resolved_student_id, conn, year=year)
         if not record:
             raise AppException(ErrorCode.USER_NOT_FOUND, "해당 학년도의 학생 학적 정보를 찾을 수 없습니다.")
 
-        if int(record["grade"]) != int(actor.grade) or int(record["class_no"]) != int(actor.class_no):
+        matched, _ = await _is_homeroom_of_student(
+            actor,
+            resolved_student_id,
+            conn,
+            year_id=record.get("year_id"),
+        )
+        if not matched:
             await _log_class_scope_violation(
                 conn,
                 actor,
@@ -689,6 +682,7 @@ async def authorize_student_access(
                     "student_id": resolved_student_id,
                     "student_grade": record["grade"],
                     "student_class": record["class_no"],
+                    "target_year_id": record.get("year_id"),
                 },
             )
             raise AppException(ErrorCode.FORBIDDEN_CLASS_ACCESS)
@@ -719,19 +713,88 @@ async def _fetch_submission_with_student(conn: Any, submission_id: int) -> Dict[
     return row
 
 
+async def get_teacher_yearly_assignment(
+    teacher_id: int,
+    conn: Any,
+    *,
+    year_id: Optional[int] = None,
+    year: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """특정 학년도(또는 활성 학년도)의 활성 교사 보직/담임 배정(`is_active = TRUE`)을 조회합니다."""
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        if year_id is not None:
+            await cur.execute(
+                """
+                SELECT tya.position, tya.grade, tya.class AS class_no, tya.year_id
+                FROM teacher_yearly_assignments tya
+                WHERE tya.teacher_id = %s AND tya.year_id = %s AND tya.is_active = TRUE
+                LIMIT 1
+                """,
+                (teacher_id, year_id),
+            )
+            return await cur.fetchone()
+
+        if year is not None:
+            await cur.execute(
+                """
+                SELECT tya.position, tya.grade, tya.class AS class_no, tya.year_id
+                FROM teacher_yearly_assignments tya
+                JOIN academic_years ay ON tya.year_id = ay.year_id
+                WHERE tya.teacher_id = %s AND ay.year = %s AND tya.is_active = TRUE
+                LIMIT 1
+                """,
+                (teacher_id, year),
+            )
+            return await cur.fetchone()
+
+        await cur.execute(
+            """
+            SELECT tya.position, tya.grade, tya.class AS class_no, tya.year_id
+            FROM teacher_yearly_assignments tya
+            JOIN academic_years ay ON tya.year_id = ay.year_id
+            WHERE tya.teacher_id = %s AND ay.status = 'ACTIVE' AND tya.is_active = TRUE
+            LIMIT 1
+            """,
+            (teacher_id,),
+        )
+        return await cur.fetchone()
+
+
 async def _is_homeroom_of_student(
     actor: Actor,
     student_id: int,
     conn: Any,
     *,
     year_id: Optional[int] = None,
+    year: Optional[int] = None,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-    if actor.position not in HOMEROOM_POSITIONS or actor.grade is None or actor.class_no is None:
-        return False, None
-    rec = await get_student_academic_record(student_id, conn, year_id=year_id)
+    rec = await get_student_academic_record(student_id, conn, year=year, year_id=year_id)
     if not rec:
         return False, None
-    matched = int(rec["grade"]) == int(actor.grade) and int(rec["class_no"]) == int(actor.class_no)
+    if actor.teachers_id is None:
+        return False, rec
+
+    target_year_id = rec.get("year_id")
+    if actor.year_id is not None and target_year_id is not None and int(actor.year_id) == int(target_year_id):
+        pos = (actor.position or "일반교사").strip()
+        t_grade = actor.grade
+        t_class = actor.class_no
+    else:
+        tya = await get_teacher_yearly_assignment(
+            int(actor.teachers_id),
+            conn,
+            year_id=int(target_year_id) if target_year_id is not None else None,
+            year=year,
+        )
+        if not tya:
+            return False, rec
+        pos = (tya.get("position") or "일반교사").strip()
+        t_grade = tya.get("grade")
+        t_class = tya.get("class_no")
+
+    if pos not in HOMEROOM_POSITIONS or t_grade is None or t_class is None:
+        return False, rec
+    matched = int(rec["grade"]) == int(t_grade) and int(rec["class_no"]) == int(t_class)
     return matched, rec
 
 
@@ -749,26 +812,44 @@ async def authorize_submission_review(
     """
     sub_row = await _fetch_submission_with_student(conn, submission_id)
 
-    if actor.role != "teacher" or actor.position not in HOMEROOM_POSITIONS:
+    if actor.role != "teacher":
         raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
 
-    if actor.grade is None or actor.class_no is None:
-        await _log_class_scope_violation(
+    activity_year_id = sub_row.get("activity_year_id")
+    if actor.year_id is not None and activity_year_id is not None and int(actor.year_id) == int(activity_year_id):
+        if actor.position not in HOMEROOM_POSITIONS:
+            raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
+    elif actor.teachers_id is not None:
+        tya = await get_teacher_yearly_assignment(
+            int(actor.teachers_id),
             conn,
-            actor,
-            target_type="SUBMISSION",
-            target_id=submission_id,
-            target_name=sub_row.get("student_name"),
-            request=request,
-            details={"action": "review", "student_id": sub_row["student_id"]},
+            year_id=int(activity_year_id) if activity_year_id is not None else None,
         )
-        raise AppException(ErrorCode.FORBIDDEN_CLASS_ACCESS)
+        if not tya or (tya.get("position") or "").strip() not in HOMEROOM_POSITIONS:
+            if actor.position not in HOMEROOM_POSITIONS:
+                raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
+            await _log_class_scope_violation(
+                conn,
+                actor,
+                target_type="SUBMISSION",
+                target_id=submission_id,
+                target_name=sub_row.get("student_name"),
+                request=request,
+                details={
+                    "action": "review",
+                    "student_id": sub_row["student_id"],
+                    "activity_year_id": activity_year_id,
+                },
+            )
+            raise AppException(ErrorCode.FORBIDDEN_CLASS_ACCESS)
+    else:
+        raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
 
     matched, rec = await _is_homeroom_of_student(
         actor,
         int(sub_row["student_id"]),
         conn,
-        year_id=sub_row.get("activity_year_id"),
+        year_id=activity_year_id,
     )
     if not matched:
         await _log_class_scope_violation(

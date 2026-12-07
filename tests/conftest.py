@@ -338,7 +338,17 @@ class InMemoryDBState:
                 "is_deleted": True,
             },
         ]
-        self.teacher_yearly_assignments: List[Dict[str, Any]] = []
+        self.teacher_yearly_assignments: List[Dict[str, Any]] = [
+            {
+                "assignment_id": 1,
+                "teacher_id": 11,
+                "year_id": 1,
+                "position": "정담임",
+                "grade": 2,
+                "class": 1,
+                "is_active": True,
+            }
+        ]
         self.teacher_delegated_permissions: List[Dict[str, Any]] = [
             {
                 "delegation_id": 1,
@@ -502,6 +512,10 @@ class FakeCursor:
             self._results = [dict(u) for u in db.users if u["id"] == ident or (u.get("email") or "").lower() == str(ident).lower()][:1]
             return
 
+        if "FROM USERS WHERE ROLE = 2 AND IS_DELETED = FALSE" in norm_upper:
+            self._results = [{"uuid": u["uuid"]} for u in db.users if u["role"] == 2 and not u["is_deleted"]][:1]
+            return
+
         if "SELECT UUID, ID, EMAIL, ROLE, MUST_CHANGE_PASSWORD, IS_DELETED FROM USERS WHERE UUID = %S" in norm_upper:
             u_uuid = params[0]
             self._results = [dict(u) for u in db.users if u["uuid"] == u_uuid and not u["is_deleted"]][:1]
@@ -629,6 +643,7 @@ class FakeCursor:
 
         if norm_upper.startswith("INSERT INTO USERS"):
             u_uuid, uid, pw, em, role_c = params[0], params[1], params[2], params[3], params[4]
+            must_change = (", TRUE)" in norm_upper)
             db.users.append(
                 {
                     "uuid": u_uuid,
@@ -636,7 +651,7 @@ class FakeCursor:
                     "password": pw,
                     "email": em,
                     "role": role_c,
-                    "must_change_password": False,
+                    "must_change_password": must_change,
                     "password_changed_at": None,
                     "password_reset_by": None,
                     "last_login_at": None,
@@ -674,9 +689,9 @@ class FakeCursor:
                     "record_id": new_rec,
                     "student_id": params[0],
                     "year_id": params[1],
-                    "grade": params[2],
-                    "class": params[3],
-                    "number": params[4],
+                    "grade": params[2] if len(params) > 2 else 0,
+                    "class": params[3] if len(params) > 3 else 0,
+                    "number": params[4] if len(params) > 4 else 0,
                     "record_status": "ACTIVE",
                 }
             )
@@ -816,21 +831,30 @@ class FakeCursor:
             ][:1]
             return
 
-        if "FROM TEACHER_YEARLY_ASSIGNMENTS TYA JOIN ACADEMIC_YEARS AY" in norm_upper:
+        if "FROM TEACHER_YEARLY_ASSIGNMENTS TYA" in norm_upper:
             tid = int(params[0])
             yr_map = {y["year_id"]: y for y in db.academic_years}
             out = []
             for a in db.teacher_yearly_assignments:
+                if a["teacher_id"] != tid or not a.get("is_active"):
+                    continue
                 ay = yr_map.get(a["year_id"], {})
-                if a["teacher_id"] == tid and a.get("is_active") and ay.get("status") == "ACTIVE":
-                    out.append(
-                        {
-                            "position": a["position"],
-                            "grade": a.get("grade"),
-                            "class_no": a.get("class"),
-                            "year_id": a["year_id"],
-                        }
-                    )
+                if "TYA.YEAR_ID = %S" in norm_upper:
+                    if int(a["year_id"]) != int(params[1]):
+                        continue
+                elif "AY.YEAR = %S" in norm_upper:
+                    if int(ay.get("year", -1)) != int(params[1]):
+                        continue
+                elif ay.get("status") != "ACTIVE":
+                    continue
+                out.append(
+                    {
+                        "position": a["position"],
+                        "grade": a.get("grade"),
+                        "class_no": a.get("class"),
+                        "year_id": a["year_id"],
+                    }
+                )
             self._results = out[:1]
             return
 
@@ -857,6 +881,15 @@ class FakeCursor:
                     ]
                     return
             self._results = []
+            return
+
+        if "SELECT YEAR_ID, YEAR FROM ACADEMIC_YEARS" in norm_upper:
+            active = sorted(
+                [y for y in db.academic_years if y.get("is_activated") or y.get("status") == "ACTIVE"],
+                key=lambda y: (bool(y.get("is_activated")), int(y.get("year", 0))),
+                reverse=True,
+            )
+            self._results = [{"year_id": y["year_id"], "year": y["year"]} for y in active][:1]
             return
 
         if "SELECT YEAR_ID FROM ACADEMIC_YEARS" in norm_upper:

@@ -26,6 +26,10 @@ _BLOCKED_SECRET_PREFIXES = (
     "secret",
 )
 _DEV_FALLBACK_JWT_SECRET = "dev-only-insecure-jwt-secret-key-change-in-production-0000"
+_ALLOWED_JWT_ALGORITHMS = frozenset(
+    {"HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
+)
+_ALLOWED_PROD_EMAIL_PROVIDERS = frozenset({"smtp", "brevo"})
 
 
 def _parse_bool(raw: Optional[str], default: bool = False) -> bool:
@@ -136,7 +140,14 @@ class Settings(BaseModel):
         return self.ENVIRONMENT.strip().lower() == "production" or self.PROD
 
     def validate_production_secrets(self) -> None:
-        """프로덕션 환경 필수 시크릿 Fail-Fast 검증."""
+        """JWT 알고리즘 화이트리스트 및 프로덕션 환경 필수 설정 Fail-Fast 검증."""
+        jwt_alg = (self.JWT_ALGORITHM or "").strip()
+        if jwt_alg not in _ALLOWED_JWT_ALGORITHMS:
+            raise RuntimeError(
+                f"[FATAL] 허용되지 않은 JWT_ALGORITHM 설정입니다: {self.JWT_ALGORITHM!r} "
+                f"(허용: {', '.join(sorted(_ALLOWED_JWT_ALGORITHMS))})."
+            )
+
         if not self.is_production:
             return
 
@@ -157,6 +168,17 @@ class Settings(BaseModel):
         if not redis_pw or _has_blocked_prefix(redis_pw):
             raise RuntimeError(
                 "[FATAL] 프로덕션 환경에서는 안전한 REDIS_PASSWORD 또는 인증 정보가 포함된 REDIS_URL이 필수입니다."
+            )
+
+        if not self.CORS_ORIGINS or any(origin.strip() == "*" for origin in self.CORS_ORIGINS):
+            raise RuntimeError(
+                "[FATAL] 프로덕션 환경에서는 와일드카드('*') 또는 빈 CORS_ORIGINS 설정이 허용되지 않습니다."
+            )
+
+        email_provider = (self.EMAIL_PROVIDER or "").strip().lower()
+        if email_provider not in _ALLOWED_PROD_EMAIL_PROVIDERS:
+            raise RuntimeError(
+                "[FATAL] 프로덕션 환경에서는 EMAIL_PROVIDER로 'smtp' 또는 'brevo'만 사용할 수 있습니다."
             )
 
 

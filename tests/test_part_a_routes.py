@@ -188,8 +188,56 @@ async def test_otp_forgot_password_email_and_password_change(
 async def test_register_single_transaction_and_bug9_rollback(
     api_client: httpx.AsyncClient,
     db_state: Any,
+    raw_redis: Any,
 ) -> None:
+    async def _issue_register_token(target_email: str) -> str:
+        await raw_redis.delete(f"otp_cooldown:{target_email}")
+        r_send = await api_client.post(
+            "/api/v2/auth/send-otp",
+            json={"email": target_email, "purpose": "register"},
+        )
+        assert r_send.status_code == 200
+        otp_code = await raw_redis.get(f"otp:register:{target_email}")
+        assert otp_code is not None
+        r_ver = await api_client.post(
+            "/api/v2/auth/verify-otp",
+            json={"email": target_email, "code": otp_code, "purpose": "register"},
+        )
+        assert r_ver.status_code == 200
+        return str(r_ver.json()["data"]["reset_token"])
+
+    # 0. Missing register_token or client-injected grade/class_no -> 400 VALIDATION_ERROR
+    r_missing_tok = await api_client.post(
+        "/api/v2/auth/register",
+        json={
+            "invitation_code": "STU-07EA-VALID1",
+            "id": "newstu00",
+            "password": "ValidUserPass1!",
+            "name": "누락자",
+            "email": "newstu00@bssm.hs.kr",
+        },
+    )
+    assert r_missing_tok.status_code == 400
+    assert r_missing_tok.json()["code"] == "VALIDATION_ERROR"
+
+    r_inject_cls = await api_client.post(
+        "/api/v2/auth/register",
+        json={
+            "invitation_code": "STU-07EA-VALID1",
+            "id": "newstu00",
+            "password": "ValidUserPass1!",
+            "name": "주입자",
+            "email": "newstu00@bssm.hs.kr",
+            "register_token": "dummy-token",
+            "grade": 2,
+            "class_no": 1,
+        },
+    )
+    assert r_inject_cls.status_code == 400
+    assert r_inject_cls.json()["code"] == "VALIDATION_ERROR"
+
     # 1. Expired invitation -> 404
+    tok0 = await _issue_register_token("newstu00@bssm.hs.kr")
     r_exp = await api_client.post(
         "/api/v2/auth/register",
         json={
@@ -198,11 +246,13 @@ async def test_register_single_transaction_and_bug9_rollback(
             "password": "ValidUserPass1!",
             "name": "만료자",
             "email": "newstu00@bssm.hs.kr",
+            "register_token": tok0,
         },
     )
     assert r_exp.status_code == 404
 
     # 2. Bug 9 simulated failure on student_academic_records -> full rollback (no orphan user/student/used invite)
+    tok1_fail = await _issue_register_token("newstu01@bssm.hs.kr")
     db_state.fail_on_academic_record_insert = True
     r_fail = await api_client.post(
         "/api/v2/auth/register",
@@ -212,17 +262,30 @@ async def test_register_single_transaction_and_bug9_rollback(
             "password": "ValidUserPass1!",
             "name": "신규생",
             "email": "newstu01@bssm.hs.kr",
-            "grade": 1,
-            "class_no": 2,
-            "number": 7,
+            "register_token": tok1_fail,
         },
     )
     assert r_fail.status_code == 500
     assert not any(u["id"] == "newstu01" for u in db_state.users)
     assert db_state.invitations[0]["is_used"] is False and db_state.invitations[0]["used_count"] == 0
 
-    # 3. Valid single-transaction register succeeds cleanly
+    # Reusing consumed register_token -> 401
     db_state.fail_on_academic_record_insert = False
+    r_reuse_tok = await api_client.post(
+        "/api/v2/auth/register",
+        json={
+            "invitation_code": "STU-07EA-VALID1",
+            "id": "newstu01",
+            "password": "ValidUserPass1!",
+            "name": "신규생",
+            "email": "newstu01@bssm.hs.kr",
+            "register_token": tok1_fail,
+        },
+    )
+    assert r_reuse_tok.status_code == 401
+
+    # 3. Valid single-transaction register succeeds cleanly with server-controlled unassigned record (0, 0, 0)
+    tok1_ok = await _issue_register_token("newstu01@bssm.hs.kr")
     r_ok = await api_client.post(
         "/api/v2/auth/register",
         json={
@@ -231,14 +294,65 @@ async def test_register_single_transaction_and_bug9_rollback(
             "password": "ValidUserPass1!",
             "name": "신규생",
             "email": "newstu01@bssm.hs.kr",
-            "grade": 1,
-            "class_no": 2,
-            "number": 7,
+            "register_token": tok1_ok,
         },
     )
     assert r_ok.status_code == 201
     assert db_state.invitations[0]["is_used"] is True
     assert any(u["id"] == "newstu01" for u in db_state.users)
+    created_stu = next(s for s in db_state.students if s["email"] == "newstu01@bssm.hs.kr")
+    created_rec = next(r for r in db_state.student_academic_records if r["student_id"] == created_stu["student_id"])
+    assert (created_rec["grade"], created_rec["class"], created_rec["number"]) == (0, 0, 0)
+
+    # 4. target_year=None invitation succeeds without 500 crash
+    from datetime import datetime, timedelta, timezone
+
+    db_state.invitations.append(
+        {
+            "invitation_id": 3,
+            "code": "STU-NULL-YEAR1",
+            "role": 0,
+            "target_year": None,
+            "max_uses": 1,
+            "used_count": 0,
+            "is_used": False,
+            "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            "revoked_at": None,
+        }
+    )
+    tok2 = await _issue_register_token("newstu02@bssm.hs.kr")
+    r_null_yr = await api_client.post(
+        "/api/v2/auth/register",
+        json={
+            "invitation_code": "STU-NULL-YEAR1",
+            "id": "newstu02",
+            "password": "ValidUserPass1!",
+            "name": "무연도",
+            "email": "newstu02@bssm.hs.kr",
+            "register_token": tok2,
+        },
+    )
+    assert r_null_yr.status_code == 201
+
+    # 5. Register IP rate limit (>10/min) -> 429 RATE_LIMIT_EXCEEDED
+    rate_limited = None
+    for idx in range(12):
+        resp = await api_client.post(
+            "/api/v2/auth/register",
+            json={
+                "invitation_code": "STU-07EA-VALID1",
+                "id": f"rluser{idx}",
+                "password": "ValidUserPass1!",
+                "name": "제한자",
+                "email": f"rluser{idx}@bssm.hs.kr",
+                "register_token": "invalid-tok",
+            },
+        )
+        if resp.status_code == 429:
+            rate_limited = resp
+            break
+    assert rate_limited is not None
+    assert rate_limited.json()["code"] == "RATE_LIMIT_EXCEEDED"
 
 
 @pytest.mark.asyncio

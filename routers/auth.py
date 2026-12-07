@@ -567,16 +567,28 @@ async def register_with_invitation(
     req: RegisterRequest,
     request: Request,
     conn: Any = Depends(get_db),
+    redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
-    """[AUTH-08] 초대 코드 기반 회원가입 (Bug 9 해소: 단일 MySQL 트랜잭션 원자 보장)."""
+    """[AUTH-08] 초대 코드 기반 회원가입 (Rate Limit, 1회성 가입 토큰 검증, 단일 MySQL 트랜잭션)."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:register:{client_ip}", limit=10, window_seconds=60)
+
     ensure_password_complexity(req.password)
     email = req.email.strip().lower()
     if not validate_email_format(email):
         raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
 
+    reg_payload = decode_token(req.register_token, TokenPurpose.REGISTER)
+    token_email = str(reg_payload.get("email") or "").strip().lower()
+    if token_email != email:
+        raise AppException(ErrorCode.UNAUTHORIZED, "가입 인증 토큰과 이메일 정보가 일치하지 않습니다.")
+
+    reg_token_key = f"one_time_token:{TokenPurpose.REGISTER.value}:{reg_payload['jti']}"
+    if not await redis.get(reg_token_key):
+        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+
     login_id = req.id.strip()
     inv_code = req.invitation_code.strip().upper()
-    pw_hash = await hash_password(req.password)
     new_uuid = str(uuid.uuid4())
 
     await conn.autocommit(False)
@@ -611,41 +623,28 @@ async def register_with_invitation(
             if await cur.fetchone():
                 raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
 
-            next_used = int(inv.get("used_count", 0)) + 1
-            max_uses = int(inv.get("max_uses", 1))
-            await cur.execute(
-                """
-                UPDATE invitations
-                SET used_count = %s,
-                    is_used = %s
-                WHERE invitation_id = %s
-                """,
-                (next_used, next_used >= max_uses, inv["invitation_id"]),
-            )
-
             role_str = normalize_role(inv["role"])
             role_code = role_to_code(role_str)
-            target_year = int(inv["target_year"])
-
-            await cur.execute(
-                """
-                INSERT INTO users (uuid, id, password, email, role, must_change_password)
-                VALUES (%s, %s, %s, %s, %s, FALSE)
-                """,
-                (new_uuid, login_id, pw_hash, email, role_code),
-            )
-
-            if role_str == "student":
-                student_uid = (req.student_uid or f"S{target_year}-{new_uuid[:8].upper()}").strip()
+            raw_target_year = inv.get("target_year")
+            if raw_target_year is not None:
+                target_year = int(raw_target_year)
+            else:
                 await cur.execute(
                     """
-                    INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)
-                    VALUES (%s, %s, %s, %s, %s, 'ENROLLED', FALSE)
-                    """,
-                    (new_uuid, student_uid, target_year, req.name.strip(), email),
+                    SELECT year_id, year
+                    FROM academic_years
+                    WHERE is_activated = TRUE OR status = 'ACTIVE'
+                    ORDER BY is_activated DESC, year DESC
+                    LIMIT 1
+                    """
                 )
-                student_id = cur.lastrowid
+                active_yr = await cur.fetchone()
+                if not active_yr:
+                    raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 가입을 처리할 수 없습니다.")
+                target_year = int(active_yr["year"])
 
+            yr_row: Optional[Dict[str, Any]] = None
+            if role_str == "student":
                 await cur.execute(
                     """
                     SELECT year_id
@@ -660,18 +659,50 @@ async def register_with_invitation(
                 if not yr_row:
                     raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
 
+            consumed = await consume_one_time_key(redis, reg_token_key)
+            if not consumed:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+
+            pw_hash = await hash_password(req.password)
+
+            next_used = int(inv.get("used_count", 0)) + 1
+            max_uses = int(inv.get("max_uses", 1))
+            await cur.execute(
+                """
+                UPDATE invitations
+                SET used_count = %s,
+                    is_used = %s
+                WHERE invitation_id = %s
+                """,
+                (next_used, next_used >= max_uses, inv["invitation_id"]),
+            )
+
+            await cur.execute(
+                """
+                INSERT INTO users (uuid, id, password, email, role, must_change_password)
+                VALUES (%s, %s, %s, %s, %s, FALSE)
+                """,
+                (new_uuid, login_id, pw_hash, email, role_code),
+            )
+
+            if role_str == "student":
+                assert yr_row is not None
+                student_uid = f"S{target_year}-{new_uuid[:8].upper()}"
+                await cur.execute(
+                    """
+                    INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)
+                    VALUES (%s, %s, %s, %s, %s, 'ENROLLED', FALSE)
+                    """,
+                    (new_uuid, student_uid, target_year, req.name.strip(), email),
+                )
+                student_id = cur.lastrowid
+
                 await cur.execute(
                     """
                     INSERT INTO student_academic_records (student_id, year_id, grade, class, number, record_status)
-                    VALUES (%s, %s, %s, %s, %s, 'ACTIVE')
+                    VALUES (%s, %s, 0, 0, 0, 'ACTIVE')
                     """,
-                    (
-                        student_id,
-                        yr_row["year_id"],
-                        req.grade or 1,
-                        req.class_no or 1,
-                        req.number or 1,
-                    ),
+                    (student_id, yr_row["year_id"]),
                 )
             else:
                 await cur.execute(

@@ -129,6 +129,9 @@ async def send_email(
     provider = cfg.EMAIL_PROVIDER.strip().lower()
     masked = mask_email(to_email)
 
+    if provider in ("console", "mock") and cfg.is_production:
+        raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "프로덕션 환경에서는 콘솔 메일 공급자를 사용할 수 없습니다.")
+
     if any(to_email.lower().endswith(d) for d in _DUMMY_DOMAINS) or provider in ("console", "mock"):
         logger.info("[MAIL_CONSOLE] to=%s subject=%s", masked, subject)
         return

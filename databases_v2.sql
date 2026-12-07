@@ -1106,17 +1106,11 @@ INSERT INTO submissions_status (status_code, description) VALUES
 ON DUPLICATE KEY UPDATE description = VALUES(description);
 
 -- ============================================================================
--- 초기 기본 관리자 계정 시드 (최초 Docker 기동 시 1회 생성)
--- ID: admin / PW: admin123! (bcrypt rounds=12)
--- 운영 투입 시 최초 로그인 후 비밀번호 변경 유도 (must_change_password = TRUE)
+-- 초기 기본 관리자 계정 부트스트랩 안내 (SEC-05)
+-- 하드코딩된 기본 비밀번호 시드는 보안상 제거되었습니다.
+-- 최초 배포 시 INITIAL_ADMIN_PASSWORD 환경변수를 설정한 뒤 아래 CLI로 1회 생성하십시오:
+--   python scripts/bootstrap_admin.py
 -- ============================================================================
-INSERT INTO users (uuid, id, password, email, role, must_change_password)
-VALUES ('00000000-0000-0000-0000-000000000001', 'admin', '$2b$12$NZeM4CUITKDgTpiXZez2k.DxVFux/6i9hDz5CgIAbt52B7Mrk.s2O', 'admin@bssm.hs.kr', 2, TRUE)
-ON DUPLICATE KEY UPDATE id = VALUES(id);
-
-INSERT INTO teachers (uuid, name, email, position, grade, class, is_deleted)
-VALUES ('00000000-0000-0000-0000-000000000001', '관리자', 'admin@bssm.hs.kr', '일반교사', NULL, NULL, FALSE)
-ON DUPLICATE KEY UPDATE name = VALUES(name);
 
 -- ============================================================================
 -- [참고] 2026학년도 공식 5대 영역(총 900점 만점), 동적 급간 및 벌점 알림 정책 예시
