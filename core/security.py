@@ -23,7 +23,7 @@ import bcrypt
 from fastapi import Request
 import jwt
 
-from core.config import get_settings
+from core.config import _ALLOWED_JWT_ALGORITHMS, get_settings
 from core.exceptions import AppException, ErrorCode
 
 BCRYPT_ROUNDS = 12
@@ -242,13 +242,17 @@ def decode_token(token: str, expected_purpose: TokenPurpose | str) -> Dict[str, 
         raise AppException(ErrorCode.UNAUTHORIZED, "인증 토큰이 누락되었습니다.")
 
     cfg = get_settings()
+    jwt_alg = (cfg.JWT_ALGORITHM or "").strip()
+    if jwt_alg not in _ALLOWED_JWT_ALGORITHMS:
+        raise AppException(ErrorCode.UNAUTHORIZED, "허용되지 않은 JWT 알고리즘 설정입니다.")
+
     expected = _resolve_purpose(expected_purpose).value
 
     try:
         payload = jwt.decode(
             token,
             cfg.JWT_SECRET_KEY,
-            algorithms=[cfg.JWT_ALGORITHM],
+            algorithms=[jwt_alg],
             options={"require": ["sub", "jti", "purpose", "iat", "exp"]},
         )
     except jwt.ExpiredSignatureError as exc:

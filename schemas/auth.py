@@ -63,10 +63,7 @@ class RegisterRequest(StrictBaseModel):
     password: str = Field(..., min_length=8, max_length=72, description="비밀번호")
     name: str = Field(..., min_length=1, max_length=20, description="실명")
     email: str = Field(..., min_length=5, max_length=255, description="이메일 주소")
-    grade: Optional[int] = Field(default=None, ge=1, le=3, description="학년 (학생 초대 시 선택)")
-    class_no: Optional[int] = Field(default=None, ge=1, le=20, description="반 (학생 초대 시 선택)")
-    number: Optional[int] = Field(default=None, ge=1, le=50, description="번호 (학생 초대 시 선택)")
-    student_uid: Optional[str] = Field(default=None, max_length=30, description="학생 불변 고유번호 (선택)")
+    register_token: str = Field(..., min_length=1, description="OTP(purpose=register) 검증으로 발급된 1회성 가입 토큰")
 
 
 class ForceChangePasswordRequest(StrictBaseModel):
