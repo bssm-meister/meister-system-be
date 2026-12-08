@@ -10,13 +10,14 @@ core/authorization.py - Meister V2 실시간 RBAC, Bug 8 학급 격리 및 Part 
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
+import json
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from fastapi import Depends, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from core.audit import write_audit_log
+from core.audit import AuditAction, write_audit_log
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
@@ -173,19 +174,20 @@ async def _load_actor_from_db(
                 (user_uuid,),
             )
             st_row = await cur.fetchone()
-            if st_row:
-                actor_data["student_id"] = st_row["student_id"]
-                actor_data["student_uid"] = st_row["student_uid"]
-                actor_data["admission_year"] = st_row["admission_year"]
-                actor_data["name"] = st_row["name"]
-                actor_data["enrollment_status"] = st_row["enrollment_status"]
-                if not actor_data["email"]:
-                    actor_data["email"] = st_row.get("email")
-                if st_row.get("year_id") is not None:
-                    actor_data["grade"] = st_row.get("grade")
-                    actor_data["class_no"] = st_row.get("class_no")
-                    actor_data["number"] = st_row.get("number")
-                    actor_data["year_id"] = st_row.get("year_id")
+            if not st_row:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 학생 계정입니다.")
+            actor_data["student_id"] = st_row["student_id"]
+            actor_data["student_uid"] = st_row["student_uid"]
+            actor_data["admission_year"] = st_row["admission_year"]
+            actor_data["name"] = st_row["name"]
+            actor_data["enrollment_status"] = st_row["enrollment_status"]
+            if not actor_data["email"]:
+                actor_data["email"] = st_row.get("email")
+            if st_row.get("year_id") is not None:
+                actor_data["grade"] = st_row.get("grade")
+                actor_data["class_no"] = st_row.get("class_no")
+                actor_data["number"] = st_row.get("number")
+                actor_data["year_id"] = st_row.get("year_id")
 
         else:
             await cur.execute(
@@ -206,6 +208,8 @@ async def _load_actor_from_db(
                 (user_uuid,),
             )
             t_row = await cur.fetchone()
+            if role_str == "teacher" and not t_row:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 교사 계정입니다.")
             if t_row:
                 t_id = t_row["teachers_id"]
                 actor_data["teachers_id"] = t_id
@@ -357,28 +361,64 @@ async def get_current_user_with_query_token(
         consumed_raw = await consume_one_time_key(redis, f"sse_ticket:{ticket.strip()}")
         if not consumed_raw:
             raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 만료된 SSE 티켓입니다.")
+
         ticket_issued_at: Optional[float] = None
-        if ":" in consumed_raw:
-            consumed_uuid, raw_ts = consumed_raw.rsplit(":", 1)
+        ticket_jti: str = ""
+        consumed_uuid: str = ""
+        if consumed_raw.startswith("{"):
             try:
-                ticket_issued_at = float(raw_ts)
+                ticket_data = json.loads(consumed_raw)
+                consumed_uuid = str(ticket_data.get("uuid") or "").strip()
+                ticket_jti = str(ticket_data.get("jti") or "").strip()
+                if ticket_data.get("iat") is not None:
+                    ticket_issued_at = float(ticket_data["iat"])
+            except (ValueError, TypeError):
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않은 SSE 티켓 형식입니다.")
+        elif ":" in consumed_raw:
+            parts = consumed_raw.split(":", 2)
+            consumed_uuid = parts[0].strip()
+            try:
+                ticket_issued_at = float(parts[1])
             except ValueError:
                 ticket_issued_at = None
+            if len(parts) == 3:
+                ticket_jti = parts[2].strip()
         else:
-            consumed_uuid = consumed_raw
+            consumed_uuid = consumed_raw.strip()
 
-        revoked_at_raw = await redis.get(f"user_token_revoked_at:{consumed_uuid}")
+        if not consumed_uuid:
+            raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않은 SSE 티켓입니다.")
+
+        if ticket_jti:
+            blacklisted, revoked_at_raw = await redis.mget(
+                f"blacklist:{ticket_jti}",
+                f"user_token_revoked_at:{consumed_uuid}",
+            )
+            if blacklisted:
+                raise AppException(ErrorCode.UNAUTHORIZED, "로그아웃되었거나 폐기된 세션의 SSE 티켓입니다.")
+        else:
+            revoked_at_raw = await redis.get(f"user_token_revoked_at:{consumed_uuid}")
+
         if revoked_at_raw:
             try:
-                revoked_at = float(revoked_at_raw)
+                revoked_at = float(
+                    revoked_at_raw.decode("utf-8") if isinstance(revoked_at_raw, bytes) else str(revoked_at_raw)
+                )
             except ValueError:
                 revoked_at = None
             if revoked_at is not None and (ticket_issued_at is None or ticket_issued_at <= revoked_at):
                 raise AppException(ErrorCode.TOKEN_REVOKED, "보안 조치로 세션이 무효화되었습니다. 다시 로그인해주세요.")
 
-        actor = await load_actor_by_uuid(conn, consumed_uuid)
+        actor = await _load_actor_from_db(
+            conn,
+            consumed_uuid,
+            jti=ticket_jti,
+            iat=ticket_issued_at or 0.0,
+            exp=0,
+            token="",
+        )
         if actor.must_change_password:
-            raise AppException(ErrorCode.PASSWORD_CHANGE_REQUIRED)
+            raise AppException(ErrorCode.MUST_CHANGE_PASSWORD)
         return actor
 
     if token and token.strip():
@@ -454,7 +494,7 @@ async def _log_class_scope_violation(
         actor_id=actor.id,
         actor_name=actor.name,
         actor_role=actor.role,
-        action_type="FORBIDDEN_CLASS_ACCESS",
+        action_type=AuditAction.CLASS_SCOPE_VIOLATION.value,
         target_type=target_type,
         target_id=target_id,
         target_name=target_name,
@@ -663,6 +703,7 @@ async def authorize_student_access(
     student_id: Union[int, str],
     conn: Any,
     year: Optional[int] = None,
+    year_id: Optional[int] = None,
     action: str = "read",
     request: Optional[Request] = None,
 ) -> int:
@@ -716,7 +757,7 @@ async def authorize_student_access(
         if action in ("teacher_direct_grant", "manage_points"):
             return resolved_student_id
 
-        record = await get_student_academic_record(resolved_student_id, conn, year=year)
+        record = await get_student_academic_record(resolved_student_id, conn, year=year, year_id=year_id)
         if not record:
             raise AppException(ErrorCode.USER_NOT_FOUND, "해당 학년도의 학생 학적 정보를 찾을 수 없습니다.")
 
@@ -983,8 +1024,15 @@ async def authorize_submission_access(
         return sub_row
 
     if action == "delete":
-        if actor.role == "student" and actor.student_id != target_student_id:
-            raise AppException(ErrorCode.FORBIDDEN, "타인의 제출물은 삭제할 수 없습니다.")
+        # 상태(409) 오라클 방지를 위해 주체별 소유권/역할 인가를 상태 검사보다 먼저 수행합니다.
+        if actor.role == "student":
+            if actor.student_id != target_student_id:
+                raise AppException(ErrorCode.FORBIDDEN, "타인의 제출물은 삭제할 수 없습니다.")
+        elif actor.role == "teacher":
+            if data_source != "TEACHER_DIRECT" or sub_row.get("registered_by_uuid") != actor.uuid:
+                raise AppException(ErrorCode.FORBIDDEN, "직접 부여한 교사 본인 또는 관리자만 삭제할 수 있습니다.")
+        elif actor.role != "admin":
+            raise AppException(ErrorCode.FORBIDDEN)
 
         if status_code in (7, 8):
             raise AppException(ErrorCode.CONFLICT, "인증위원회 심의 완료 또는 수여 완료된 건은 삭제할 수 없습니다.")
@@ -994,16 +1042,12 @@ async def authorize_submission_access(
             raise AppException(ErrorCode.CONFLICT, "검토 중이거나 이의신청 중인 제출 건은 삭제할 수 없습니다.")
 
         if status_code in (1, 4, 5):
-            if actor.role == "admin":
-                return sub_row
-            if actor.role == "student" and actor.student_id == target_student_id:
+            if actor.role in ("admin", "student"):
                 return sub_row
             raise AppException(ErrorCode.FORBIDDEN)
 
         if status_code == 3 and data_source == "TEACHER_DIRECT":
-            if actor.role == "admin":
-                return sub_row
-            if actor.role == "teacher" and sub_row.get("registered_by_uuid") == actor.uuid:
+            if actor.role in ("admin", "teacher"):
                 return sub_row
             raise AppException(ErrorCode.FORBIDDEN, "직접 부여한 교사 본인 또는 관리자만 삭제할 수 있습니다.")
 
@@ -1019,12 +1063,19 @@ async def authorize_submission_access(
                 actor.teachers_id is not None and sub_row.get("reviewer_id") == actor.teachers_id
             ):
                 return sub_row
-            if actor.position in HOMEROOM_POSITIONS:
-                matched, rec = await _is_homeroom_of_student(
-                    actor, target_student_id, conn, year_id=sub_row.get("activity_year_id")
+            activity_year_id = sub_row.get("activity_year_id")
+            matched, rec = await _is_homeroom_of_student(
+                actor, target_student_id, conn, year_id=activity_year_id
+            )
+            if matched:
+                return sub_row
+            was_homeroom = actor.position in HOMEROOM_POSITIONS
+            if not was_homeroom and actor.teachers_id is not None and activity_year_id is not None:
+                tya = await get_teacher_yearly_assignment(
+                    int(actor.teachers_id), conn, year_id=int(activity_year_id)
                 )
-                if matched:
-                    return sub_row
+                was_homeroom = bool(tya and (tya.get("position") or "").strip() in HOMEROOM_POSITIONS)
+            if was_homeroom:
                 await _log_class_scope_violation(
                     conn,
                     actor,
@@ -1046,13 +1097,22 @@ async def authorize_submission_access(
     if action == "appeal_review":
         if actor.role == "admin":
             return sub_row
-        if actor.role != "teacher" or actor.position not in HOMEROOM_POSITIONS:
+        if actor.role != "teacher":
             raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
+        activity_year_id = sub_row.get("activity_year_id")
         matched, rec = await _is_homeroom_of_student(
-            actor, target_student_id, conn, year_id=sub_row.get("activity_year_id")
+            actor, target_student_id, conn, year_id=activity_year_id
         )
         if matched:
             return sub_row
+        was_homeroom = actor.position in HOMEROOM_POSITIONS
+        if not was_homeroom and actor.teachers_id is not None and activity_year_id is not None:
+            tya = await get_teacher_yearly_assignment(
+                int(actor.teachers_id), conn, year_id=int(activity_year_id)
+            )
+            was_homeroom = bool(tya and (tya.get("position") or "").strip() in HOMEROOM_POSITIONS)
+        if not was_homeroom:
+            raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
         await _log_class_scope_violation(
             conn,
             actor,
@@ -1158,7 +1218,7 @@ async def authorize_file_ownership(
 
         await cur.execute(
             """
-            SELECT student_id
+            SELECT student_id, year_id
             FROM volunteer_plans
             WHERE file_path IN (%s, %s) AND is_deleted = FALSE
             LIMIT 1
@@ -1168,13 +1228,18 @@ async def authorize_file_ownership(
         plan_row = await cur.fetchone()
         if plan_row:
             await authorize_student_access(
-                actor, int(plan_row["student_id"]), conn, action="read", request=request
+                actor,
+                int(plan_row["student_id"]),
+                conn,
+                year_id=plan_row.get("year_id"),
+                action="read",
+                request=request,
             )
             return
 
         await cur.execute(
             """
-            SELECT student_id
+            SELECT student_id, year_id
             FROM volunteer_records
             WHERE file_path IN (%s, %s) AND is_deleted = FALSE
             LIMIT 1
@@ -1184,7 +1249,12 @@ async def authorize_file_ownership(
         vol_row = await cur.fetchone()
         if vol_row:
             await authorize_student_access(
-                actor, int(vol_row["student_id"]), conn, action="read", request=request
+                actor,
+                int(vol_row["student_id"]),
+                conn,
+                year_id=vol_row.get("year_id"),
+                action="read",
+                request=request,
             )
             return
 
