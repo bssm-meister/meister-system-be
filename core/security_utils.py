@@ -14,6 +14,7 @@ import ipaddress
 from pathlib import Path
 import re
 import socket
+import time
 from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 from urllib.parse import urlparse, urlunparse
 import zipfile
@@ -68,6 +69,23 @@ DEFAULT_MAX_ZIP_ENTRIES: int = 1000
 DEFAULT_MAX_XLSX_SHEETS: int = 20
 DEFAULT_MAX_XLSX_ROWS: int = 10_000
 DEFAULT_MAX_XLSX_COLS: int = 100
+DEFAULT_MAX_XLSX_TOTAL_CELLS: int = 200_000
+DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS: float = 10.0
+
+
+def _measure_archive_size(source: Union[bytes, bytearray, io.BytesIO, str, Path]) -> int:
+    """압축 파일의 실제 바이트 크기를 측정합니다 (Central Directory compress_size 위조 우회 방어)."""
+    if isinstance(source, (bytes, bytearray)):
+        return len(source)
+    if isinstance(source, (str, Path)):
+        return Path(source).stat().st_size
+    if hasattr(source, "seek") and hasattr(source, "tell"):
+        cur_pos = source.tell()
+        source.seek(0, io.SEEK_END)
+        size = source.tell()
+        source.seek(cur_pos)
+        return int(size)
+    return 0
 
 
 def validate_zip_bomb(
@@ -81,6 +99,7 @@ def validate_zip_bomb(
     `.zip`/`.xlsx` 아카이브의 엔트리 수, 압축 해제 총 크기, 압축률(Zip Bomb),
     엔트리 경로 순회(`../`)를 사전 검증합니다.
     """
+    actual_archive_size = _measure_archive_size(source)
     file_obj: Any = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
     try:
         with zipfile.ZipFile(file_obj, "r") as zf:
@@ -125,13 +144,18 @@ def validate_zip_bomb(
                         "압축 해제 용량이 최대 허용 한도(50MB)를 초과했습니다.",
                     )
 
-            if total_compressed == 0 and total_uncompressed > 0:
+            if actual_archive_size > 0 and total_compressed > 0:
+                effective_compressed = min(total_compressed, actual_archive_size)
+            else:
+                effective_compressed = actual_archive_size or total_compressed
+
+            if effective_compressed == 0 and total_uncompressed > 0:
                 raise AppException(
                     ErrorCode.INVALID_FILE_TYPE,
                     "비정상적인 압축률(Zip Bomb 의심)이 감지되어 업로드를 차단했습니다.",
                 )
-            ratio = (total_uncompressed / total_compressed) if total_compressed > 0 else 0.0
-            if total_compressed > 0 and ratio > max_ratio:
+            ratio = (total_uncompressed / effective_compressed) if effective_compressed > 0 else 0.0
+            if effective_compressed > 0 and ratio > max_ratio:
                 raise AppException(
                     ErrorCode.INVALID_FILE_TYPE,
                     "비정상적인 압축률(Zip Bomb 의심)이 감지되어 업로드를 차단했습니다.",
@@ -140,7 +164,7 @@ def validate_zip_bomb(
             return {
                 "entry_count": len(infos),
                 "total_uncompressed_bytes": total_uncompressed,
-                "total_compressed_bytes": total_compressed,
+                "total_compressed_bytes": effective_compressed,
                 "compression_ratio": round(ratio, 2),
             }
     except AppException:
@@ -158,6 +182,8 @@ def validate_xlsx_workbook_limits(
     max_sheets: int = DEFAULT_MAX_XLSX_SHEETS,
     max_rows: int = DEFAULT_MAX_XLSX_ROWS,
     max_cols: int = DEFAULT_MAX_XLSX_COLS,
+    max_total_cells: int = DEFAULT_MAX_XLSX_TOTAL_CELLS,
+    timeout_seconds: float = DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS,
     max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     max_ratio: float = DEFAULT_MAX_ZIP_RATIO,
 ) -> dict[str, Any]:
@@ -195,6 +221,8 @@ def validate_xlsx_workbook_limits(
 
         max_seen_rows = 0
         max_seen_cols = 0
+        total_cells = 0
+        started_at = time.monotonic()
         for name in sheet_names:
             ws = wb[name]
             # `<dimension>` 메타데이터(ws.max_row/ws.max_column)는 위조 가능하므로 reset_dimensions() 후 실제 행 스트리밍 검증합니다.
@@ -203,6 +231,11 @@ def validate_xlsx_workbook_limits(
             row_count = 0
             sheet_max_col = 0
             for row in ws.iter_rows(values_only=True):
+                if (time.monotonic() - started_at) > timeout_seconds:
+                    raise AppException(
+                        ErrorCode.VALIDATION_ERROR,
+                        "Excel 파일 파싱 제한 시간을 초과했습니다.",
+                    )
                 row_count += 1
                 if row_count > max_rows:
                     raise AppException(
@@ -215,6 +248,12 @@ def validate_xlsx_workbook_limits(
                         ErrorCode.VALIDATION_ERROR,
                         f"Excel 열 수가 허용 한도({max_cols}열)를 초과했습니다.",
                     )
+                total_cells += col_count
+                if total_cells > max_total_cells:
+                    raise AppException(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Excel 총 셀 수가 허용 한도({max_total_cells}셀)를 초과했습니다.",
+                    )
                 if col_count > sheet_max_col:
                     sheet_max_col = col_count
             max_seen_rows = max(max_seen_rows, row_count)
@@ -225,6 +264,7 @@ def validate_xlsx_workbook_limits(
             "sheet_count": len(sheet_names),
             "max_rows": max_seen_rows,
             "max_cols": max_seen_cols,
+            "total_cells": total_cells,
         }
     finally:
         wb.close()
@@ -328,8 +368,22 @@ def _validate_url_basics(
     if parsed.username or parsed.password:
         raise AppException(ErrorCode.VALIDATION_ERROR, "URL에 인증 정보를 포함할 수 없습니다.")
 
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 URL 포트 번호입니다.") from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 URL 포트 번호입니다.")
+
     hostname = _normalize_hostname(parsed.hostname)
-    if not hostname or hostname in ("localhost", "localhost.localdomain") or hostname.endswith(".local") or hostname.endswith(".internal"):
+    if (
+        not hostname
+        or hostname in ("localhost", "localhost.localdomain")
+        or hostname.endswith(".localhost")
+        or hostname.endswith(".localhost.localdomain")
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
         raise AppException(ErrorCode.VALIDATION_ERROR, "내부 호스트 URL은 허용되지 않습니다.")
 
     if allowed_hosts is not None:
@@ -342,6 +396,15 @@ def _validate_url_basics(
         is_ip_literal = True
     except ValueError:
         is_ip_literal = False
+
+    if not is_ip_literal:
+        # 8진수(0177.0.0.1), 16진수(0x7f000001), 정수형(2130706433), 축약형(127.1) 등 비표준 IP 우회 차단
+        try:
+            socket.inet_aton(hostname)
+        except OSError:
+            pass
+        else:
+            raise AppException(ErrorCode.VALIDATION_ERROR, "비표준 형식의 IP 주소는 허용되지 않습니다.")
 
     if is_ip_literal and is_blocked_ip(hostname):
         raise AppException(ErrorCode.VALIDATION_ERROR, "내부망 또는 예약된 IP 주소로의 요청은 차단됩니다.")
@@ -452,12 +515,14 @@ async def safe_http_request(
         netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
         target_url = urlunparse(parsed._replace(netloc=netloc))
         host_header = f"{hostname}:{parsed.port}" if parsed.port else hostname
-        req_headers.setdefault("Host", host_header)
+        # 대소문자 변형('host', 'HOST' 등) 헤더 충돌 및 Host 스푸핑 방지
+        req_headers = {k: v for k, v in req_headers.items() if k.lower() != "host"}
+        req_headers["Host"] = host_header
         if parsed.scheme.lower() == "https":
             # httpcore 1.x / anyio TLSStream.wrap은 str 타입의 sni_hostname을 요구합니다.
             extensions.setdefault("sni_hostname", hostname)
 
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
         return await client.request(
             method,
             target_url,

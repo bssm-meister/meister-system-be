@@ -216,9 +216,7 @@ def create_purpose_token(
         raise ValueError("Use create_access_token or create_refresh_token for session tokens")
 
     now_ts = _current_timestamp_float()
-    ttl = expires_delta or _PURPOSE_DEFAULT_TTL.get(
-        resolved_purpose, timedelta(minutes=cfg.PURPOSE_TOKEN_EXPIRE_MINUTES)
-    )
+    ttl = expires_delta or timedelta(minutes=cfg.PURPOSE_TOKEN_EXPIRE_MINUTES)
     payload: Dict[str, Any] = {
         "sub": subject_uuid,
         "jti": jti or str(uuid.uuid4()),
@@ -593,23 +591,60 @@ async def revoke_all_user_tokens(
 # 신뢰 프록시 기반 클라이언트 IP 추출 (IP 스푸핑 방어)
 # ==============================================================================
 
-_DEFAULT_TRUSTED_PROXIES = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
-_PRIVATE_PROXY_NETWORKS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("::1/128"),
+# Cloudflare 공식 IPv4/IPv6 대역 (TRUST_CLOUDFLARE_HEADERS=True 시 CF-Connecting-IP 신뢰 검증용)
+_CLOUDFLARE_NETWORKS = (
+    ipaddress.ip_network("173.245.48.0/20"),
+    ipaddress.ip_network("103.21.244.0/22"),
+    ipaddress.ip_network("103.22.200.0/22"),
+    ipaddress.ip_network("103.31.4.0/22"),
+    ipaddress.ip_network("141.101.64.0/18"),
+    ipaddress.ip_network("108.162.192.0/18"),
+    ipaddress.ip_network("190.93.240.0/20"),
+    ipaddress.ip_network("188.114.96.0/20"),
+    ipaddress.ip_network("197.234.240.0/22"),
+    ipaddress.ip_network("198.41.128.0/17"),
+    ipaddress.ip_network("162.158.0.0/15"),
+    ipaddress.ip_network("104.16.0.0/13"),
+    ipaddress.ip_network("104.24.0.0/14"),
+    ipaddress.ip_network("172.64.0.0/13"),
+    ipaddress.ip_network("131.0.72.0/22"),
+    ipaddress.ip_network("2400:cb00::/32"),
+    ipaddress.ip_network("2606:4700::/32"),
+    ipaddress.ip_network("2803:f800::/32"),
+    ipaddress.ip_network("2405:b500::/32"),
+    ipaddress.ip_network("2405:8100::/32"),
+    ipaddress.ip_network("2a06:98c0::/29"),
+    ipaddress.ip_network("2c0f:f248::/32"),
 )
 
 
+def _is_cloudflare_ip(ip_str: Optional[str]) -> bool:
+    if not ip_str:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in _CLOUDFLARE_NETWORKS)
+
+
 def is_trusted_proxy(ip_str: Optional[str]) -> bool:
-    """직접 연결 IP가 설정된 신뢰 프록시 목록/대역에 속하는지 판별합니다."""
+    """직접 연결 IP가 설정된 TRUSTED_PROXIES 목록/대역에 속하는지 엄격히 판별합니다."""
     if not ip_str:
         return False
     ip_clean = ip_str.strip()
-    if ip_clean in _DEFAULT_TRUSTED_PROXIES:
-        return True
-
     cfg = get_settings()
-    for net_str in cfg.TRUSTED_PROXIES:
+
+    # 운영 환경에서는 Starlette TestClient 식별자를 절대 신뢰하지 않습니다.
+    if cfg.is_production and ip_clean.lower() == "testclient":
+        return False
+
+    for raw_entry in cfg.TRUSTED_PROXIES:
+        net_str = raw_entry.strip()
+        if not net_str:
+            continue
+        if cfg.is_production and net_str.lower() == "testclient":
+            continue
         if ip_clean == net_str:
             return True
         if "/" in net_str:
@@ -619,11 +654,7 @@ def is_trusted_proxy(ip_str: Optional[str]) -> bool:
             except ValueError:
                 pass
 
-    try:
-        ip_obj = ipaddress.ip_address(ip_clean)
-        return ip_obj.is_loopback or any(ip_obj in net for net in _PRIVATE_PROXY_NETWORKS)
-    except ValueError:
-        return False
+    return False
 
 
 def _parse_valid_ip(raw_ip: Optional[str]) -> Optional[str]:
@@ -640,7 +671,7 @@ def _parse_valid_ip(raw_ip: Optional[str]) -> Optional[str]:
 
 
 def get_client_ip(request: Optional[Request]) -> str:
-    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 모든 후보 IP에 형식 검증을 강제합니다."""
+    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 우측->좌측 XFF 파싱 및 CF 대역 검증을 강제합니다."""
     if request is None or request.client is None or not request.client.host:
         return "unknown"
 
@@ -648,27 +679,34 @@ def get_client_ip(request: Optional[Request]) -> str:
     if not is_trusted_proxy(direct_ip):
         return _parse_valid_ip(direct_ip) or direct_ip
 
-    cfg = get_settings()
-    if cfg.TRUST_CLOUDFLARE_HEADERS:
-        cf_ip = _parse_valid_ip(request.headers.get("CF-Connecting-IP"))
-        if cf_ip:
-            return cf_ip
-
-    real_ip = _parse_valid_ip(request.headers.get("X-Real-IP"))
-    if real_ip:
-        return real_ip
-
     forwarded = request.headers.get("X-Forwarded-For")
+    valid_xff: list[str] = []
+    xff_client_ip: Optional[str] = None
     if forwarded:
-        valid_parts = [
+        valid_xff = [
             parsed
             for part in forwarded.split(",")
             if (parsed := _parse_valid_ip(part)) is not None
         ]
-        for candidate in reversed(valid_parts):
+        for candidate in reversed(valid_xff):
             if not is_trusted_proxy(candidate):
-                return candidate
-        if valid_parts:
-            return valid_parts[0]
+                xff_client_ip = candidate
+                break
+
+    cfg = get_settings()
+    if cfg.TRUST_CLOUDFLARE_HEADERS:
+        cf_ip = _parse_valid_ip(request.headers.get("CF-Connecting-IP"))
+        if cf_ip and (_is_cloudflare_ip(direct_ip) or _is_cloudflare_ip(xff_client_ip)):
+            return cf_ip
+
+    # X-Forwarded-For 우측->좌측 비신뢰 홉을 X-Real-IP보다 우선하여 헤더 스푸핑을 방어합니다.
+    if xff_client_ip:
+        return xff_client_ip
+    if valid_xff:
+        return valid_xff[0]
+
+    real_ip = _parse_valid_ip(request.headers.get("X-Real-IP"))
+    if real_ip:
+        return real_ip
 
     return _parse_valid_ip(direct_ip) or direct_ip
