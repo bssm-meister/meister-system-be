@@ -26,9 +26,8 @@ _BLOCKED_SECRET_PREFIXES = (
     "secret",
 )
 _DEV_FALLBACK_JWT_SECRET = "dev-only-insecure-jwt-secret-key-change-in-production-0000"
-_ALLOWED_JWT_ALGORITHMS = frozenset(
-    {"HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
-)
+_ALLOWED_JWT_ALGORITHMS = frozenset({"HS256", "HS384", "HS512"})
+_LOCAL_CORS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 _ALLOWED_PROD_EMAIL_PROVIDERS = frozenset({"smtp", "brevo"})
 _ALLOWED_SMTP_TLS_MODES = frozenset({"auto", "starttls", "ssl", "none"})
 
@@ -175,6 +174,19 @@ class Settings(BaseModel):
         if not self.CORS_ORIGINS or any(origin.strip() == "*" for origin in self.CORS_ORIGINS):
             raise RuntimeError(
                 "[FATAL] 프로덕션 환경에서는 와일드카드('*') 또는 빈 CORS_ORIGINS 설정이 허용되지 않습니다."
+            )
+        for raw_origin in self.CORS_ORIGINS:
+            parsed_origin = urlparse(raw_origin.strip())
+            origin_host = (parsed_origin.hostname or "").strip().lower()
+            if parsed_origin.scheme.lower() != "https" or not origin_host or origin_host in _LOCAL_CORS_HOSTS or origin_host.endswith(".localhost"):
+                raise RuntimeError(
+                    f"[FATAL] 프로덕션 환경에서는 HTTPS 외부 도메인만 CORS_ORIGINS에 허용됩니다: {raw_origin!r}"
+                )
+
+        admin_reg_code = (self.ADMIN_REGISTRATION_CODE or "").strip()
+        if admin_reg_code and (len(admin_reg_code) < 16 or _has_blocked_prefix(admin_reg_code)):
+            raise RuntimeError(
+                "[FATAL] 프로덕션 환경에서 ADMIN_REGISTRATION_CODE 설정 시 16자 이상의 안전한 코드가 필수입니다."
             )
 
         email_provider = (self.EMAIL_PROVIDER or "").strip().lower()

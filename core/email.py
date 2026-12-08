@@ -151,7 +151,14 @@ async def send_email(
     if provider in ("console", "mock") and cfg.is_production:
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "프로덕션 환경에서는 콘솔 메일 공급자를 사용할 수 없습니다.")
 
-    if any(to_email.lower().endswith(d) for d in _DUMMY_DOMAINS) or provider in ("console", "mock"):
+    is_dummy_domain = any(to_email.lower().endswith(d) for d in _DUMMY_DOMAINS)
+    if is_dummy_domain and cfg.is_production:
+        raise AppException(
+            ErrorCode.VALIDATION_ERROR,
+            "운영 환경에서는 테스트/더미 도메인으로 이메일을 발송할 수 없습니다.",
+        )
+
+    if is_dummy_domain or provider in ("console", "mock"):
         logger.info("[MAIL_CONSOLE] to=%s subject=%s", masked, subject)
         return
 

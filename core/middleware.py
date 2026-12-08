@@ -228,6 +228,6 @@ def register_middlewares(app: FastAPI) -> None:
         CORSMiddleware,
         allow_origins=origins,
         allow_credentials=allow_creds,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Request-ID", "X-Requested-With"],
     )

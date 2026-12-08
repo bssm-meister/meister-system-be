@@ -41,7 +41,8 @@ class AuditAction(StrEnum):
     SYSTEM_PURGE = "SYSTEM_PURGE"
     STORAGE_GC = "STORAGE_GC"
     FILE_UPLOAD = "FILE_UPLOAD"
-    CLASS_SCOPE_VIOLATION = "CLASS_SCOPE_VIOLATION"
+    CLASS_SCOPE_VIOLATION = "FORBIDDEN_CLASS_ACCESS"
+    FORBIDDEN_CLASS_ACCESS = "FORBIDDEN_CLASS_ACCESS"
 
 
 CRITICAL_AUDIT_ACTIONS = frozenset(
@@ -58,6 +59,7 @@ CRITICAL_AUDIT_ACTIONS = frozenset(
         AuditAction.PROMOTION_CONFIRM.value,
         AuditAction.PII_PURGE.value,
         AuditAction.SYSTEM_PURGE.value,
+        AuditAction.STORAGE_GC.value,
     }
 )
 
