@@ -1125,6 +1125,17 @@ ON DUPLICATE KEY UPDATE description = VALUES(description);
 -- ============================================================================
 
 -- ============================================================================
+-- 감사 로그 테이블(system_audit_logs) 최소권한(Append-Only) 운영 가이드 (VULN-08)
+-- 운영 DB에서는 앱 계정(meister_app)의 감사 로그 위변조/삭제를 차단하기 위해
+-- 스키마 전역 권한 대신 테이블별 최소권한을 부여하고 system_audit_logs에는
+-- SELECT, INSERT 권한만 허용(UPDATE, DELETE, DROP, TRUNCATE 금지)하십시오:
+--
+--   REVOKE ALL PRIVILEGES ON swMeister.system_audit_logs FROM 'meister_app'@'%';
+--   GRANT SELECT, INSERT ON swMeister.system_audit_logs TO 'meister_app'@'%';
+--   FLUSH PRIVILEGES;
+-- ============================================================================
+
+-- ============================================================================
 -- [참고] 2026학년도 공식 5대 영역(총 900점 만점), 동적 급간 및 벌점 알림 정책 예시
 -- ============================================================================
 /*

@@ -9,7 +9,7 @@ services:
       - --sql-mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION
       - --default-time-zone=+00:00
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-${DATABASE_PASSWORD:?DATABASE_PASSWORD must be set in .env}}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set separately from DATABASE_PASSWORD in .env}
       MYSQL_DATABASE: ${DATABASE_NAME:-swMeister}
       MYSQL_USER: ${DATABASE_USER:-meister_app}
       MYSQL_PASSWORD: ${DATABASE_PASSWORD:?DATABASE_PASSWORD must be set in .env}
@@ -31,7 +31,11 @@ services:
     image: redis:7-alpine
     container_name: meister_redis_v2
     restart: unless-stopped
-    command: ["sh", "-c", "redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction"]
+    # VULN-08: --requirepass CLI 인자 노출(ps/proc) 방지를 위해 stdin 설정 파이프로 비밀번호 전달 (특수문자/공백/# 이스케이프 포함)
+    command:
+      - sh
+      - -c
+      - 'esc=$$(printf "%s" "$$REDIS_PASSWORD" | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g"); printf "requirepass \"%s\"\n" "$$esc" | redis-server - --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction'
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
     ports:
@@ -56,20 +60,34 @@ services:
         PYTHON_VERSION: 3.12-slim
     container_name: meister_backend_v2
     restart: unless-stopped
-    env_file:
-      - .env
+    # VULN-08: env_file(.env) 전체 주입 제거 — MYSQL_ROOT_PASSWORD / INITIAL_ADMIN_PASSWORD 등 운영 전용 시크릿의 앱 컨테이너 노출 차단
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      PROD: ${PROD:-false}
       DATABASE_HOST: mysql
       DATABASE_PORT: 3306
       DATABASE_NAME: ${DATABASE_NAME:-swMeister}
       DATABASE_USER: ${DATABASE_USER:-meister_app}
-      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:?DATABASE_PASSWORD must be set in .env}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
       REDIS_URL: redis://redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      ADMIN_REGISTRATION_CODE: ${ADMIN_REGISTRATION_CODE:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_TLS_MODE: ${SMTP_TLS_MODE:-auto}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      BREVO_API_KEY: ${BREVO_API_KEY:-}
+      BREVO_SENDER_EMAIL: ${BREVO_SENDER_EMAIL:-}
+      NEIS_API_KEY: ${NEIS_API_KEY:-}
       UPLOAD_ROOT: /app/uploads
       UPLOAD_DIR: /app/uploads
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1,::1,nginx}
+      # VULN-03: 컨테이너 호스트명('nginx')은 IP와 매칭 불가하므로 운영 환경에서는 .env의 TRUSTED_PROXIES에 실제 리버스 프록시 고정 IP를 명시하십시오.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1,::1}
       TRUST_CLOUDFLARE_HEADERS: ${TRUST_CLOUDFLARE_HEADERS:-false}
     ports:
       - "127.0.0.1:8000:8000"
