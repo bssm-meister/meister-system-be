@@ -64,6 +64,9 @@ class RegisterRequest(StrictBaseModel):
     name: str = Field(..., min_length=1, max_length=20, description="실명")
     email: str = Field(..., min_length=5, max_length=255, description="이메일 주소")
     register_token: str = Field(..., min_length=1, description="OTP(purpose=register) 검증으로 발급된 1회성 가입 토큰")
+    admin_registration_code: Optional[str] = Field(
+        default=None, max_length=128, description="관리자(role=2) 초대코드 가입 시 필수 2차 인증 코드"
+    )
 
 
 class ForceChangePasswordRequest(StrictBaseModel):
