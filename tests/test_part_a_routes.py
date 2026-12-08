@@ -160,13 +160,14 @@ async def test_otp_forgot_password_email_and_password_change(
     # Relogin & change email with OTP
     r_l2 = await api_client.post("/api/v2/auth/login", json={"username": "student21", "password": "NewStudentPass7!"})
     tok2 = r_l2.json()["data"]["access_token"]
+    stu_uuid = r_l2.json()["data"]["user"]["uuid"]
     r_send_em = await api_client.post(
         "/api/v2/auth/send-otp",
         headers={"Authorization": f"Bearer {tok2}"},
         json={"email": "student21_new@bssm.hs.kr", "purpose": "email_change"},
     )
     assert r_send_em.status_code == 200
-    em_otp = await raw_redis.get("otp:email_change:student21_new@bssm.hs.kr")
+    em_otp = await raw_redis.get(f"otp:email_change:{stu_uuid}:student21_new@bssm.hs.kr")
     r_ver_em = await api_client.post(
         "/api/v2/auth/verify-otp",
         headers={"Authorization": f"Bearer {tok2}"},

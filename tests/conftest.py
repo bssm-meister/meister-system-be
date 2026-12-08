@@ -225,6 +225,21 @@ class InMemoryRawRedis:
                 return raw
             return "PATH_MISMATCH"
 
+        # 2b) Atomic upload byte quota script
+        if "INCRBY" in script and "TTL" in script:
+            q_key = keys[0]
+            inc_val, lim_val, ttl_sec = int(args[0]), int(args[1]), int(args[2])
+            self._purge_if_expired(q_key)
+            cur_raw, exp = self._store.get(q_key, ("0", None))
+            cur_val = int(cur_raw)
+            if cur_val + inc_val > lim_val:
+                return -1
+            nxt_val = cur_val + inc_val
+            if exp is None:
+                exp = time.time() + float(ttl_sec)
+            self._store[q_key] = (str(nxt_val), exp)
+            return nxt_val
+
         # 3) OTP attempt tracker script
         if "MAX_ATTEMPTS" in script:
             otp_key, attempts_key = keys[0], keys[1]
@@ -984,19 +999,19 @@ class FakeCursor:
             ][:1]
             return
 
-        if "SELECT STUDENT_ID FROM VOLUNTEER_PLANS" in norm_upper:
+        if "SELECT STUDENT_ID, YEAR_ID FROM VOLUNTEER_PLANS" in norm_upper or "SELECT STUDENT_ID FROM VOLUNTEER_PLANS" in norm_upper:
             p1, p2 = params[0], params[1]
             self._results = [
-                {"student_id": vp["student_id"]}
+                {"student_id": vp["student_id"], "year_id": vp.get("year_id")}
                 for vp in db.volunteer_plans
                 if vp.get("file_path") in (p1, p2) and not vp.get("is_deleted")
             ][:1]
             return
 
-        if "SELECT STUDENT_ID FROM VOLUNTEER_RECORDS" in norm_upper:
+        if "SELECT STUDENT_ID, YEAR_ID FROM VOLUNTEER_RECORDS" in norm_upper or "SELECT STUDENT_ID FROM VOLUNTEER_RECORDS" in norm_upper:
             p1, p2 = params[0], params[1]
             self._results = [
-                {"student_id": vr["student_id"]}
+                {"student_id": vr["student_id"], "year_id": vr.get("year_id")}
                 for vr in db.volunteer_records
                 if vr.get("file_path") in (p1, p2) and not vr.get("is_deleted")
             ][:1]
@@ -1113,26 +1128,39 @@ class FakeCursor:
         if "SELECT COUNT(*) AS CNT FROM MERITS WHERE IS_DELETED = TRUE" in norm_upper:
             self._results = [{"cnt": sum(1 for x in db.merits if x.get("is_deleted"))}]
             return
-        if "UPDATE USERS SET EMAIL = NULL, IS_DELETED = TRUE WHERE UUID = %S" in norm_upper:
+        if "UPDATE USERS SET" in norm_upper and "EMAIL = NULL, IS_DELETED = TRUE WHERE UUID = %S" in norm_upper:
             target_uuid = params[0]
             for u in db.users:
                 if u["uuid"] == target_uuid:
+                    if "SET ID = CONCAT" in norm_upper:
+                        u["id"] = f"purged_{target_uuid}"
+                        u["password"] = "!PURGED!"
                     u["email"] = None
                     u["is_deleted"] = True
                     self.rowcount = 1
             return
-        if "UPDATE STUDENTS SET NAME = CONCAT" in norm_upper:
+        if "UPDATE STUDENTS SET" in norm_upper and "NAME = CONCAT" in norm_upper:
             sid = int(params[0])
             for s in db.students:
                 if s["student_id"] == sid:
+                    if "STUDENT_UID = CONCAT" in norm_upper:
+                        s["student_uid"] = f"PURGED-{sid}"
                     s["name"] = f"파기완료_{sid}"
                     s["email"] = f"purged_{sid}@deleted.invalid"
                     s["is_deleted"] = True
                     s["retention_until"] = None
                     self.rowcount = 1
             return
+        if "UPDATE PROMOTION_BATCH_ITEMS" in norm_upper:
+            self.rowcount = 0
+            return
         if norm_upper.startswith("DELETE "):
-            if "FROM SUBMISSIONS WHERE STUDENT_ID = %S" in norm_upper:
+            if "FROM STUDENT_ACADEMIC_RECORDS WHERE STUDENT_ID = %S" in norm_upper:
+                sid = int(params[0])
+                db.student_academic_records = [
+                    r for r in db.student_academic_records if r.get("student_id") != sid
+                ]
+            elif "FROM SUBMISSIONS WHERE STUDENT_ID = %S" in norm_upper:
                 sid = int(params[0])
                 db.submissions = [s for s in db.submissions if s.get("student_id") != sid]
             elif "FROM VOLUNTEER_RECORDS WHERE STUDENT_ID = %S" in norm_upper:
