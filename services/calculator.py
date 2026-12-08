@@ -292,15 +292,19 @@ def calculate_recommended_score(
 
     if rule_type == "FIXED":
         if "score" in config or "fixed_score" in config:
-            fixed_d = to_decimal(config.get("score", config.get("fixed_score")), str(max_score_d))
+            fixed_d = to_decimal(config.get("score", config.get("fixed_score")), "0")
             return round_decimal(_clamp(fixed_d, max_score_d), 1)
-        if rules and text_input:
-            clean = text_input.strip().lower()
-            for r in rules:
-                cond = str(r.get("condition_value") or "").strip().lower()
-                if cond and cond in clean:
-                    return round_decimal(_clamp(to_decimal(r.get("score"), str(max_score_d)), max_score_d), 1)
-        return round_decimal(_clamp(max_score_d, max_score_d), 1)
+        if rules:
+            if text_input:
+                clean = text_input.strip().lower()
+                for r in rules:
+                    cond = str(r.get("condition_value") or "").strip().lower()
+                    if cond and cond in clean:
+                        return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
+            return 0.0
+        if numeric_value is not None:
+            return round_decimal(_clamp(to_decimal(numeric_value, "0"), max_score_d), 1)
+        return 0.0
 
     if rule_type == "TIERED_DECAY":
         # DATA-01: 단일 제출 추천 점수는 원점수를 반환하고, 다건 감쇄율(rates)은 evaluate_composite_rule에서만 1회 적용(이중 감쇄 방지)
@@ -313,8 +317,10 @@ def calculate_recommended_score(
                 cond = str(r.get("condition_value") or r.get("grade_label") or "").strip().upper()
                 if cond == grade.upper():
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
-        base_score = to_decimal(config.get("base_score"), str(max_score_d))
-        return round_decimal(_clamp(base_score, max_score_d), 1)
+        if config.get("base_score") is not None:
+            base_score = to_decimal(config.get("base_score"), "0")
+            return round_decimal(_clamp(base_score, max_score_d), 1)
+        return 0.0
 
     if rule_type == "LOOKUP_TABLE":
         num_val = to_decimal(numeric_value) if numeric_value is not None else parse_numeric_score(text_input)
@@ -322,13 +328,22 @@ def calculate_recommended_score(
         if num_val is not None and isinstance(table, list) and table:
             sorted_rows = sorted(
                 table,
-                key=lambda row: to_decimal(row.get("min", row.get("min_value", 0))),
+                key=lambda row: (
+                    to_decimal(row.get("min", row.get("min_value")), "-999999"),
+                    to_decimal(row.get("score"), "0"),
+                ),
                 reverse=True,
             )
             for entry in sorted_rows:
-                min_v = to_decimal(entry.get("min", entry.get("min_value", 0)))
-                max_v = entry.get("max", entry.get("max_value"))
-                if num_val >= min_v and (max_v is None or num_val <= to_decimal(max_v)):
+                raw_min = entry.get("min", entry.get("min_value"))
+                raw_max = entry.get("max", entry.get("max_value"))
+                if raw_min is None and raw_max is None:
+                    continue
+                min_v = to_decimal(raw_min) if raw_min is not None else None
+                max_v = to_decimal(raw_max) if raw_max is not None else None
+                if min_v is not None and max_v is not None and min_v > max_v:
+                    continue
+                if (min_v is None or num_val >= min_v) and (max_v is None or num_val <= max_v):
                     return round_decimal(_clamp(to_decimal(entry.get("score"), "0"), max_score_d), 1)
             return 0.0
         if num_val is not None and rules:
@@ -344,19 +359,23 @@ def calculate_recommended_score(
             sorted_rules = sorted(rules, key=_rule_sort_key, reverse=True)
             for r in sorted_rules:
                 cond = str(r.get("condition_value") or "")
-                min_v = r.get("min_value")
-                max_v = r.get("max_value")
-                if min_v is not None and num_val >= to_decimal(min_v) and (max_v is None or num_val <= to_decimal(max_v)):
-                    return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
+                raw_min = r.get("min_value")
+                raw_max = r.get("max_value")
+                if raw_min is not None or raw_max is not None:
+                    min_v = to_decimal(raw_min) if raw_min is not None else None
+                    max_v = to_decimal(raw_max) if raw_max is not None else None
+                    if min_v is not None and max_v is not None and min_v > max_v:
+                        continue
+                    if (min_v is None or num_val >= min_v) and (max_v is None or num_val <= max_v):
+                        return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
                 if cond and _match_range_condition(num_val, cond):
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
             return 0.0
-        if num_val is not None:
-            return round_decimal(_clamp(num_val, max_score_d), 1)
         return 0.0
 
     if rule_type == "HOURLY_ACCUMULATED":
         hours = to_decimal(numeric_value) if numeric_value is not None else (parse_hours(text_input) or _ZERO)
+        hours = max(_ZERO, hours)
         unit_score = to_decimal(
             config.get("unit_score", config.get("unit_rate")),
             str(rules[0].get("score")) if rules else "1",
@@ -371,8 +390,10 @@ def calculate_recommended_score(
         else:
             parsed = parse_numeric_score(text_input)
             count_val = parsed if parsed is not None else Decimal("1")
+        # VULN-11: 음수 입력 시 감점이 가산으로 반전되는 버그 방어
+        count_val = max(_ZERO, count_val)
         if "penalty_per_unit" in config:
-            penalty = to_decimal(config["penalty_per_unit"], "2")
+            penalty = max(_ZERO, to_decimal(config["penalty_per_unit"], "2"))
             base = to_decimal(config.get("base_score"), str(max_score_d))
             return round_decimal(_clamp(base - (count_val * penalty), max_score_d), 1)
         unit_score = to_decimal(
@@ -438,9 +459,10 @@ def calculate_recommended_score(
         parsed = parse_numeric_score(text_input)
         if parsed is not None:
             return round_decimal(_clamp(parsed, max_score_d), 1)
-        return round_decimal(_clamp(max_score_d, max_score_d), 1)
+        return 0.0
 
-    return round_decimal(_clamp(max_score_d, max_score_d), 1)
+    # 미정의/미매칭 유형은 Fail-Closed(0.0) 처리
+    return 0.0
 
 
 def calculate_area_grade(
@@ -513,7 +535,7 @@ def evaluate_composite_rule(
 
     if not rule_type and scoring_type == SCORING_TYPE_MANUAL_RUBRIC:
         rule_type = "BEST_ONLY"
-    elif not rule_type and scoring_type == SCORING_TYPE_TIERED_DECAY and config:
+    elif not rule_type and scoring_type == SCORING_TYPE_TIERED_DECAY:
         rule_type = "TIERED_DECAY"
 
     if rule_type == "BEST_WITH_BONUS":
@@ -528,7 +550,7 @@ def evaluate_composite_rule(
         extra_bonus = min(extra_count * bonus_per_extra, bonus_cap)
         return round_decimal(_clamp(best + extra_bonus, max_limit_d), 1)
 
-    if rule_type == "TIERED_DECAY" and (config.get("rates") or config.get("decay_rates") or config):
+    if rule_type == "TIERED_DECAY":
         rates = config.get("rates") or config.get("decay_rates") or [1.0, 0.5, 0.25]
         total = _ZERO
         for idx, sc in enumerate(dec_scores):
@@ -584,11 +606,12 @@ def calculate_student_certification(
     policy: Optional[Dict[str, Any]] = None,
     item_groups: Optional[Dict[int, Dict[str, Any]]] = None,
     student_grade: Optional[int] = None,
+    is_cumulative: bool = False,
 ) -> Dict[str, Any]:
     """
     학생 인증 영역, 제출물, 상벌점, 동적 급간, 정책을 단일 진실 공급원(SSOT)으로 집계합니다.
     """
-    area_item_scores: Dict[int, Dict[int, List[Decimal]]] = {}
+    area_item_scores: Dict[int, Dict[int, List[Tuple[Any, Decimal]]]] = {}
     area_item_meta: Dict[int, Dict[str, Any]] = {}
     area_pending_counts: Dict[int, int] = {}
     total_pending_count = 0
@@ -606,6 +629,9 @@ def calculate_student_certification(
         target_grade = sub.get("target_grade")
         max_count_per_year = sub.get("max_count_per_year")
         max_score_per_grade = sub.get("max_score_per_grade")
+        bucket_key = sub.get("activity_year_id")
+        if bucket_key is None:
+            bucket_key = sub.get("grade")
 
         # DATA-01: target_grade가 지정된 항목은 해당 학년 학생에게만 인정
         if student_grade is not None and target_grade is not None and int(target_grade) != int(student_grade):
@@ -627,7 +653,7 @@ def calculate_student_certification(
             if aid:
                 area_pending_counts[aid] = area_pending_counts.get(aid, 0) + 1
         elif st_code in (3, 7, 8) and aid and iid:
-            area_item_scores.setdefault(aid, {}).setdefault(iid, []).append(g_score)
+            area_item_scores.setdefault(aid, {}).setdefault(iid, []).append((bucket_key, g_score))
 
     area_merit_points: Dict[str, Decimal] = {}
     total_merit_score = _ZERO
@@ -679,30 +705,81 @@ def calculate_student_certification(
         ungrouped_sum = _ZERO
         grouped_scores: Dict[int, List[Decimal]] = {}
 
-        for iid, scores_list in items_dict.items():
+        for iid, bucketed_scores in items_dict.items():
             meta = area_item_meta.get(iid, {})
-            effective_scores = list(scores_list)
             max_cnt = meta.get("max_count_per_year")
-            if max_cnt is not None and int(max_cnt) > 0 and len(effective_scores) > int(max_cnt):
-                effective_scores = sorted(effective_scores, reverse=True)[: int(max_cnt)]
-
             effective_max = meta.get("item_max_score")
             per_grade_cap = meta.get("max_score_per_grade")
-            if per_grade_cap is not None:
-                per_grade_d = to_decimal(per_grade_cap)
-                if effective_max is None:
-                    effective_max = per_grade_d
-                else:
-                    effective_max = min(to_decimal(effective_max), per_grade_d)
 
-            item_score = to_decimal(
-                evaluate_composite_rule(
-                    effective_scores,
-                    meta.get("rule_config"),
-                    effective_max,
-                    meta.get("scoring_type"),
+            distinct_buckets = {bk for bk, _ in bucketed_scores if bk is not None}
+            if is_cumulative and len(distinct_buckets) > 1:
+                # 3년 누적 집계: 학년도/학년별 상한(max_count_per_year, max_score_per_grade) 적용 후 3년 누적 상한(item_max_score) 적용
+                item_cfg = parse_rule_config(meta.get("rule_config"))
+                item_rule_type = _resolve_rule_type(item_cfg, meta.get("scoring_type")) if item_cfg else ""
+                if not item_rule_type and meta.get("scoring_type") == SCORING_TYPE_MANUAL_RUBRIC:
+                    item_rule_type = "BEST_ONLY"
+                elif not item_rule_type and meta.get("scoring_type") == SCORING_TYPE_TIERED_DECAY:
+                    item_rule_type = "TIERED_DECAY"
+
+                by_bucket: Dict[Any, List[Decimal]] = {}
+                for bk, sc in bucketed_scores:
+                    by_bucket.setdefault(bk, []).append(sc)
+                per_bucket_totals: List[Decimal] = []
+                capped_bucket_scores: List[Decimal] = []
+                bk_cap = to_decimal(per_grade_cap) if per_grade_cap is not None else None
+                for bk_scores in by_bucket.values():
+                    eff_bk = list(bk_scores)
+                    if max_cnt is not None and int(max_cnt) > 0 and len(eff_bk) > int(max_cnt):
+                        eff_bk = sorted(eff_bk, reverse=True)[: int(max_cnt)]
+                    if bk_cap is not None:
+                        capped_bucket_scores.extend(_clamp(s, bk_cap) for s in eff_bk)
+                    else:
+                        capped_bucket_scores.extend(eff_bk)
+                    bk_score = to_decimal(
+                        evaluate_composite_rule(
+                            eff_bk,
+                            meta.get("rule_config"),
+                            bk_cap,
+                            meta.get("scoring_type"),
+                        )
+                    )
+                    per_bucket_totals.append(bk_score)
+
+                total_cap = to_decimal(effective_max) if effective_max is not None else None
+                if item_rule_type == "BEST_ONLY":
+                    best_val = max(per_bucket_totals, default=_ZERO)
+                    item_score = round_decimal_raw(_clamp(best_val, total_cap), 1)
+                elif item_rule_type == "BEST_WITH_BONUS":
+                    item_score = to_decimal(
+                        evaluate_composite_rule(
+                            capped_bucket_scores,
+                            meta.get("rule_config"),
+                            total_cap,
+                            meta.get("scoring_type"),
+                        )
+                    )
+                else:
+                    item_score = round_decimal_raw(_clamp(sum(per_bucket_totals, _ZERO), total_cap), 1)
+            else:
+                effective_scores = [sc for _, sc in bucketed_scores]
+                if max_cnt is not None and int(max_cnt) > 0 and len(effective_scores) > int(max_cnt):
+                    effective_scores = sorted(effective_scores, reverse=True)[: int(max_cnt)]
+
+                if per_grade_cap is not None:
+                    per_grade_d = to_decimal(per_grade_cap)
+                    if effective_max is None:
+                        effective_max = per_grade_d
+                    else:
+                        effective_max = min(to_decimal(effective_max), per_grade_d)
+
+                item_score = to_decimal(
+                    evaluate_composite_rule(
+                        effective_scores,
+                        meta.get("rule_config"),
+                        effective_max,
+                        meta.get("scoring_type"),
+                    )
                 )
-            )
             gid = meta.get("group_id")
             if gid is not None and item_groups and gid in item_groups:
                 grouped_scores.setdefault(gid, []).append(item_score)
@@ -814,6 +891,7 @@ def calculate_cumulative_certification(
         thresholds_by_area=thresholds_by_area,
         policy=policy,
         item_groups=item_groups,
+        is_cumulative=True,
     )
 
     cumulative_hours = _ZERO
