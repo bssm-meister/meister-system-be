@@ -98,14 +98,20 @@ class StorageGcRequest(StrictBaseModel):
     """[STOR-GC] 스토리지 고아 파일 정리 요청."""
 
     max_age_seconds: int = Field(default=3600, ge=60, le=31536000, description="미참조 경과 기준(초, 기본 1시간)")
-    dry_run: bool = Field(default=False, description="시뮬레이션 모드 여부")
+    grace_period_hours: Optional[int] = Field(
+        default=None, ge=1, le=8760, description="미참조 경과 기준(시간, 지정 시 max_age_seconds보다 우선)"
+    )
+    dry_run: bool = Field(default=True, description="시뮬레이션 모드 여부 (기본 True — 안전 기본값)")
 
 
 class SystemPurgeRequest(StrictBaseModel):
     """[SYS-PURGE] 소프트 삭제 만료 데이터 영구 정리 요청."""
 
     retention_days: int = Field(default=730, ge=1, le=3650, description="보관 일수 기준 (기본 2년)")
-    dry_run: bool = Field(default=False, description="시뮬레이션 모드 여부")
+    target: Literal["all", "soft_deleted", "expired_students"] = Field(
+        default="all", description="파기 대상 범위 (all | soft_deleted | expired_students)"
+    )
+    dry_run: bool = Field(default=True, description="시뮬레이션 모드 여부 (기본 True — 안전 기본값)")
 
 
 class UploadFileResponse(BaseModel):

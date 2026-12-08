@@ -169,6 +169,7 @@ async def test_otp_forgot_password_email_and_password_change(
     em_otp = await raw_redis.get("otp:email_change:student21_new@bssm.hs.kr")
     r_ver_em = await api_client.post(
         "/api/v2/auth/verify-otp",
+        headers={"Authorization": f"Bearer {tok2}"},
         json={"email": "student21_new@bssm.hs.kr", "code": em_otp, "purpose": "email_change"},
     )
     em_token = r_ver_em.json()["data"]["reset_token"]
@@ -191,7 +192,7 @@ async def test_register_single_transaction_and_bug9_rollback(
     raw_redis: Any,
 ) -> None:
     async def _issue_register_token(target_email: str) -> str:
-        await raw_redis.delete(f"otp_cooldown:{target_email}")
+        await raw_redis.delete(f"otp_cooldown:register:{target_email}")
         r_send = await api_client.post(
             "/api/v2/auth/send-otp",
             json={"email": target_email, "purpose": "register"},

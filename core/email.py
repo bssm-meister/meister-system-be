@@ -77,8 +77,27 @@ async def _send_via_smtp(to_email: str, subject: str, html_content: str, text_co
     msg.set_content(text_content or "HTML 뷰어를 지원하는 메일 클라이언트에서 확인해 주세요.")
     msg.add_alternative(html_content, subtype="html")
 
-    use_tls = cfg.SMTP_PORT == 465
-    start_tls = cfg.SMTP_PORT == 587
+    tls_mode = (cfg.SMTP_TLS_MODE or "auto").strip().lower()
+    if tls_mode == "ssl":
+        use_tls, start_tls = True, False
+    elif tls_mode == "starttls":
+        use_tls, start_tls = False, True
+    elif tls_mode == "none":
+        if cfg.is_production:
+            raise RuntimeError("프로덕션 환경에서는 평문 SMTP 연결(SMTP_TLS_MODE=none)을 사용할 수 없습니다.")
+        use_tls, start_tls = False, False
+    else:  # auto
+        if cfg.SMTP_PORT == 465:
+            use_tls, start_tls = True, False
+        elif cfg.SMTP_PORT == 587:
+            use_tls, start_tls = False, True
+        else:
+            if cfg.is_production:
+                raise RuntimeError(
+                    f"프로덕션 비표준 SMTP 포트({cfg.SMTP_PORT})는 명시적 SMTP_TLS_MODE(starttls|ssl) 설정이 필수입니다."
+                )
+            use_tls, start_tls = False, True
+
     await aiosmtplib.send(
         msg,
         hostname=cfg.SMTP_HOST,

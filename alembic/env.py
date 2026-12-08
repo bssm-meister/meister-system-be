@@ -51,7 +51,7 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    connection.execute(text("SET time_zone = '+09:00'"))
+    connection.execute(text("SET time_zone = '+00:00'"))
     connection.execute(
         text("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
     )

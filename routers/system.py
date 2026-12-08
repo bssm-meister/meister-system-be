@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import secrets
 import string
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -16,14 +17,14 @@ try:
 except (ImportError, ModuleNotFoundError):  # pragma: no cover
     DictCursor = None  # type: ignore
 
-from core.audit import record_audit_log
+from core.audit import AuditAction, record_audit_log
 from core.authorization import Actor, get_current_user, require_roles
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
 from core.pagination import build_page_metadata
-from core.security import get_client_ip, hash_password, revoke_all_user_tokens
-from core.storage import find_and_clean_orphan_files
+from core.security import check_rate_limit, get_client_ip, hash_password, revoke_all_user_tokens
+from core.storage import delete_upload_files_safely, find_and_clean_orphan_files
 from schemas.auth import StorageGcRequest, SystemPurgeRequest
 from schemas.common import SrFormat
 
@@ -69,6 +70,9 @@ async def admin_reset_password(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
     """[AUTH-12] 관리자 비밀번호 강제 초기화 (must_change_password=TRUE, 전역 세션 무효화)."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rl:admin_reset_pw:{actor.uuid}", limit=20, window_seconds=60)
+
     async with conn.cursor(**_cursor_kwargs()) as cur:
         await cur.execute(
             "SELECT uuid, id FROM users WHERE uuid = %s AND is_deleted = FALSE LIMIT 1",
@@ -81,28 +85,40 @@ async def admin_reset_password(
     temp_pw = _generate_temp_password(12)
     pw_hash = await hash_password(temp_pw)
 
-    async with conn.cursor(**_cursor_kwargs()) as cur:
-        await cur.execute(
-            """
-            UPDATE users
-            SET password = %s,
-                must_change_password = TRUE,
-                password_reset_by = %s
-            WHERE uuid = %s AND is_deleted = FALSE
-            """,
-            (pw_hash, actor.uuid, user_uuid),
-        )
+    await redis.ping()
+    await conn.autocommit(False)
+    try:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                """
+                UPDATE users
+                SET password = %s,
+                    must_change_password = TRUE,
+                    password_reset_by = %s
+                WHERE uuid = %s AND is_deleted = FALSE
+                """,
+                (pw_hash, actor.uuid, user_uuid),
+            )
 
-    await revoke_all_user_tokens(redis, user_uuid)
-    await record_audit_log(
-        conn,
-        actor=actor,
-        action_type="ADMIN_PASSWORD_RESET",
-        target_type="users",
-        target_id=user_uuid,
-        target_name=target["id"],
-        ip_address=get_client_ip(request),
-    )
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.ADMIN_RESET_PASSWORD,
+            target_type="users",
+            target_id=user_uuid,
+            target_name=target["id"],
+            ip_address=client_ip,
+        )
+        await revoke_all_user_tokens(redis, user_uuid)
+        await conn.commit()
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        try:
+            await conn.autocommit(True)
+        except Exception:
+            pass
 
     return SrFormat.ok(
         data={
@@ -124,134 +140,61 @@ async def list_audit_logs(
     end_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="종료일"),
     sort_by: str = Query(default="created_at", description="정렬 필드"),
     sort_direction: str = Query(default="desc", description="정렬 방향 (asc|desc)"),
-    page: int = Query(default=1, ge=1, description="페이지 번호"),
+    page: int = Query(default=1, ge=1, le=10000, description="페이지 번호 (1~10000)"),
     size: int = Query(default=20, ge=1, le=100, description="페이지 크기"),
     _actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
 ) -> Dict[str, Any]:
-    """[AUDIT-01] 통합 감사 로그 목록 페이징 조회 (관리자 전용)."""
+    """[AUDIT-01] 통합 감사 로그 목록 페이징 조회 (관리자 전용, SARGable 범위 조건)."""
     sort_key = sort_by.strip()
     sort_dir = sort_direction.strip().lower()
-    if (sort_key, sort_dir) not in _AUDIT_SORT_MAP:
+    order_sql = _AUDIT_SORT_MAP.get((sort_key, sort_dir))
+    if order_sql is None:
         raise AppException(ErrorCode.VALIDATION_ERROR, "지원하지 않는 감사 로그 정렬 기준입니다.")
 
-    kw_pattern = f"%{keyword.strip()}%" if keyword and keyword.strip() else None
-    act_filter = action_type.strip() if action_type and action_type.strip() else None
-    role_filter = actor_role.strip().lower() if actor_role and actor_role.strip() else None
-    start_dt = start_date.strip() if start_date else None
-    end_dt = end_date.strip() if end_date else None
+    clauses: List[str] = []
+    params: List[Any] = []
 
+    if action_type and action_type.strip():
+        clauses.append("action_type = %s")
+        params.append(action_type.strip())
+    if actor_role and actor_role.strip():
+        clauses.append("actor_role = %s")
+        params.append(actor_role.strip().lower())
+    if keyword and keyword.strip():
+        kw_pattern = f"%{keyword.strip()}%"
+        clauses.append("(actor_id LIKE %s OR actor_name LIKE %s)")
+        params.extend([kw_pattern, kw_pattern])
+    if start_date and start_date.strip():
+        clauses.append("created_at >= %s")
+        params.append(f"{start_date.strip()} 00:00:00")
+    if end_date and end_date.strip():
+        clauses.append("created_at < DATE_ADD(%s, INTERVAL 1 DAY)")
+        params.append(f"{end_date.strip()} 00:00:00")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     offset = (page - 1) * size
-    filter_params = (
-        act_filter, act_filter,
-        role_filter, role_filter,
-        kw_pattern, kw_pattern, kw_pattern,
-        start_dt, start_dt,
-        end_dt, end_dt,
-    )
 
     async with conn.cursor(**_cursor_kwargs()) as cur:
         await cur.execute(
-            """
-            SELECT COUNT(*) AS total
-            FROM system_audit_logs
-            WHERE (%s IS NULL OR action_type = %s)
-              AND (%s IS NULL OR actor_role = %s)
-              AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-              AND (%s IS NULL OR DATE(created_at) >= %s)
-              AND (%s IS NULL OR DATE(created_at) <= %s)
-            """,
-            filter_params,
+            f"SELECT COUNT(*) AS total FROM system_audit_logs {where_sql}",
+            tuple(params),
         )
         cnt_row = await cur.fetchone()
         total = int(cnt_row["total"]) if cnt_row else 0
 
-        if (sort_key, sort_dir) == ("created_at", "asc"):
-            select_sql = """
-                SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
-                       action_type, target_type, target_id, target_name,
-                       ip_address, details, created_at
-                FROM system_audit_logs
-                WHERE (%s IS NULL OR action_type = %s)
-                  AND (%s IS NULL OR actor_role = %s)
-                  AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-                  AND (%s IS NULL OR DATE(created_at) >= %s)
-                  AND (%s IS NULL OR DATE(created_at) <= %s)
-                ORDER BY created_at ASC, log_id ASC
-                LIMIT %s OFFSET %s
-            """
-        elif (sort_key, sort_dir) == ("log_id", "asc"):
-            select_sql = """
-                SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
-                       action_type, target_type, target_id, target_name,
-                       ip_address, details, created_at
-                FROM system_audit_logs
-                WHERE (%s IS NULL OR action_type = %s)
-                  AND (%s IS NULL OR actor_role = %s)
-                  AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-                  AND (%s IS NULL OR DATE(created_at) >= %s)
-                  AND (%s IS NULL OR DATE(created_at) <= %s)
-                ORDER BY log_id ASC
-                LIMIT %s OFFSET %s
-            """
-        elif (sort_key, sort_dir) == ("log_id", "desc"):
-            select_sql = """
-                SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
-                       action_type, target_type, target_id, target_name,
-                       ip_address, details, created_at
-                FROM system_audit_logs
-                WHERE (%s IS NULL OR action_type = %s)
-                  AND (%s IS NULL OR actor_role = %s)
-                  AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-                  AND (%s IS NULL OR DATE(created_at) >= %s)
-                  AND (%s IS NULL OR DATE(created_at) <= %s)
-                ORDER BY log_id DESC
-                LIMIT %s OFFSET %s
-            """
-        elif (sort_key, sort_dir) == ("action_type", "asc"):
-            select_sql = """
-                SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
-                       action_type, target_type, target_id, target_name,
-                       ip_address, details, created_at
-                FROM system_audit_logs
-                WHERE (%s IS NULL OR action_type = %s)
-                  AND (%s IS NULL OR actor_role = %s)
-                  AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-                  AND (%s IS NULL OR DATE(created_at) >= %s)
-                  AND (%s IS NULL OR DATE(created_at) <= %s)
-                ORDER BY action_type ASC, log_id ASC
-                LIMIT %s OFFSET %s
-            """
-        elif (sort_key, sort_dir) == ("action_type", "desc"):
-            select_sql = """
-                SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
-                       action_type, target_type, target_id, target_name,
-                       ip_address, details, created_at
-                FROM system_audit_logs
-                WHERE (%s IS NULL OR action_type = %s)
-                  AND (%s IS NULL OR actor_role = %s)
-                  AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-                  AND (%s IS NULL OR DATE(created_at) >= %s)
-                  AND (%s IS NULL OR DATE(created_at) <= %s)
-                ORDER BY action_type DESC, log_id DESC
-                LIMIT %s OFFSET %s
-            """
-        else:
-            select_sql = """
-                SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
-                       action_type, target_type, target_id, target_name,
-                       ip_address, details, created_at
-                FROM system_audit_logs
-                WHERE (%s IS NULL OR action_type = %s)
-                  AND (%s IS NULL OR actor_role = %s)
-                  AND (%s IS NULL OR actor_id LIKE %s OR actor_name LIKE %s)
-                  AND (%s IS NULL OR DATE(created_at) >= %s)
-                  AND (%s IS NULL OR DATE(created_at) <= %s)
-                ORDER BY created_at DESC, log_id DESC
-                LIMIT %s OFFSET %s
-            """
-
-        await cur.execute(select_sql, (*filter_params, size, offset))
+        await cur.execute(
+            f"""
+            SELECT log_id, actor_uuid, actor_id, actor_name, actor_role,
+                   action_type, target_type, target_id, target_name,
+                   ip_address, details, created_at
+            FROM system_audit_logs
+            {where_sql}
+            ORDER BY {order_sql}
+            LIMIT %s OFFSET %s
+            """,
+            (*params, size, offset),
+        )
         rows = list(await cur.fetchall() or [])
 
     return SrFormat.ok(
@@ -316,15 +259,20 @@ async def run_storage_gc(
     conn: Any = Depends(get_db),
 ) -> Dict[str, Any]:
     """[STOR-GC] DB 미참조 1시간 경과 스토리지 고아 파일 정리 (관리자 전용)."""
+    effective_age = (
+        req.grace_period_hours * 3600
+        if req.grace_period_hours is not None
+        else req.max_age_seconds
+    )
     summary = await find_and_clean_orphan_files(
         conn,
-        max_age_seconds=req.max_age_seconds,
+        max_age_seconds=effective_age,
         dry_run=req.dry_run,
     )
     await record_audit_log(
         conn,
         actor=actor,
-        action_type="STORAGE_GC",
+        action_type=AuditAction.STORAGE_GC,
         target_type="storage",
         ip_address=get_client_ip(request),
         details=summary,
@@ -342,81 +290,157 @@ async def purge_soft_deleted_records(
     actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
 ) -> Dict[str, Any]:
-    """[SYS-PURGE] 보관 기한이 만료된 소프트 삭제 레코드 영구 정리 (관리자 전용)."""
+    """[SYS-PURGE] 보관 기한 만료 소프트 삭제 레코드 및 만료 학생 PII 영구 파기 (관리자 전용)."""
     results: Dict[str, int] = {
         "expired_students": 0,
         "deleted_submissions": 0,
         "deleted_volunteer_plans": 0,
         "deleted_volunteer_records": 0,
         "deleted_merits": 0,
+        "deleted_files": 0,
     }
+    files_to_unlink: List[str] = []
+
+    include_soft = req.target in ("all", "soft_deleted")
+    include_expired = req.target in ("all", "expired_students")
+    expired_students_rows: List[Dict[str, Any]] = []
 
     async with conn.cursor(**_cursor_kwargs()) as cur:
-        await cur.execute(
-            "SELECT COUNT(*) AS cnt FROM students WHERE retention_until IS NOT NULL AND retention_until < CURDATE()"
-        )
-        results["expired_students"] = int((await cur.fetchone() or {}).get("cnt", 0))
+        if include_expired:
+            await cur.execute(
+                "SELECT student_id, uuid FROM students WHERE retention_until IS NOT NULL AND retention_until < CURDATE()"
+            )
+            expired_students_rows = list(await cur.fetchall() or [])
+            results["expired_students"] = len(expired_students_rows)
 
-        await cur.execute(
-            "SELECT COUNT(*) AS cnt FROM submissions WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-            (req.retention_days,),
-        )
-        results["deleted_submissions"] = int((await cur.fetchone() or {}).get("cnt", 0))
+        if include_soft:
+            await cur.execute(
+                "SELECT COUNT(*) AS cnt FROM submissions WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (req.retention_days,),
+            )
+            results["deleted_submissions"] = int((await cur.fetchone() or {}).get("cnt", 0))
 
-        await cur.execute(
-            "SELECT COUNT(*) AS cnt FROM volunteer_plans WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-            (req.retention_days,),
-        )
-        results["deleted_volunteer_plans"] = int((await cur.fetchone() or {}).get("cnt", 0))
+            await cur.execute(
+                "SELECT COUNT(*) AS cnt FROM volunteer_plans WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (req.retention_days,),
+            )
+            results["deleted_volunteer_plans"] = int((await cur.fetchone() or {}).get("cnt", 0))
 
-        await cur.execute(
-            "SELECT COUNT(*) AS cnt FROM volunteer_records WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-            (req.retention_days,),
-        )
-        results["deleted_volunteer_records"] = int((await cur.fetchone() or {}).get("cnt", 0))
+            await cur.execute(
+                "SELECT COUNT(*) AS cnt FROM volunteer_records WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (req.retention_days,),
+            )
+            results["deleted_volunteer_records"] = int((await cur.fetchone() or {}).get("cnt", 0))
 
-        await cur.execute(
-            "SELECT COUNT(*) AS cnt FROM merits WHERE is_deleted = TRUE AND created_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-            (req.retention_days,),
-        )
-        results["deleted_merits"] = int((await cur.fetchone() or {}).get("cnt", 0))
+            await cur.execute(
+                "SELECT COUNT(*) AS cnt FROM merits WHERE is_deleted = TRUE AND COALESCE(deleted_at, created_at) < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                (req.retention_days,),
+            )
+            results["deleted_merits"] = int((await cur.fetchone() or {}).get("cnt", 0))
 
     if not req.dry_run:
         await conn.autocommit(False)
         try:
             async with conn.cursor(**_cursor_kwargs()) as cur:
-                await cur.execute(
-                    """
-                    DELETE sl FROM submissions_logs sl
-                    JOIN submissions s ON sl.submission_id = s.submission_id
-                    WHERE s.is_deleted = TRUE AND s.updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)
-                    """,
-                    (req.retention_days,),
-                )
-                await cur.execute(
-                    "DELETE FROM submissions WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-                    (req.retention_days,),
-                )
-                await cur.execute(
-                    "DELETE FROM volunteer_records WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-                    (req.retention_days,),
-                )
-                await cur.execute(
-                    "DELETE FROM volunteer_plans WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-                    (req.retention_days,),
-                )
-                await cur.execute(
-                    """
-                    DELETE ml FROM merits_log ml
-                    JOIN merits m ON ml.merits_point_id = m.merits_point_id
-                    WHERE m.is_deleted = TRUE AND m.created_at < DATE_SUB(NOW(), INTERVAL %s DAY)
-                    """,
-                    (req.retention_days,),
-                )
-                await cur.execute(
-                    "DELETE FROM merits WHERE is_deleted = TRUE AND created_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
-                    (req.retention_days,),
-                )
+                if include_soft:
+                    # 1) 파기 대상 물리 파일 경로 수집
+                    for fp_sql in (
+                        "SELECT file_path FROM submissions WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY) AND file_path IS NOT NULL AND file_path != ''",
+                        "SELECT file_path FROM volunteer_plans WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY) AND file_path IS NOT NULL AND file_path != ''",
+                        "SELECT file_path FROM volunteer_records WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY) AND file_path IS NOT NULL AND file_path != ''",
+                    ):
+                        await cur.execute(fp_sql, (req.retention_days,))
+                        for fp_row in await cur.fetchall() or []:
+                            if fp_row.get("file_path"):
+                                files_to_unlink.append(str(fp_row["file_path"]))
+
+                    # 2) 소프트 삭제 만료 레코드 영구 삭제 (FK RESTRICT 계층 순서 준수)
+                    await cur.execute(
+                        """
+                        DELETE sl FROM submissions_logs sl
+                        JOIN submissions s ON sl.submission_id = s.submission_id
+                        WHERE s.is_deleted = TRUE AND s.updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)
+                        """,
+                        (req.retention_days,),
+                    )
+                    await cur.execute(
+                        "DELETE FROM submissions WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                        (req.retention_days,),
+                    )
+                    await cur.execute(
+                        "DELETE FROM volunteer_records WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                        (req.retention_days,),
+                    )
+                    await cur.execute(
+                        "DELETE FROM volunteer_plans WHERE is_deleted = TRUE AND updated_at < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                        (req.retention_days,),
+                    )
+                    await cur.execute(
+                        """
+                        DELETE ml FROM merits_log ml
+                        JOIN merits m ON ml.merits_point_id = m.merits_point_id
+                        WHERE m.is_deleted = TRUE AND COALESCE(m.deleted_at, m.created_at) < DATE_SUB(NOW(), INTERVAL %s DAY)
+                        """,
+                        (req.retention_days,),
+                    )
+                    await cur.execute(
+                        "DELETE FROM merits WHERE is_deleted = TRUE AND COALESCE(deleted_at, created_at) < DATE_SUB(NOW(), INTERVAL %s DAY)",
+                        (req.retention_days,),
+                    )
+
+                if include_expired:
+                    # 3) DATA-03: 보존 기한 만료 학생(retention_until < CURDATE()) 하위 데이터 파기 + PII 익명화
+                    for stu in expired_students_rows:
+                        sid = int(stu["student_id"])
+                        suuid = stu.get("uuid")
+                        for stu_fp_sql in (
+                            "SELECT file_path FROM submissions WHERE student_id = %s AND file_path IS NOT NULL AND file_path != ''",
+                            "SELECT file_path FROM volunteer_plans WHERE student_id = %s AND file_path IS NOT NULL AND file_path != ''",
+                            "SELECT file_path FROM volunteer_records WHERE student_id = %s AND file_path IS NOT NULL AND file_path != ''",
+                        ):
+                            await cur.execute(stu_fp_sql, (sid,))
+                            for fp_row in await cur.fetchall() or []:
+                                if fp_row.get("file_path"):
+                                    files_to_unlink.append(str(fp_row["file_path"]))
+
+                        await cur.execute(
+                            "DELETE sl FROM submissions_logs sl JOIN submissions s ON sl.submission_id = s.submission_id WHERE s.student_id = %s",
+                            (sid,),
+                        )
+                        await cur.execute("DELETE FROM submissions WHERE student_id = %s", (sid,))
+                        await cur.execute("DELETE FROM volunteer_records WHERE student_id = %s", (sid,))
+                        await cur.execute("DELETE FROM volunteer_plans WHERE student_id = %s", (sid,))
+                        await cur.execute(
+                            "DELETE ml FROM merits_log ml JOIN merits m ON ml.merits_point_id = m.merits_point_id WHERE m.student_id = %s",
+                            (sid,),
+                        )
+                        await cur.execute("DELETE FROM merits WHERE student_id = %s", (sid,))
+                        if suuid:
+                            await cur.execute("DELETE FROM notifications WHERE recipient_uuid = %s", (suuid,))
+                            await cur.execute(
+                                "UPDATE users SET email = NULL, is_deleted = TRUE WHERE uuid = %s",
+                                (suuid,),
+                            )
+                        await cur.execute(
+                            """
+                            UPDATE students
+                            SET name = CONCAT('파기완료_', student_id),
+                                email = CONCAT('purged_', student_id, '@deleted.invalid'),
+                                is_deleted = TRUE,
+                                retention_until = NULL
+                            WHERE student_id = %s
+                            """,
+                            (sid,),
+                        )
+
+            await record_audit_log(
+                conn,
+                actor=actor,
+                action_type=AuditAction.SYSTEM_PURGE,
+                target_type="system",
+                ip_address=get_client_ip(request),
+                details={"dry_run": req.dry_run, "target": req.target, "retention_days": req.retention_days, **results},
+            )
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -427,18 +451,131 @@ async def purge_soft_deleted_records(
             except Exception:
                 pass
 
-    await record_audit_log(
-        conn,
-        actor=actor,
-        action_type="SYSTEM_PURGE",
-        target_type="system",
-        ip_address=get_client_ip(request),
-        details={"dry_run": req.dry_run, "retention_days": req.retention_days, **results},
-    )
+        results["deleted_files"] = await delete_upload_files_safely(files_to_unlink)
+    else:
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.SYSTEM_PURGE,
+            target_type="system",
+            ip_address=get_client_ip(request),
+            details={"dry_run": req.dry_run, "retention_days": req.retention_days, **results},
+        )
 
     return SrFormat.ok(
         data={"dry_run": req.dry_run, **results},
         message="보관 기한 만료 데이터 정리가 완료되었습니다." if not req.dry_run else "영구 정리 대상 시뮬레이션 결과를 조회했습니다.",
+    ).model_dump()
+
+
+@system_router.post("/admin/graduates/purge")
+async def purge_expired_graduates(
+    req: SystemPurgeRequest,
+    request: Request,
+    actor: Actor = Depends(require_roles("admin")),
+    conn: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """[DATA-03] 보존 기한 만료 졸업생/전출생 PII 전용 파기 엔드포인트 (개인정보보호법 제21조)."""
+    files_to_unlink: List[str] = []
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            "SELECT student_id, uuid FROM students WHERE retention_until IS NOT NULL AND retention_until < CURDATE()"
+        )
+        expired_rows = list(await cur.fetchall() or [])
+
+    purged_count = len(expired_rows)
+    deleted_files = 0
+    if not req.dry_run and expired_rows:
+        await conn.autocommit(False)
+        try:
+            async with conn.cursor(**_cursor_kwargs()) as cur:
+                for stu in expired_rows:
+                    sid = int(stu["student_id"])
+                    suuid = stu.get("uuid")
+                    for stu_fp_sql in (
+                        "SELECT file_path FROM submissions WHERE student_id = %s AND file_path IS NOT NULL AND file_path != ''",
+                        "SELECT file_path FROM volunteer_plans WHERE student_id = %s AND file_path IS NOT NULL AND file_path != ''",
+                        "SELECT file_path FROM volunteer_records WHERE student_id = %s AND file_path IS NOT NULL AND file_path != ''",
+                    ):
+                        await cur.execute(stu_fp_sql, (sid,))
+                        for fp_row in await cur.fetchall() or []:
+                            if fp_row.get("file_path"):
+                                files_to_unlink.append(str(fp_row["file_path"]))
+                    await cur.execute(
+                        "DELETE sl FROM submissions_logs sl JOIN submissions s ON sl.submission_id = s.submission_id WHERE s.student_id = %s",
+                        (sid,),
+                    )
+                    await cur.execute("DELETE FROM submissions WHERE student_id = %s", (sid,))
+                    await cur.execute("DELETE FROM volunteer_records WHERE student_id = %s", (sid,))
+                    await cur.execute("DELETE FROM volunteer_plans WHERE student_id = %s", (sid,))
+                    await cur.execute(
+                        "DELETE ml FROM merits_log ml JOIN merits m ON ml.merits_point_id = m.merits_point_id WHERE m.student_id = %s",
+                        (sid,),
+                    )
+                    await cur.execute("DELETE FROM merits WHERE student_id = %s", (sid,))
+                    if suuid:
+                        await cur.execute("DELETE FROM notifications WHERE recipient_uuid = %s", (suuid,))
+                        await cur.execute(
+                            "UPDATE users SET email = NULL, is_deleted = TRUE WHERE uuid = %s",
+                            (suuid,),
+                        )
+                    await cur.execute(
+                        """
+                        UPDATE students
+                        SET name = CONCAT('파기완료_', student_id),
+                            email = CONCAT('purged_', student_id, '@deleted.invalid'),
+                            is_deleted = TRUE,
+                            retention_until = NULL
+                        WHERE student_id = %s
+                        """,
+                        (sid,),
+                    )
+            await record_audit_log(
+                conn,
+                actor=actor,
+                action_type=AuditAction.PII_PURGE,
+                target_type="students",
+                ip_address=get_client_ip(request),
+                details={"dry_run": False, "purged_students": purged_count},
+            )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            try:
+                await conn.autocommit(True)
+            except Exception:
+                pass
+        deleted_files = await delete_upload_files_safely(files_to_unlink)
+    else:
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.PII_PURGE,
+            target_type="students",
+            ip_address=get_client_ip(request),
+            details={"dry_run": req.dry_run, "purged_students": purged_count},
+        )
+
+    return SrFormat.ok(
+        data={"dry_run": req.dry_run, "expired_students": purged_count, "deleted_files": deleted_files},
+        message="만료 학생 개인정보 파기가 완료되었습니다." if not req.dry_run else "만료 학생 개인정보 파기 대상 시뮬레이션 결과를 조회했습니다.",
+    ).model_dump()
+
+
+@system_router.post("/notifications/stream-ticket")
+async def issue_sse_stream_ticket(
+    actor: Actor = Depends(get_current_user),
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> Dict[str, Any]:
+    """[SEC-11e] SSE 연결용 60초 1회용 스트림 티켓 발급 (URL 장기 JWT 노출 차단)."""
+    await check_rate_limit(redis, f"rl:sse_ticket:{actor.uuid}", limit=30, window_seconds=60)
+    ticket = secrets.token_urlsafe(32)
+    await redis.setex(f"sse_ticket:{ticket}", 60, f"{actor.uuid}:{time.time()}")
+    return SrFormat.ok(
+        data={"ticket": ticket, "expires_in": 60},
+        message="SSE 스트림 연결 티켓이 발급되었습니다. (유효시간: 60초, 1회용)",
     ).model_dump()
 
 

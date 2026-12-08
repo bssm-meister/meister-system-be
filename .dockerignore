@@ -1,0 +1,32 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# VCS & IDE
+.git
+.gitignore
+.DS_Store
+.vscode/
+.idea/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Non-runtime files
+tests/
+docs/
+uploads/
+*.md
+*.log
+docker-compose*.yml
+Dockerfile*

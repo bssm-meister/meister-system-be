@@ -48,13 +48,23 @@ AUTH_EXACT_NAMES = frozenset(
 AUTH_PREFIXES = ("require_", "get_current_")
 
 AUTH_ALLOWLIST_BY_FILE: dict[str, frozenset[str]] = {
-    "main.py": frozenset({"/health", "/uploads/{file_path:path}"}),
+    "main.py": frozenset({"/health", "/health/ready", "/uploads/{file_path:path}"}),
     "auth.py": frozenset({"/login", "/refresh", "/send-otp", "/verify-otp", "/forgot-password", "/register"}),
     "uploads.py": frozenset({"/{file_path:path}", "/uploads/{file_path:path}"}),
 }
 
-IDOR_PATH_RE = re.compile(r"\{student_?id\}", re.IGNORECASE)
-STUDENT_AUTHZ_CALLS = frozenset({"authorize_student_access", "authorize_submission_access"})
+IDOR_PATH_RE = re.compile(
+    r"\{(?:student_?id|submission_?id|plan_?id|volunteer_?id|point_?id|user_?uuid)\}",
+    re.IGNORECASE,
+)
+STUDENT_AUTHZ_CALLS = frozenset(
+    {
+        "authorize_student_access",
+        "authorize_submission_access",
+        "authorize_file_ownership",
+        "authorize_point_mutation",
+    }
+)
 
 SAFE_SQL_FRAGMENTS = frozenset(
     {
@@ -83,7 +93,7 @@ SAFE_SQL_FRAGMENTS = frozenset(
     }
 )
 
-ERROR_RESPONSE_CALLS = frozenset({"error_response", "JSONResponse", "HTTPException", "SrFormat"})
+ERROR_RESPONSE_CALLS = frozenset({"error_response", "JSONResponse", "HTTPException", "SrFormat", "AppException"})
 
 FORBIDDEN_OS_CALLS = frozenset(
     {"remove", "unlink", "makedirs", "mkdir", "rmdir", "rename", "replace"}

@@ -30,6 +30,7 @@ _ALLOWED_JWT_ALGORITHMS = frozenset(
     {"HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
 )
 _ALLOWED_PROD_EMAIL_PROVIDERS = frozenset({"smtp", "brevo"})
+_ALLOWED_SMTP_TLS_MODES = frozenset({"auto", "starttls", "ssl", "none"})
 
 
 def _parse_bool(raw: Optional[str], default: bool = False) -> bool:
@@ -121,6 +122,7 @@ class Settings(BaseModel):
     EMAIL_PROVIDER: str = "console"
     SMTP_HOST: str = "smtp.gmail.com"
     SMTP_PORT: int = 587
+    SMTP_TLS_MODE: str = "auto"
     SMTP_USER: str = ""
     SMTP_PASSWORD: str = ""
     SMTP_FROM_NAME: str = "부산소프트웨어마이스터고등학교"
@@ -181,6 +183,19 @@ class Settings(BaseModel):
                 "[FATAL] 프로덕션 환경에서는 EMAIL_PROVIDER로 'smtp' 또는 'brevo'만 사용할 수 있습니다."
             )
 
+        smtp_tls_mode = (self.SMTP_TLS_MODE or "auto").strip().lower()
+        if smtp_tls_mode not in _ALLOWED_SMTP_TLS_MODES:
+            raise RuntimeError(
+                f"[FATAL] 허용되지 않은 SMTP_TLS_MODE 설정입니다: {self.SMTP_TLS_MODE!r} "
+                f"(허용: {', '.join(sorted(_ALLOWED_SMTP_TLS_MODES))})."
+            )
+        if email_provider == "smtp":
+            if smtp_tls_mode == "none" or (smtp_tls_mode == "auto" and self.SMTP_PORT not in (465, 587)):
+                raise RuntimeError(
+                    "[FATAL] 프로덕션 환경에서는 평문 SMTP 전송이 차단됩니다. "
+                    "SMTP_TLS_MODE를 'starttls' 또는 'ssl'로 명시하거나 465/587 포트를 사용하십시오."
+                )
+
 
 def load_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = True) -> Settings:
     """환경변수 매핑으로부터 Settings 인스턴스를 생성하고 프로덕션 시크릿을 검증합니다."""
@@ -231,6 +246,7 @@ def load_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = T
         EMAIL_PROVIDER=(source.get("EMAIL_PROVIDER") or "console").strip().lower(),
         SMTP_HOST=(source.get("SMTP_HOST") or "smtp.gmail.com").strip(),
         SMTP_PORT=_parse_int(source.get("SMTP_PORT"), 587),
+        SMTP_TLS_MODE=(source.get("SMTP_TLS_MODE") or "auto").strip().lower(),
         SMTP_USER=(source.get("SMTP_USER") or "").strip(),
         SMTP_PASSWORD=source.get("SMTP_PASSWORD") or "",
         SMTP_FROM_NAME=(source.get("SMTP_FROM_NAME") or "부산소프트웨어마이스터고등학교").strip(),

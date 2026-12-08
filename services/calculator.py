@@ -73,16 +73,32 @@ _ZERO = Decimal("0")
 _HUNDRED = Decimal("100")
 
 
-def to_decimal(value: Any, default: str = "0") -> Decimal:
-    """임의 수치를 안전하게 Decimal로 변환합니다."""
-    if value is None or value == "":
-        return Decimal(default)
-    if isinstance(value, Decimal):
-        return value
+def _safe_default_decimal(default: Any) -> Decimal:
+    if isinstance(default, Decimal) and default.is_finite():
+        return default
+    if default is None:
+        return _ZERO
     try:
-        return Decimal(str(value))
+        d = Decimal(str(default))
+        return d if d.is_finite() else _ZERO
     except (InvalidOperation, ValueError, TypeError):
-        return Decimal(default)
+        return _ZERO
+
+
+def to_decimal(value: Any, default: Any = "0") -> Decimal:
+    """임의 수치를 안전하게 Decimal로 변환합니다 (비유한/None/잘못된 default 방어)."""
+    fallback = _safe_default_decimal(default)
+    if value is None or value == "":
+        return fallback
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else fallback
+    try:
+        d = Decimal(str(value).strip())
+        return d if d.is_finite() else fallback
+    except (InvalidOperation, ValueError, TypeError):
+        return fallback
 
 
 def round_decimal(value: Any, places: int = 1) -> float:
@@ -124,22 +140,48 @@ def parse_rule_config(rule_config: Any) -> Dict[str, Any]:
 
 
 def parse_grade(text: str) -> Optional[str]:
-    if not text:
+    if not text or not isinstance(text, str):
         return None
-    m = re.search(r"\b([SABCDsabcd])\b|([1-9])\s*등급", text)
-    if m:
-        if m.group(1):
-            return m.group(1).upper()
-        if m.group(2):
-            return f"{m.group(2)}등급"
+    stripped = text.strip()
+    if not stripped:
+        return None
+    # 1) 숫자 등급 (예: "1등급", "2 등급")
+    m_num = re.search(r"([1-9])\s*등급", stripped)
+    if m_num:
+        return f"{m_num.group(1)}등급"
+    # 2) 영문 등급 명시 (예: "S등급", "Grade A", "등급: B")
+    m_labeled = re.search(
+        r"(?:([SABCDsabcd])\s*등급|(?:등급|grade|rank)\s*[:=]?\s*([SABCDsabcd])\b)",
+        stripped,
+        re.IGNORECASE,
+    )
+    if m_labeled:
+        letter = m_labeled.group(1) or m_labeled.group(2)
+        if letter:
+            return letter.upper()
+    # 3) 단독 영문 등급 토큰 (소문자 관사 'a' 오탐 방지를 위해 대문자 또는 단일 문자 입력만 허용)
+    if re.fullmatch(r"[SABCDsabcd]", stripped):
+        return stripped.upper()
+    m_upper = re.search(r"(?<![A-Za-z])([SABCD])(?![A-Za-z])", stripped)
+    if m_upper:
+        return m_upper.group(1)
     return None
 
 
 def parse_numeric_score(text: str) -> Optional[Decimal]:
-    if not text:
+    if not text or not isinstance(text, str):
         return None
+    # 날짜·학년/반/번/차수·학기 등 비점수 숫자 제거
     clean = re.sub(r"\d{4}[-./]\d{1,2}[-./]\d{1,2}", "", text)
-    matches = re.findall(r"(\d+(?:\.\d+)?)\s*(?:점|점수|회|건)?", clean)
+    clean = re.sub(r"\d+\s*(?:학년|반|번|학기|기|차|년|월|일)", "", clean)
+    # 1) 단위(점/점수/회/건)가 명시된 수치 우선 추출
+    unit_matches = re.findall(r"(\d+(?:\.\d+)?)\s*(?:점수|점|회|건)", clean)
+    if unit_matches:
+        nums = [to_decimal(x) for x in unit_matches if to_decimal(x) <= Decimal("2000")]
+        if nums:
+            return nums[-1]
+    # 2) 폴백: 일반 수치 추출
+    matches = re.findall(r"\b(\d+(?:\.\d+)?)\b", clean)
     if matches:
         nums = [to_decimal(x) for x in matches if to_decimal(x) <= Decimal("2000")]
         if nums:
@@ -164,19 +206,45 @@ def _match_range_condition(val: Decimal, condition: str) -> bool:
     if not condition:
         return False
     cond = condition.strip().replace(" ", "").replace("점", "")
+    # 1) 복합 구간 (예: "70~89", "70-89", "70이상~89이하", "70초과~89미만", "70이상89이하", "70<=x<=89") 우선 평가
+    m_tilde = re.search(r"(\d+(?:\.\d+)?)(?:이상|초과)?[~-](\d+(?:\.\d+)?)(?:이하|미만)?", cond)
+    if m_tilde:
+        low, high = to_decimal(m_tilde.group(1)), to_decimal(m_tilde.group(2))
+        low_ok = val > low if "초과" in cond else val >= low
+        high_ok = val < high if "미만" in cond else val <= high
+        return low_ok and high_ok
+    m_compound_ko = re.search(r"(\d+(?:\.\d+)?)(?:이상|초과)(\d+(?:\.\d+)?)(?:이하|미만)", cond)
+    if m_compound_ko:
+        low, high = to_decimal(m_compound_ko.group(1)), to_decimal(m_compound_ko.group(2))
+        low_ok = val > low if "초과" in cond else val >= low
+        high_ok = val < high if "미만" in cond else val <= high
+        return low_ok and high_ok
+    m_compound_sym = re.search(r"(\d+(?:\.\d+)?)(<=|<)[A-Za-z]*(<=|<)(\d+(?:\.\d+)?)", cond)
+    if m_compound_sym:
+        low, op1, op2, high = (
+            to_decimal(m_compound_sym.group(1)),
+            m_compound_sym.group(2),
+            m_compound_sym.group(3),
+            to_decimal(m_compound_sym.group(4)),
+        )
+        low_ok = val >= low if op1 == "<=" else val > low
+        high_ok = val <= high if op2 == "<=" else val < high
+        return low_ok and high_ok
+
+    # 2) 단일 하한/상한 조건
     if ">=" in cond or "이상" in cond:
         m_num = re.search(r"(\d+(?:\.\d+)?)", cond)
-        if m_num and val >= to_decimal(m_num.group(1)):
-            return True
+        return bool(m_num and val >= to_decimal(m_num.group(1)))
+    if ">" in cond or "초과" in cond:
+        m_num = re.search(r"(\d+(?:\.\d+)?)", cond)
+        return bool(m_num and val > to_decimal(m_num.group(1)))
     if "<=" in cond or "이하" in cond:
         m_num = re.search(r"(\d+(?:\.\d+)?)", cond)
-        if m_num and val <= to_decimal(m_num.group(1)):
-            return True
-    m_range = re.search(r"(\d+(?:\.\d+)?)[~-](\d+(?:\.\d+)?)", cond)
-    if m_range:
-        low, high = to_decimal(m_range.group(1)), to_decimal(m_range.group(2))
-        if low <= val <= high:
-            return True
+        return bool(m_num and val <= to_decimal(m_num.group(1)))
+    if "<" in cond or "미만" in cond:
+        m_num = re.search(r"(\d+(?:\.\d+)?)", cond)
+        return bool(m_num and val < to_decimal(m_num.group(1)))
+
     try:
         return Decimal(cond) == val
     except InvalidOperation:
@@ -235,11 +303,10 @@ def calculate_recommended_score(
         return round_decimal(_clamp(max_score_d, max_score_d), 1)
 
     if rule_type == "TIERED_DECAY":
+        # DATA-01: 단일 제출 추천 점수는 원점수를 반환하고, 다건 감쇄율(rates)은 evaluate_composite_rule에서만 1회 적용(이중 감쇄 방지)
         if numeric_value is not None:
             base = to_decimal(numeric_value)
-            rates = config.get("rates") or config.get("decay_rates") or [1.0]
-            rate = to_decimal(rates[0], "1") if rates else Decimal("1")
-            return round_decimal(_clamp(base * rate, max_score_d), 1)
+            return round_decimal(_clamp(base, max_score_d), 1)
         grade = parse_grade(text_input)
         if grade and rules:
             for r in rules:
@@ -265,7 +332,17 @@ def calculate_recommended_score(
                     return round_decimal(_clamp(to_decimal(entry.get("score"), "0"), max_score_d), 1)
             return 0.0
         if num_val is not None and rules:
-            for r in rules:
+            # DATA-01: 미정렬 rules의 상위 구간 오매칭 방지를 위해 하한/배점 내림차순 정렬
+            def _rule_sort_key(r: Dict[str, Any]) -> Tuple[Decimal, Decimal]:
+                if r.get("min_value") is not None:
+                    return (to_decimal(r.get("min_value"), "0"), to_decimal(r.get("score"), "0"))
+                cond_str = str(r.get("condition_value") or "")
+                m_first = re.search(r"(\d+(?:\.\d+)?)", cond_str)
+                thresh = to_decimal(m_first.group(1), "0") if m_first else _ZERO
+                return (thresh, to_decimal(r.get("score"), "0"))
+
+            sorted_rules = sorted(rules, key=_rule_sort_key, reverse=True)
+            for r in sorted_rules:
                 cond = str(r.get("condition_value") or "")
                 min_v = r.get("min_value")
                 max_v = r.get("max_value")
@@ -273,6 +350,7 @@ def calculate_recommended_score(
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
                 if cond and _match_range_condition(num_val, cond):
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
+            return 0.0
         if num_val is not None:
             return round_decimal(_clamp(num_val, max_score_d), 1)
         return 0.0
@@ -316,20 +394,36 @@ def calculate_recommended_score(
         bonus = to_decimal(config.get("bonus"), str(rules[0].get("score")) if rules else "0")
         return round_decimal(_clamp(base + bonus, max_score_d), 1)
 
-    if rule_type in ("PERCENTILE_RANK", "SUM_CAP"):
-        pct_val = to_decimal(percentile if percentile is not None else numeric_value, "1")
+    if rule_type == "PERCENTILE_RANK":
+        # DATA-01: 백분위 입력 누락 시 만점(100.0) 부여 금지 -> 0.0 반환
+        raw_pct = percentile if percentile is not None else numeric_value
+        if raw_pct is None or str(raw_pct).strip() == "":
+            return 0.0
+        pct_val = to_decimal(raw_pct, "-1")
+        if pct_val <= _ZERO:
+            return 0.0
         cutoffs = config.get("cutoffs") or []
         scores_cfg = config.get("scores") or []
         if isinstance(cutoffs, list) and isinstance(scores_cfg, list) and cutoffs and scores_cfg:
-            for idx, cutoff in enumerate(cutoffs):
-                if pct_val <= to_decimal(cutoff) and idx < len(scores_cfg):
-                    return round_decimal(_clamp(to_decimal(scores_cfg[idx]), max_score_d), 1)
+            paired = sorted(
+                ((to_decimal(c), to_decimal(scores_cfg[i])) for i, c in enumerate(cutoffs) if i < len(scores_cfg)),
+                key=lambda x: x[0],
+            )
+            for cutoff_d, score_d in paired:
+                if pct_val <= cutoff_d:
+                    return round_decimal(_clamp(score_d, max_score_d), 1)
             if len(scores_cfg) > len(cutoffs):
                 return round_decimal(_clamp(to_decimal(scores_cfg[-1]), max_score_d), 1)
             return 0.0
+        return 0.0
+
+    if rule_type == "SUM_CAP":
         if numeric_value is not None:
             return round_decimal(_clamp(to_decimal(numeric_value), max_score_d), 1)
-        return round_decimal(_clamp(max_score_d, max_score_d), 1)
+        parsed = parse_numeric_score(text_input)
+        if parsed is not None:
+            return round_decimal(_clamp(parsed, max_score_d), 1)
+        return 0.0
 
     if rule_type in ("MANUAL_RUBRIC", "BEST_ONLY"):
         rubric = config.get("rubric") or []
@@ -411,7 +505,8 @@ def evaluate_composite_rule(
     if not scores:
         return 0.0
 
-    dec_scores = sorted((to_decimal(s) for s in scores), reverse=True)
+    raw_dec_scores = [to_decimal(s) for s in scores]
+    dec_scores = sorted(raw_dec_scores, reverse=True)
     max_limit_d = to_decimal(item_max_limit) if item_max_limit is not None else None
     config = parse_rule_config(rule_config)
     rule_type = _resolve_rule_type(config, scoring_type) if config else ""
@@ -422,8 +517,12 @@ def evaluate_composite_rule(
         rule_type = "TIERED_DECAY"
 
     if rule_type == "BEST_WITH_BONUS":
-        best = dec_scores[0]
-        extra_count = Decimal(len(dec_scores) - 1)
+        # DATA-01: 0점 이하 제출물은 추가 가산점 건수에서 제외
+        positive_scores = [s for s in dec_scores if s > _ZERO]
+        if not positive_scores:
+            return 0.0
+        best = positive_scores[0]
+        extra_count = Decimal(len(positive_scores) - 1)
         bonus_per_extra = to_decimal(config.get("bonus_per_extra"), "2")
         bonus_cap = to_decimal(config.get("bonus_cap"), "4")
         extra_bonus = min(extra_count * bonus_per_extra, bonus_cap)
@@ -441,9 +540,10 @@ def evaluate_composite_rule(
         return round_decimal(_clamp(dec_scores[0], max_limit_d), 1)
 
     if rule_type == "WEIGHTED_SUM" and isinstance(config.get("weights"), list):
+        # DATA-01: 위치별 가중치 보존을 위해 정렬 전 원본 순서(raw_dec_scores) 적용
         weights = config["weights"]
         total = _ZERO
-        for idx, sc in enumerate(dec_scores):
+        for idx, sc in enumerate(raw_dec_scores):
             w = to_decimal(weights[idx], "1") if idx < len(weights) else _ZERO
             total += sc * w
         return round_decimal(_clamp(total, max_limit_d), 1)
@@ -483,6 +583,7 @@ def calculate_student_certification(
     thresholds_by_area: Optional[Dict[int, Dict[str, Any]]] = None,
     policy: Optional[Dict[str, Any]] = None,
     item_groups: Optional[Dict[int, Dict[str, Any]]] = None,
+    student_grade: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     학생 인증 영역, 제출물, 상벌점, 동적 급간, 정책을 단일 진실 공급원(SSOT)으로 집계합니다.
@@ -502,6 +603,13 @@ def calculate_student_certification(
         sc_type = sub.get("scoring_type", 1)
         item_max = sub.get("item_max_score")
         group_id = sub.get("group_id")
+        target_grade = sub.get("target_grade")
+        max_count_per_year = sub.get("max_count_per_year")
+        max_score_per_grade = sub.get("max_score_per_grade")
+
+        # DATA-01: target_grade가 지정된 항목은 해당 학년 학생에게만 인정
+        if student_grade is not None and target_grade is not None and int(target_grade) != int(student_grade):
+            continue
 
         if iid:
             area_item_meta[iid] = {
@@ -509,9 +617,12 @@ def calculate_student_certification(
                 "item_max_score": item_max,
                 "rule_config": sub.get("rule_config"),
                 "group_id": group_id,
+                "max_count_per_year": max_count_per_year,
+                "max_score_per_grade": max_score_per_grade,
             }
 
-        if st_code in (1, 2):
+        # DATA-01: status_code=6 (이의신청 검토중)도 pendingCount에 포함
+        if st_code in (1, 2, 6):
             total_pending_count += 1
             if aid:
                 area_pending_counts[aid] = area_pending_counts.get(aid, 0) + 1
@@ -520,23 +631,28 @@ def calculate_student_certification(
 
     area_merit_points: Dict[str, Decimal] = {}
     total_merit_score = _ZERO
+    active_merits = _ZERO
     active_demerits = _ZERO
     for m in merits:
         if m.get("is_deleted") or not m.get("is_reflected", True):
             continue
-        m_type = str(m.get("type") or "-").strip()
+        m_type_norm = str(m.get("type") or "-").strip().upper()
         pts = abs(to_decimal(m.get("points"), "0"))
         rel_area = str(m.get("related_area") or "").strip()
 
-        if m_type in ("-", "벌점", "DEMERIT"):
+        # DATA-01: 대소문자 정규화("demerit" 포함)로 벌점 오가산 방지
+        if m_type_norm in ("-", "벌점", "DEMERIT"):
             signed_pts = -pts
             active_demerits += pts
         else:
             signed_pts = pts
+            active_merits += pts
 
         total_merit_score += signed_pts
         if rel_area:
             area_merit_points[rel_area] = area_merit_points.get(rel_area, _ZERO) + signed_pts
+
+    net_demerits = max(_ZERO, active_demerits - active_merits)
 
     pass_grades = _extract_pass_grades(policy)
     min_total_score = (
@@ -565,11 +681,25 @@ def calculate_student_certification(
 
         for iid, scores_list in items_dict.items():
             meta = area_item_meta.get(iid, {})
+            effective_scores = list(scores_list)
+            max_cnt = meta.get("max_count_per_year")
+            if max_cnt is not None and int(max_cnt) > 0 and len(effective_scores) > int(max_cnt):
+                effective_scores = sorted(effective_scores, reverse=True)[: int(max_cnt)]
+
+            effective_max = meta.get("item_max_score")
+            per_grade_cap = meta.get("max_score_per_grade")
+            if per_grade_cap is not None:
+                per_grade_d = to_decimal(per_grade_cap)
+                if effective_max is None:
+                    effective_max = per_grade_d
+                else:
+                    effective_max = min(to_decimal(effective_max), per_grade_d)
+
             item_score = to_decimal(
                 evaluate_composite_rule(
-                    scores_list,
+                    effective_scores,
                     meta.get("rule_config"),
-                    meta.get("item_max_score"),
+                    effective_max,
                     meta.get("scoring_type"),
                 )
             )
@@ -654,7 +784,9 @@ def calculate_student_certification(
         "pendingCount": total_pending_count,
         "totalMeritScore": round_decimal(total_merit_score, 1),
         "pointTotal": round_decimal(total_merit_score, 1),
+        "activeMerits": round_decimal(active_merits, 1),
         "activeDemerits": round_decimal(active_demerits, 1),
+        "netDemerits": round_decimal(net_demerits, 1),
         "isAllS": is_all_s,
         "canPrintEvaluation": bool(all_areas_achieved),
         "unmetAreas": unmet_areas,
@@ -699,7 +831,8 @@ def calculate_cumulative_certification(
 
     required_hours_d = to_decimal(required_volunteer_hours, "85.0")
     volunteer_ok = cumulative_hours >= required_hours_d
-    demerit_ok = to_decimal(cert_result.get("activeDemerits"), "0") <= _ZERO
+    # DATA-01: 총벌점(activeDemerits)이 아닌 순벌점(netDemerits = max(0, 벌점 - 상점)) 기준으로 졸업 인증 판정
+    demerit_ok = to_decimal(cert_result.get("netDemerits"), "0") <= _ZERO
     areas_ok = bool(cert_result.get("canPrintEvaluation"))
 
     graduation_cert_eligible = areas_ok and volunteer_ok and demerit_ok
@@ -722,6 +855,9 @@ async def copy_criteria_from_year(
     - 폐지된 `certification_area_teachers`/`evaluation_item_teachers` 제외
     - 일회용 임시 항목(`is_temporary = TRUE`)은 절대 복제하지 않음
     """
+    if int(source_year) == int(target_year):
+        raise AppException(ErrorCode.VALIDATION_ERROR, "원본 학년도와 대상 학년도는 같을 수 없습니다.")
+
     cursor_kwargs = {"cursor": DictCursor} if DictCursor is not None else {}
     await conn.autocommit(False)
     try:
@@ -735,8 +871,9 @@ async def copy_criteria_from_year(
                 raise AppException(ErrorCode.NOT_FOUND, f"원본 학년도({source_year})를 찾을 수 없습니다.")
             src_year_id = int(src_row["year_id"])
 
+            # DATA-01: 동시 복제 레이스 컨디션 방지를 위해 대상 학년도 행을 FOR UPDATE로 잠금
             await cur.execute(
-                "SELECT year_id FROM academic_years WHERE year = %s LIMIT 1",
+                "SELECT year_id FROM academic_years WHERE year = %s LIMIT 1 FOR UPDATE",
                 (target_year,),
             )
             tgt_row = await cur.fetchone()
@@ -750,6 +887,13 @@ async def copy_criteria_from_year(
             )
             if await cur.fetchone():
                 raise AppException(ErrorCode.CONFLICT, f"{target_year}학년에 이미 인증 기준이 존재합니다.")
+
+            await cur.execute(
+                "SELECT policy_id FROM certification_policies WHERE year_id = %s LIMIT 1",
+                (tgt_year_id,),
+            )
+            if await cur.fetchone():
+                raise AppException(ErrorCode.CONFLICT, f"{target_year}학년에 이미 인증 정책이 존재합니다.")
 
             await cur.execute(
                 """

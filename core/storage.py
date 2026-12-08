@@ -26,6 +26,7 @@ from fastapi.responses import StreamingResponse
 
 from core.config import get_settings
 from core.exceptions import AppException, ErrorCode
+from core.security_utils import validate_xlsx_workbook_limits, validate_zip_bomb
 
 ALLOWED_EXTENSIONS: Set[str] = {
     # 이미지 (7)
@@ -60,6 +61,14 @@ ALLOWED_CATEGORIES = frozenset(
         "volunteer",
         "system",
         "exports",
+    }
+)
+GC_SCANNABLE_CATEGORIES = frozenset(
+    {
+        "submissions",
+        "volunteer_plans",
+        "volunteer_records",
+        "volunteer",
     }
 )
 
@@ -409,6 +418,11 @@ async def save_upload_file(
             if not utf8_valid and not cp949_valid:
                 raise AppException(ErrorCode.INVALID_FILE_TYPE)
 
+        if ext == ".xlsx":
+            await asyncio.to_thread(validate_xlsx_workbook_limits, tmp_path)
+        elif ext in (".zip", ".docx", ".pptx", ".hwpx"):
+            await asyncio.to_thread(validate_zip_bomb, tmp_path)
+
         _assert_no_symlinks_under_root(upload_root, tmp_path)
         _assert_no_symlinks_under_root(upload_root, final_path)
         if not final_path.resolve().is_relative_to(upload_root):
@@ -498,53 +512,67 @@ def _scan_and_clean_disk_orphans(
     now_ts = datetime.now().timestamp()
     scanned_count = 0
     orphan_count = 0
+    cleaned_count = 0
     freed_bytes = 0
     cleaned_files: list[str] = []
 
-    for root_dir, _, files in os.walk(upload_root, followlinks=False):
-        root_path = Path(root_dir)
-        for fname in files:
-            file_path = root_path / fname
-            if file_path.is_symlink():
-                continue
-            scanned_count += 1
-            try:
-                stat = file_path.stat()
-            except OSError:
-                continue
+    category_dirs = [
+        upload_root / cat
+        for cat in sorted(GC_SCANNABLE_CATEGORIES)
+        if (upload_root / cat).exists()
+        and not (upload_root / cat).is_symlink()
+        and (upload_root / cat).is_dir()
+    ]
 
-            if now_ts - stat.st_mtime < max_age_seconds:
-                continue
+    for cat_dir in category_dirs:
+        for root_dir, _, files in os.walk(cat_dir, followlinks=False):
+            root_path = Path(root_dir)
+            for fname in files:
+                file_path = root_path / fname
+                if file_path.is_symlink():
+                    continue
+                scanned_count += 1
+                try:
+                    stat = file_path.stat()
+                except OSError:
+                    continue
 
-            try:
-                rel_norm = file_path.resolve().relative_to(upload_root).as_posix()
-            except ValueError:
-                continue
+                if now_ts - stat.st_mtime < max_age_seconds:
+                    continue
 
-            if rel_norm not in active_rel_paths:
-                orphan_count += 1
-                freed_bytes += stat.st_size
-                cleaned_files.append(f"/uploads/{rel_norm}")
-                if not dry_run:
+                try:
+                    rel_norm = file_path.resolve().relative_to(upload_root).as_posix()
+                except ValueError:
+                    continue
+
+                if rel_norm not in active_rel_paths:
+                    orphan_count += 1
+                    if dry_run:
+                        freed_bytes += stat.st_size
+                        cleaned_files.append(f"/uploads/{rel_norm}")
+                    else:
+                        try:
+                            file_path.unlink()
+                        except OSError:
+                            continue
+                        cleaned_count += 1
+                        freed_bytes += stat.st_size
+                        cleaned_files.append(f"/uploads/{rel_norm}")
+
+        if not dry_run:
+            for root_dir, _, _ in os.walk(cat_dir, topdown=False, followlinks=False):
+                cur = Path(root_dir)
+                if cur != cat_dir and cur != upload_root and not cur.is_symlink():
                     try:
-                        file_path.unlink()
+                        if not any(cur.iterdir()):
+                            cur.rmdir()
                     except OSError:
                         pass
-
-    if not dry_run:
-        for root_dir, _, _ in os.walk(upload_root, topdown=False, followlinks=False):
-            cur = Path(root_dir)
-            if cur != upload_root and not cur.is_symlink():
-                try:
-                    if not any(cur.iterdir()):
-                        cur.rmdir()
-                except OSError:
-                    pass
 
     return {
         "scanned": scanned_count,
         "orphans_found": orphan_count,
-        "orphans_cleaned": 0 if dry_run else orphan_count,
+        "orphans_cleaned": 0 if dry_run else cleaned_count,
         "bytes_freed": freed_bytes,
         "cleaned_files": cleaned_files,
         "dry_run": dry_run,
@@ -558,8 +586,9 @@ async def find_and_clean_orphan_files(
     dry_run: bool = True,
 ) -> Dict[str, Any]:
     """
-    `submissions`, `volunteer_plans`, `volunteer_records` 3개 테이블의 활성 파일 경로를
-    모두 조회한 뒤, 1시간(max_age_seconds) 이상 경과한 미참조 고아 파일을 탐지/정리합니다.
+    `submissions`, `volunteer_plans`, `volunteer_records` 3개 테이블의 전체 참조 경로
+    (소프트 삭제 2년 보관분 포함)를 조회한 뒤, 1시간(max_age_seconds) 이상 경과한
+    DB 참조 카테고리의 미참조 고아 파일만 탐지/정리합니다.
     """
     upload_root = get_upload_root(base_upload_dir)
     if not upload_root.exists():
@@ -573,9 +602,9 @@ async def find_and_clean_orphan_files(
         }
 
     queries = (
-        "SELECT file_path FROM submissions WHERE file_path IS NOT NULL AND file_path != '' AND COALESCE(is_deleted, FALSE) = FALSE",
-        "SELECT file_path FROM volunteer_plans WHERE file_path IS NOT NULL AND file_path != '' AND is_deleted = FALSE",
-        "SELECT file_path FROM volunteer_records WHERE file_path IS NOT NULL AND file_path != '' AND is_deleted = FALSE",
+        "SELECT file_path FROM submissions WHERE file_path IS NOT NULL AND file_path != ''",
+        "SELECT file_path FROM volunteer_plans WHERE file_path IS NOT NULL AND file_path != ''",
+        "SELECT file_path FROM volunteer_records WHERE file_path IS NOT NULL AND file_path != ''",
     )
 
     active_rel_paths: Set[str] = set()
@@ -599,3 +628,29 @@ async def find_and_clean_orphan_files(
         max_age_seconds=max_age_seconds,
         dry_run=dry_run,
     )
+
+
+def _unlink_paths_sync(file_paths: list[str], base_upload_dir: Optional[str | Path] = None) -> int:
+    deleted = 0
+    for fp in file_paths:
+        if not fp or not isinstance(fp, str):
+            continue
+        try:
+            abs_path = validate_file_path_under_root(fp, base_upload_dir=base_upload_dir)
+            if abs_path.is_file():
+                abs_path.unlink()
+                deleted += 1
+        except (AppException, OSError):
+            continue
+    return deleted
+
+
+async def delete_upload_files_safely(
+    file_paths: list[str],
+    *,
+    base_upload_dir: Optional[str | Path] = None,
+) -> int:
+    """파기(purge) 완료 후 연관 물리 증빙 파일을 저장소 경계 검증 하에 안전하게 삭제합니다."""
+    if not file_paths:
+        return 0
+    return await asyncio.to_thread(_unlink_paths_sync, list(file_paths), base_upload_dir)

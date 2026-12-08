@@ -208,6 +208,25 @@ class StrictRedisWrapper:
             await self.breaker.record_failure(exc)
             raise RedisUnavailableError("Redis SCAN_ITER 연산 실패") from exc
 
+    async def sadd(self, key: str, *values: Any) -> int:
+        if not values:
+            return 0
+        res = await self._execute("sadd", lambda: self._raw_redis.sadd(key, *values))
+        return int(res or 0)
+
+    async def srem(self, key: str, *values: Any) -> int:
+        if not values:
+            return 0
+        res = await self._execute("srem", lambda: self._raw_redis.srem(key, *values))
+        return int(res or 0)
+
+    async def smembers(self, key: str) -> set[str]:
+        res = await self._execute("smembers", lambda: self._raw_redis.smembers(key))
+        out: set[str] = set()
+        for item in res or ():
+            out.add(item.decode("utf-8") if isinstance(item, bytes) else str(item))
+        return out
+
     async def ping(self) -> bool:
         res = await self._execute("ping", lambda: self._raw_redis.ping())
         return bool(res)

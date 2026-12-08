@@ -489,7 +489,7 @@ CREATE TABLE merit_rules
   category       VARCHAR(50)  NOT NULL COMMENT '규정 분류 (예: 출결, 기숙사, 교칙, 선행)',
   title          VARCHAR(150) NOT NULL COMMENT '생활규정 사유 항목명',
   default_points DECIMAL(5,2) NOT NULL COMMENT '자동 부여 기본 점수',
-  related_area   VARCHAR(40)  NULL     COMMENT '연계 인증 영역 (예: 인성/직업의식)',
+  related_area   VARCHAR(100) NULL     COMMENT '연계 인증 영역 (예: 인성/직업의식)',
   is_active      BOOL         NOT NULL DEFAULT TRUE COMMENT '사용 여부',
   display_order  INT          NOT NULL DEFAULT 0 COMMENT '표시 순서',
   created_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -508,11 +508,12 @@ CREATE TABLE merits
   type            VARCHAR(1)   NULL     DEFAULT '-' COMMENT '상/벌점 구분 (+ / -)',
   points          DECIMAL(5,2) NULL     DEFAULT 1.00 COMMENT '상벌점 점수',
   reason          TEXT         NOT NULL COMMENT '부여 사유',
-  related_area    VARCHAR(20)  NULL     COMMENT '반영 영역',
+  related_area    VARCHAR(100) NULL     COMMENT '반영 영역',
   occurred_at     DATE         NOT NULL COMMENT '발생일 (필수)',
   created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   is_reflected    BOOL         NOT NULL DEFAULT TRUE,
   is_deleted      BOOL         NULL     DEFAULT FALSE COMMENT 'Soft Delete',
+  deleted_at      DATETIME     NULL     COMMENT 'Soft Delete 시각 (UTC)',
   PRIMARY KEY (merits_point_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '상/벌점 테이블';
 
@@ -574,7 +575,8 @@ CREATE TABLE system_audit_logs
   PRIMARY KEY (log_id),
   INDEX idx_audit_action (action_type),
   INDEX idx_audit_role (actor_role),
-  INDEX idx_audit_created_at (created_at)
+  INDEX idx_audit_created_at (created_at),
+  INDEX idx_audit_created_log_desc (created_at DESC, log_id DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '시스템 전방위 종합 감사 로그';
 
 CREATE TABLE chat_conversations
@@ -593,7 +595,7 @@ CREATE TABLE chat_messages
   conversation_id VARCHAR(64) NOT NULL,
   sender_role     VARCHAR(10) NOT NULL COMMENT 'USER/ASSISTANT',
   content         TEXT        NOT NULL,
-  created_at      TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_at      DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (message_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1090,6 +1092,16 @@ CREATE INDEX idx_submissions_student_item_perf
 
 CREATE INDEX idx_submissions_status_review_perf
   ON submissions (status_code, is_deleted);
+
+-- PERF-01: 파일 소유권 검증(/uploads/ticket) 3중 Full Scan 방지용 file_path 인덱스
+CREATE INDEX idx_submissions_file_path
+  ON submissions (file_path(255));
+
+CREATE INDEX idx_volunteer_plans_file_path
+  ON volunteer_plans (file_path(255));
+
+CREATE INDEX idx_volunteer_records_file_path
+  ON volunteer_records (file_path(255));
 
 -- ============================================================================
 -- 초기 기초 데이터 시드 (OPS-01)

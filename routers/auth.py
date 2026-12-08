@@ -17,7 +17,7 @@ try:
 except (ImportError, ModuleNotFoundError):  # pragma: no cover
     DictCursor = None  # type: ignore
 
-from core.audit import record_audit_log
+from core.audit import AuditAction, record_audit_log
 from core.authorization import (
     VALID_TEACHER_POSITIONS,
     Actor,
@@ -46,6 +46,8 @@ from core.security import (
     get_client_ip,
     hash_password,
     revoke_all_user_tokens,
+    revoke_single_refresh_token,
+    revoke_user_refresh_tokens,
     store_refresh_token,
     verify_and_track_otp_attempt,
     verify_dummy_password,
@@ -266,6 +268,9 @@ async def refresh_session(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
     """[AUTH-02] Refresh Token Rotation(RTR) 원자적 소비 및 재발급."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:refresh:{client_ip}", limit=30, window_seconds=60)
+
     payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
     user_uuid = str(payload["sub"])
     old_jti = str(payload["jti"])
@@ -331,16 +336,11 @@ async def logout(
         try:
             r_payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
             if str(r_payload.get("sub")) == actor.uuid:
-                await redis.delete(f"refresh_token:{actor.uuid}:{r_payload['jti']}")
+                await revoke_single_refresh_token(redis, actor.uuid, str(r_payload["jti"]))
         except AppException:
             pass
     else:
-        refresh_keys: list[str] = []
-        async for raw_key in redis.scan_iter(match=f"refresh_token:{actor.uuid}:*"):
-            key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
-            refresh_keys.append(key_str)
-        if refresh_keys:
-            await redis.delete(*refresh_keys)
+        await revoke_user_refresh_tokens(redis, actor.uuid)
 
     await record_audit_log(
         conn,
@@ -408,6 +408,7 @@ async def send_otp(
         raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
 
     user_name = "사용자"
+    should_dispatch = True
     if req.purpose == "email_change":
         if not credentials or not credentials.credentials:
             raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
@@ -427,21 +428,30 @@ async def send_otp(
             )
             u_row = await cur.fetchone()
         if not u_row:
-            raise AppException(ErrorCode.USER_NOT_FOUND, "등록되지 않은 이메일입니다.")
-        user_name = u_row["id"]
+            # SEC-06: 계정 존재 여부 열거(404) 방지를 위해 성공과 동일한 200 응답 반환
+            should_dispatch = False
+        else:
+            user_name = u_row["id"]
 
-    cooldown_key = f"otp_cooldown:{email}"
-    if await redis.get(cooldown_key):
+    # SEC-06: purpose별 쿨다운 키 격리 + SET NX EX 원자적 선점 (TOCTOU 차단)
+    cooldown_key = f"otp_cooldown:{req.purpose}:{email}"
+    acquired = await redis.set(cooldown_key, "1", nx=True, ex=60)
+    if not acquired:
         raise AppException(ErrorCode.EMAIL_COOLDOWN_ACTIVE)
 
-    otp_code = f"{secrets.randbelow(1_000_000):06d}"
-    otp_key = f"otp:{req.purpose}:{email}"
-    attempts_key = f"otp_attempts:{req.purpose}:{email}"
+    if should_dispatch:
+        otp_code = f"{secrets.randbelow(1_000_000):06d}"
+        otp_key = f"otp:{req.purpose}:{email}"
+        attempts_key = f"otp_attempts:{req.purpose}:{email}"
 
-    await redis.setex(otp_key, 300, otp_code)
-    await redis.delete(attempts_key)
-    await redis.setex(cooldown_key, 60, "1")
-    await send_otp_email(email, otp_code, user_name=user_name)
+        await redis.setex(otp_key, 300, otp_code)
+        await redis.delete(attempts_key)
+        try:
+            await send_otp_email(email, otp_code, user_name=user_name)
+        except Exception:
+            # 발송 실패 시 쿨다운 및 OTP 롤백
+            await redis.delete(cooldown_key, otp_key, attempts_key)
+            raise
 
     return SrFormat.ok(
         data={"cooldown_seconds": 60, "expires_in": 300, "masked_email": mask_email(email)},
@@ -453,6 +463,7 @@ async def send_otp(
 async def verify_otp_code(
     req: VerifyOtpRequest,
     request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
@@ -461,6 +472,20 @@ async def verify_otp_code(
     await check_rate_limit(redis, f"rate_limit:otp_verify:{client_ip}", limit=10, window_seconds=60)
 
     email = req.email.strip().lower()
+
+    # SEC-06: email_change OTP 검증은 로그인 인증 필수 및 actor.uuid(sub) 바인딩
+    email_change_actor: Optional[Actor] = None
+    if req.purpose == "email_change":
+        if not credentials or not credentials.credentials:
+            raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
+        email_change_actor = await authenticate_bearer_token(
+            token=credentials.credentials,
+            conn=conn,
+            redis=redis,
+            request=request,
+            allow_must_change=False,
+        )
+
     otp_key = f"otp:{req.purpose}:{email}"
     attempts_key = f"otp_attempts:{req.purpose}:{email}"
 
@@ -474,7 +499,9 @@ async def verify_otp_code(
     token_purpose = purpose_map[req.purpose]
 
     subject_uuid = email
-    if req.purpose == "forgot_password":
+    if req.purpose == "email_change" and email_change_actor is not None:
+        subject_uuid = email_change_actor.uuid
+    elif req.purpose == "forgot_password":
         async with conn.cursor(**_cursor_kwargs()) as cur:
             await cur.execute(
                 "SELECT uuid FROM users WHERE email = %s AND is_deleted = FALSE LIMIT 1",
@@ -514,6 +541,9 @@ async def forgot_password(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
     """[AUTH-07] 1회성 reset_token 기반 비밀번호 재설정 및 전체 세션 무효화."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:forgot_pw:{client_ip}", limit=10, window_seconds=60)
+
     email = req.email.strip().lower()
     payload = decode_token(req.reset_token, TokenPurpose.RESET_PASSWORD)
     token_email = str(payload.get("email") or "").strip().lower()
@@ -532,29 +562,41 @@ async def forgot_password(
     new_hash = await hash_password(req.new_password)
     user_uuid = str(payload["sub"])
 
-    async with conn.cursor(**_cursor_kwargs()) as cur:
-        await cur.execute(
-            """
-            UPDATE users
-            SET password = %s,
-                must_change_password = FALSE,
-                password_changed_at = NOW()
-            WHERE uuid = %s AND email = %s AND is_deleted = FALSE
-            """,
-            (new_hash, user_uuid, email),
-        )
-        if getattr(cur, "rowcount", 0) == 0:
-            raise AppException(ErrorCode.USER_NOT_FOUND, "대상 사용자를 찾을 수 없습니다.")
+    await redis.ping()
+    await conn.autocommit(False)
+    try:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                """
+                UPDATE users
+                SET password = %s,
+                    must_change_password = FALSE,
+                    password_changed_at = NOW()
+                WHERE uuid = %s AND email = %s AND is_deleted = FALSE
+                """,
+                (new_hash, user_uuid, email),
+            )
+            if getattr(cur, "rowcount", 0) == 0:
+                raise AppException(ErrorCode.USER_NOT_FOUND, "대상 사용자를 찾을 수 없습니다.")
 
-    await revoke_all_user_tokens(redis, user_uuid)
-    await record_audit_log(
-        conn,
-        actor={"uuid": user_uuid, "role": "system"},
-        action_type="PASSWORD_RESET_SELF",
-        target_type="users",
-        target_id=user_uuid,
-        ip_address=get_client_ip(request),
-    )
+        await record_audit_log(
+            conn,
+            actor={"uuid": user_uuid, "role": "system"},
+            action_type=AuditAction.PASSWORD_RESET_SELF,
+            target_type="users",
+            target_id=user_uuid,
+            ip_address=client_ip,
+        )
+        await revoke_all_user_tokens(redis, user_uuid)
+        await conn.commit()
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        try:
+            await conn.autocommit(True)
+        except Exception:
+            pass
 
     return SrFormat.ok(
         data=None,
@@ -713,6 +755,15 @@ async def register_with_invitation(
                     (new_uuid, req.name.strip(), email),
                 )
 
+        await record_audit_log(
+            conn,
+            actor={"uuid": new_uuid, "id": login_id, "name": req.name.strip(), "role": role_str},
+            action_type=AuditAction.REGISTER,
+            target_type="users",
+            target_id=new_uuid,
+            target_name=req.name.strip(),
+            ip_address=client_ip,
+        )
         await conn.commit()
     except Exception:
         await conn.rollback()
@@ -722,16 +773,6 @@ async def register_with_invitation(
             await conn.autocommit(True)
         except Exception:
             pass
-
-    await record_audit_log(
-        conn,
-        actor={"uuid": new_uuid, "id": login_id, "name": req.name.strip(), "role": role_str},
-        action_type="REGISTER",
-        target_type="users",
-        target_id=new_uuid,
-        target_name=req.name.strip(),
-        ip_address=get_client_ip(request),
-    )
 
     return SrFormat.ok(
         data={"uuid": new_uuid, "id": login_id, "email": email},
@@ -749,6 +790,9 @@ async def force_change_password(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
     """[AUTH-09] must_change_password 강제 변경 완료 및 세션 갱신."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:force_change_pw:{actor.uuid}", limit=5, window_seconds=60)
+
     ensure_password_complexity(req.new_password)
     if req.current_password == req.new_password:
         raise AppException(ErrorCode.VALIDATION_ERROR, "새 비밀번호는 현재 비밀번호와 달라야 합니다.")
@@ -763,37 +807,58 @@ async def force_change_password(
         raise AppException(ErrorCode.USER_NOT_FOUND)
 
     if not await verify_password(req.current_password, u_row.get("password")):
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.FORCE_CHANGE_PASSWORD_FAILED,
+            target_type="users",
+            target_id=actor.uuid,
+            target_name=actor.name,
+            ip_address=client_ip,
+        )
         raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
 
     new_hash = await hash_password(req.new_password)
-    async with conn.cursor(**_cursor_kwargs()) as cur:
-        await cur.execute(
-            """
-            UPDATE users
-            SET password = %s,
-                must_change_password = FALSE,
-                password_changed_at = NOW()
-            WHERE uuid = %s AND is_deleted = FALSE
-            """,
-            (new_hash, actor.uuid),
-        )
-
     new_access_jti = str(uuid.uuid4())
-    await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti, exempt_jti=new_access_jti)
     new_access = create_access_token(actor.uuid, login_id=actor.id, role=actor.role, jti=new_access_jti)
     new_refresh_jti = str(uuid.uuid4())
     new_refresh = create_refresh_token(actor.uuid, jti=new_refresh_jti)
-    await store_refresh_token(redis, actor.uuid, new_refresh_jti)
 
-    await record_audit_log(
-        conn,
-        actor=actor,
-        action_type="FORCE_CHANGE_PASSWORD",
-        target_type="users",
-        target_id=actor.uuid,
-        target_name=actor.name,
-        ip_address=get_client_ip(request),
-    )
+    await redis.ping()
+    await conn.autocommit(False)
+    try:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                """
+                UPDATE users
+                SET password = %s,
+                    must_change_password = FALSE,
+                    password_changed_at = NOW()
+                WHERE uuid = %s AND is_deleted = FALSE
+                """,
+                (new_hash, actor.uuid),
+            )
+
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.FORCE_CHANGE_PASSWORD,
+            target_type="users",
+            target_id=actor.uuid,
+            target_name=actor.name,
+            ip_address=client_ip,
+        )
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti, exempt_jti=new_access_jti)
+        await store_refresh_token(redis, actor.uuid, new_refresh_jti)
+        await conn.commit()
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        try:
+            await conn.autocommit(True)
+        except Exception:
+            pass
 
     return SrFormat.ok(
         data={
@@ -814,6 +879,9 @@ async def change_email(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
     """[AUTH-10] 내 이메일 변경 (비밀번호 + 1회성 OTP 토큰 검증 후 전역 세션 무효화)."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:change_email:{actor.uuid}", limit=5, window_seconds=60)
+
     new_email = req.new_email.strip().lower()
     if not validate_email_format(new_email):
         raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
@@ -825,28 +893,43 @@ async def change_email(
         )
         u_row = await cur.fetchone()
     if not u_row or not await verify_password(req.password, u_row.get("password")):
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.EMAIL_CHANGE_FAILED,
+            target_type="users",
+            target_id=actor.uuid,
+            target_name=actor.name,
+            ip_address=client_ip,
+        )
         raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
 
     payload = decode_token(req.email_change_token, TokenPurpose.EMAIL_CHANGE)
+    # SEC-06: 토큰 소유자(sub)가 현재 로그인 사용자(actor.uuid)와 일치하는지 강제 검증
+    if str(payload.get("sub") or "").strip() != actor.uuid:
+        raise AppException(ErrorCode.UNAUTHORIZED, "이메일 인증 토큰의 소유자가 일치하지 않습니다.")
     if str(payload.get("email") or "").strip().lower() != new_email:
         raise AppException(ErrorCode.UNAUTHORIZED, "이메일 인증 토큰이 새 이메일과 일치하지 않습니다.")
 
-    consumed = await consume_one_time_key(
-        redis,
-        f"one_time_token:{TokenPurpose.EMAIL_CHANGE.value}:{payload['jti']}",
-    )
-    if not consumed:
+    one_time_key = f"one_time_token:{TokenPurpose.EMAIL_CHANGE.value}:{payload['jti']}"
+    if not await redis.get(one_time_key):
         raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 이메일 인증 토큰입니다.")
 
+    await redis.ping()
     await conn.autocommit(False)
     try:
         async with conn.cursor(**_cursor_kwargs()) as cur:
+            # SEC-04: 중복 이메일 검사를 1회성 토큰 소비 이전에 수행
             await cur.execute(
                 "SELECT uuid FROM users WHERE email = %s AND uuid != %s LIMIT 1",
                 (new_email, actor.uuid),
             )
             if await cur.fetchone():
                 raise AppException(ErrorCode.DUPLICATE_LOGIN_ID, "이미 사용 중인 이메일 주소입니다.")
+
+            consumed = await consume_one_time_key(redis, one_time_key)
+            if not consumed:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 이메일 인증 토큰입니다.")
 
             await cur.execute(
                 "UPDATE users SET email = %s WHERE uuid = %s AND is_deleted = FALSE",
@@ -856,6 +939,18 @@ async def change_email(
                 await cur.execute("UPDATE students SET email = %s WHERE uuid = %s", (new_email, actor.uuid))
             else:
                 await cur.execute("UPDATE teachers SET email = %s WHERE uuid = %s", (new_email, actor.uuid))
+
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.EMAIL_CHANGE,
+            target_type="users",
+            target_id=actor.uuid,
+            target_name=actor.name,
+            ip_address=client_ip,
+            details={"old_email": mask_email(actor.email or ""), "new_email": mask_email(new_email)},
+        )
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
         await conn.commit()
     except Exception:
         await conn.rollback()
@@ -865,18 +960,6 @@ async def change_email(
             await conn.autocommit(True)
         except Exception:
             pass
-
-    await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
-    await record_audit_log(
-        conn,
-        actor=actor,
-        action_type="EMAIL_CHANGE",
-        target_type="users",
-        target_id=actor.uuid,
-        target_name=actor.name,
-        ip_address=get_client_ip(request),
-        details={"old_email": mask_email(actor.email or ""), "new_email": mask_email(new_email)},
-    )
 
     return SrFormat.ok(
         data=None,
@@ -893,6 +976,9 @@ async def change_password(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Dict[str, Any]:
     """[AUTH-11] 마이페이지 일반 비밀번호 변경 및 전체 기기 세션 무효화."""
+    client_ip = get_client_ip(request)
+    await check_rate_limit(redis, f"rate_limit:change_pw:{actor.uuid}", limit=5, window_seconds=60)
+
     ensure_password_complexity(req.new_password)
     if req.current_password == req.new_password:
         raise AppException(ErrorCode.VALIDATION_ERROR, "새 비밀번호는 현재 비밀번호와 달라야 합니다.")
@@ -904,30 +990,51 @@ async def change_password(
         )
         u_row = await cur.fetchone()
     if not u_row or not await verify_password(req.current_password, u_row.get("password")):
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.PASSWORD_CHANGE_FAILED,
+            target_type="users",
+            target_id=actor.uuid,
+            target_name=actor.name,
+            ip_address=client_ip,
+        )
         raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
 
     new_hash = await hash_password(req.new_password)
-    async with conn.cursor(**_cursor_kwargs()) as cur:
-        await cur.execute(
-            """
-            UPDATE users
-            SET password = %s,
-                password_changed_at = NOW()
-            WHERE uuid = %s AND is_deleted = FALSE
-            """,
-            (new_hash, actor.uuid),
-        )
+    await redis.ping()
+    await conn.autocommit(False)
+    try:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                """
+                UPDATE users
+                SET password = %s,
+                    password_changed_at = NOW()
+                WHERE uuid = %s AND is_deleted = FALSE
+                """,
+                (new_hash, actor.uuid),
+            )
 
-    await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
-    await record_audit_log(
-        conn,
-        actor=actor,
-        action_type="PASSWORD_CHANGE",
-        target_type="users",
-        target_id=actor.uuid,
-        target_name=actor.name,
-        ip_address=get_client_ip(request),
-    )
+        await record_audit_log(
+            conn,
+            actor=actor,
+            action_type=AuditAction.PASSWORD_CHANGE,
+            target_type="users",
+            target_id=actor.uuid,
+            target_name=actor.name,
+            ip_address=client_ip,
+        )
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
+        await conn.commit()
+    except Exception:
+        await conn.rollback()
+        raise
+    finally:
+        try:
+            await conn.autocommit(True)
+        except Exception:
+            pass
 
     return SrFormat.ok(
         data=None,

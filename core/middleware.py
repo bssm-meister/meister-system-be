@@ -14,6 +14,7 @@ core/middleware.py - 보안 응답 헤더 미들웨어, CORS 설정 및 전역 �
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import logging
 import re
 import uuid
@@ -32,10 +33,20 @@ from core.exceptions import (
     RedisUnavailableError,
     error_json_response,
 )
+from core.security import is_trusted_proxy
 
 logger = logging.getLogger("meister.middleware")
 
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_\-.]{1,64}$")
+request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
+
+
+class RequestIdLogFilter(logging.Filter):
+    """모든 로그 레코드에 현재 요청의 `request_id`를 주입하는 구조화 로깅 필터."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = request_id_ctx.get("-")
+        return True
 
 
 def _resolve_request_id(raw_value: str | None) -> str:
@@ -78,7 +89,11 @@ class SecurityHeadersMiddleware:
 
         proto_raw = raw_headers.get(b"x-forwarded-proto", b"").decode("latin-1", errors="ignore")
         proto_first = proto_raw.split(",")[0].strip().lower() if proto_raw else ""
-        is_https = scope.get("scheme") == "https" or proto_first == "https"
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+        is_https = scope.get("scheme") == "https" or (
+            proto_first == "https" and is_trusted_proxy(client_host)
+        )
 
         async def send_with_security_headers(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
@@ -88,7 +103,11 @@ class SecurityHeadersMiddleware:
                 apply_security_headers(mutable_headers, request_id=request_id, is_https=is_https)
             await send(message)
 
-        await self.app(scope, receive, send_with_security_headers)
+        token = request_id_ctx.set(request_id)
+        try:
+            await self.app(scope, receive, send_with_security_headers)
+        finally:
+            request_id_ctx.reset(token)
 
 
 def _extract_request_id(request: Request) -> str:
@@ -99,9 +118,14 @@ def _extract_request_id(request: Request) -> str:
 
 
 def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    client_host = request.client.host if request.client else None
+    if not is_trusted_proxy(client_host):
+        return False
     proto_raw = request.headers.get("X-Forwarded-Proto", "")
     proto_first = proto_raw.split(",")[0].strip().lower() if proto_raw else ""
-    return request.url.scheme == "https" or proto_first == "https"
+    return proto_first == "https"
 
 
 def _with_security_headers(request: Request, response: JSONResponse) -> JSONResponse:
@@ -193,10 +217,13 @@ def register_exception_handlers(app: FastAPI) -> None:
 
 
 def register_middlewares(app: FastAPI) -> None:
-    """FastAPI 앱에 CORS 및 보안 헤더 미들웨어를 등록합니다."""
+    """FastAPI 앱에 보안 헤더 및 CORS 미들웨어를 등록합니다. (LIFO: CORSMiddleware가 최외곽)"""
     cfg = get_settings()
     origins = list(cfg.CORS_ORIGINS)
     allow_creds = "*" not in origins
+    # Starlette add_middleware는 LIFO로 감싸므로 SecurityHeaders를 먼저, CORSMiddleware를 마지막에 등록해
+    # 내부 500 예외 응답에도 CORS 헤더가 누락되지 않도록 합니다.
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
@@ -204,4 +231,3 @@ def register_middlewares(app: FastAPI) -> None:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.add_middleware(SecurityHeadersMiddleware)
