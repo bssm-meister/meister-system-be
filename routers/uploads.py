@@ -21,12 +21,29 @@ from core.security import (
     create_download_ticket,
     get_client_ip,
 )
-from core.storage import open_download_stream, save_upload_file
+from core.storage import delete_upload_files_safely, open_download_stream, save_upload_file
 from schemas.auth import UploadFileResponse, UploadTicketRequest, UploadTicketResponse
 from schemas.common import SrFormat
 
 uploads_router = APIRouter(prefix="/uploads", tags=["Part A - Platform & Auth"])
 _ADMIN_ONLY_UPLOAD_CATEGORIES = frozenset({"system", "exports"})
+_DAILY_UPLOAD_COUNT_LIMIT = 100
+_DAILY_UPLOAD_BYTES_LIMIT = 500 * 1024 * 1024  # 500MB / day / user
+
+_LUA_CONSUME_UPLOAD_BYTES = """
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+local inc = tonumber(ARGV[1])
+local lim = tonumber(ARGV[2])
+local ttl_sec = tonumber(ARGV[3])
+if cur + inc > lim then
+    return -1
+end
+local nxt = redis.call('INCRBY', KEYS[1], inc)
+if redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], ttl_sec)
+end
+return nxt
+"""
 
 
 @uploads_router.post(
@@ -42,14 +59,36 @@ async def upload_file(
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[UploadFileResponse]:
-    """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 / Rate Limit / 카테고리 RBAC 검증)."""
+    """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 / Rate Limit / 일일 쿼터 / 카테고리 RBAC 검증)."""
     await check_rate_limit(redis, f"rl:upload:{actor.uuid}", limit=10, window_seconds=60)
+    await check_rate_limit(
+        redis,
+        f"quota:upload:count:{actor.uuid}",
+        limit=_DAILY_UPLOAD_COUNT_LIMIT,
+        window_seconds=86400,
+    )
+    daily_bytes_key = f"quota:upload:bytes:{actor.uuid}"
+    current_bytes_raw = await redis.get(daily_bytes_key)
+    current_bytes = int(current_bytes_raw) if current_bytes_raw is not None else 0
+    if current_bytes >= _DAILY_UPLOAD_BYTES_LIMIT:
+        raise AppException(ErrorCode.RATE_LIMIT_EXCEEDED, "일일 파일 업로드 용량 한도를 초과했습니다.")
 
     norm_category = (category or "submissions").strip().lower()
     if norm_category in _ADMIN_ONLY_UPLOAD_CATEGORIES and actor.role != "admin":
         raise AppException(ErrorCode.FORBIDDEN, "해당 카테고리에 파일을 업로드할 권한이 없습니다.")
 
     saved = await save_upload_file(file, category=norm_category)
+    updated_bytes = await redis.eval(
+        _LUA_CONSUME_UPLOAD_BYTES,
+        1,
+        daily_bytes_key,
+        int(saved["file_size"]),
+        _DAILY_UPLOAD_BYTES_LIMIT,
+        86400,
+    )
+    if int(updated_bytes) < 0:
+        await delete_upload_files_safely([str(saved["file_path"])])
+        raise AppException(ErrorCode.RATE_LIMIT_EXCEEDED, "일일 파일 업로드 용량 한도를 초과했습니다.")
 
     await record_audit_log(
         conn,
@@ -113,9 +152,11 @@ async def issue_upload_ticket(
 @uploads_router.get("/{file_path:path}")
 async def download_with_ticket(
     file_path: str,
+    request: Request,
     ticket: str = Query(..., min_length=1, description="60초 일회용 다운로드 티켓"),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> StreamingResponse:
-    """[STOR-03] Redis Lua 원자적 1회 소비 티켓 검증 후 파일 스트리밍 다운로드."""
+    """[STOR-03] IP Rate Limit + Redis Lua 원자적 1회 소비 티켓 검증 후 파일 스트리밍 다운로드."""
+    await check_rate_limit(redis, f"rl:upload_download:{get_client_ip(request)}", limit=120, window_seconds=60)
     await consume_download_ticket(redis, ticket, file_path)
     return open_download_stream(file_path)
