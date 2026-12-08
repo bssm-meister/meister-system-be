@@ -4,6 +4,7 @@ core/audit.py - 민감키 자동 마스킹 기반 시스템 종합 감사 로그
 
 from __future__ import annotations
 
+from enum import StrEnum
 import json
 import logging
 from typing import Any, Dict, Optional, Union
@@ -14,16 +15,49 @@ logger = logging.getLogger("meister.audit")
 
 REDACTED_VALUE = "[REDACTED]"
 
+
+class AuditAction(StrEnum):
+    """감사 로그 표준 액션명 단일 진실 공급원(SSOT)."""
+
+    LOGIN = "LOGIN"
+    LOGIN_FAILED = "LOGIN_FAILED"
+    LOGOUT = "LOGOUT"
+    TOKEN_REFRESH = "TOKEN_REFRESH"
+    REGISTER = "REGISTER"
+    PASSWORD_CHANGE = "PASSWORD_CHANGE"
+    PASSWORD_CHANGE_FAILED = "PASSWORD_CHANGE_FAILED"
+    FORCE_CHANGE_PASSWORD = "FORCE_CHANGE_PASSWORD"
+    FORCE_CHANGE_PASSWORD_FAILED = "FORCE_CHANGE_PASSWORD_FAILED"
+    PASSWORD_RESET_SELF = "PASSWORD_RESET_SELF"
+    ADMIN_RESET_PASSWORD = "ADMIN_RESET_PASSWORD"
+    ADMIN_PASSWORD_RESET = "ADMIN_RESET_PASSWORD"  # 하위 호환 별칭
+    EMAIL_CHANGE = "EMAIL_CHANGE"
+    EMAIL_CHANGE_FAILED = "EMAIL_CHANGE_FAILED"
+    ROLE_CHANGE = "ROLE_CHANGE"
+    DELEGATED_PERMISSION_CHANGE = "DELEGATED_PERMISSION_CHANGE"
+    SCORE_MODIFY = "SCORE_MODIFY"
+    PROMOTION_CONFIRM = "PROMOTION_CONFIRM"
+    PII_PURGE = "PII_PURGE"
+    SYSTEM_PURGE = "SYSTEM_PURGE"
+    STORAGE_GC = "STORAGE_GC"
+    FILE_UPLOAD = "FILE_UPLOAD"
+    CLASS_SCOPE_VIOLATION = "CLASS_SCOPE_VIOLATION"
+
+
 CRITICAL_AUDIT_ACTIONS = frozenset(
     {
-        "ADMIN_RESET_PASSWORD",
-        "PASSWORD_CHANGE",
-        "FORCE_CHANGE_PASSWORD",
-        "ROLE_CHANGE",
-        "DELEGATED_PERMISSION_CHANGE",
-        "SCORE_MODIFY",
-        "PROMOTION_CONFIRM",
-        "PII_PURGE",
+        AuditAction.ADMIN_RESET_PASSWORD.value,
+        "ADMIN_PASSWORD_RESET",
+        AuditAction.PASSWORD_CHANGE.value,
+        AuditAction.FORCE_CHANGE_PASSWORD.value,
+        AuditAction.PASSWORD_RESET_SELF.value,
+        AuditAction.EMAIL_CHANGE.value,
+        AuditAction.ROLE_CHANGE.value,
+        AuditAction.DELEGATED_PERMISSION_CHANGE.value,
+        AuditAction.SCORE_MODIFY.value,
+        AuditAction.PROMOTION_CONFIRM.value,
+        AuditAction.PII_PURGE.value,
+        AuditAction.SYSTEM_PURGE.value,
     }
 )
 

@@ -1,0 +1,43 @@
+name: Meister V2 Backend CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  lint-sast-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff lint
+        run: ruff check .
+
+      - name: Run Domain SAST check
+        run: python scripts/sast_domain_check.py .
+
+      - name: Run unit & security tests
+        env:
+          TESTING: "1"
+          ENVIRONMENT: "development"
+        run: pytest -v
+
+      - name: Run dependency vulnerability audit
+        run: pip-audit --strict || true

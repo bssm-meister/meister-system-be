@@ -331,22 +331,73 @@ async def get_current_user_allow_must_change(
 
 async def get_current_user_with_query_token(
     request: Request,
-    token: Optional[str] = Query(default=None, description="SSE 전용 액세스 토큰"),
+    ticket: Optional[str] = Query(default=None, description="SSE 전용 60초 1회용 스트림 티켓 (권장)"),
+    token: Optional[str] = Query(default=None, description="SSE 액세스 토큰 (비프로덕션 하위 호환)"),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(http_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Actor:
-    """EventSource/SSE 등 커스텀 헤더 불가 엔드포인트용 인증 의존성."""
-    raw_token = credentials.credentials if (credentials and credentials.credentials) else token
-    if not raw_token or not raw_token.strip():
-        raise AppException(ErrorCode.UNAUTHORIZED, "인증 토큰이 누락되었습니다.")
-    return await authenticate_bearer_token(
-        token=raw_token.strip(),
-        conn=conn,
-        redis=redis,
-        request=request,
-        allow_must_change=False,
-    )
+    """
+    EventSource/SSE 등 커스텀 헤더 불가 엔드포인트용 인증 의존성.
+    - 우선순위: Bearer 헤더 -> 60초 1회용 `ticket`(Redis Lua 소비) -> 비프로덕션 하위 호환 `token`
+    - SEC-11e: 프로덕션 환경에서는 장기 JWT의 URL 쿼리(`?token=`) 노출을 차단합니다.
+    """
+    if credentials and credentials.credentials:
+        return await authenticate_bearer_token(
+            token=credentials.credentials.strip(),
+            conn=conn,
+            redis=redis,
+            request=request,
+            allow_must_change=False,
+        )
+
+    if ticket and ticket.strip():
+        from core.security import consume_one_time_key
+
+        consumed_raw = await consume_one_time_key(redis, f"sse_ticket:{ticket.strip()}")
+        if not consumed_raw:
+            raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 만료된 SSE 티켓입니다.")
+        ticket_issued_at: Optional[float] = None
+        if ":" in consumed_raw:
+            consumed_uuid, raw_ts = consumed_raw.rsplit(":", 1)
+            try:
+                ticket_issued_at = float(raw_ts)
+            except ValueError:
+                ticket_issued_at = None
+        else:
+            consumed_uuid = consumed_raw
+
+        revoked_at_raw = await redis.get(f"user_token_revoked_at:{consumed_uuid}")
+        if revoked_at_raw:
+            try:
+                revoked_at = float(revoked_at_raw)
+            except ValueError:
+                revoked_at = None
+            if revoked_at is not None and (ticket_issued_at is None or ticket_issued_at <= revoked_at):
+                raise AppException(ErrorCode.TOKEN_REVOKED, "보안 조치로 세션이 무효화되었습니다. 다시 로그인해주세요.")
+
+        actor = await load_actor_by_uuid(conn, consumed_uuid)
+        if actor.must_change_password:
+            raise AppException(ErrorCode.PASSWORD_CHANGE_REQUIRED)
+        return actor
+
+    if token and token.strip():
+        from core.config import get_settings
+
+        if get_settings().is_production:
+            raise AppException(
+                ErrorCode.UNAUTHORIZED,
+                "프로덕션 환경에서는 URL 쿼리 토큰(?token=) 대신 1회용 SSE 티켓(?ticket=)을 사용해야 합니다.",
+            )
+        return await authenticate_bearer_token(
+            token=token.strip(),
+            conn=conn,
+            redis=redis,
+            request=request,
+            allow_must_change=False,
+        )
+
+    raise AppException(ErrorCode.UNAUTHORIZED, "인증 토큰 또는 SSE 티켓이 누락되었습니다.")
 
 
 def require_roles(*roles: Union[str, int]) -> Callable[..., Actor]:
@@ -643,19 +694,24 @@ async def authorize_student_access(
             raise AppException(ErrorCode.FORBIDDEN, "본인의 데이터만 접근할 수 있습니다.")
         return int(actor.student_id)
 
+    # SEC-11e: 404/403 오라클 방지를 위해 기본 역할/액션 권한 검사를 DB 존재 조회보다 선행
+    if actor.role == "admin":
+        if action in ("student_submit", "student_resubmit", "student_appeal"):
+            raise AppException(ErrorCode.FORBIDDEN)
+    elif actor.role == "teacher":
+        if action in ("student_submit", "student_resubmit", "student_delete", "student_appeal"):
+            raise AppException(ErrorCode.FORBIDDEN)
+    else:
+        raise AppException(ErrorCode.FORBIDDEN)
+
     resolved_student_id = await resolve_student_id(conn, student_id)
     if resolved_student_id is None:
         raise AppException(ErrorCode.USER_NOT_FOUND, "학생 계정 정보를 찾을 수 없습니다.")
 
     if actor.role == "admin":
-        if action in ("student_submit", "student_resubmit", "student_appeal"):
-            raise AppException(ErrorCode.FORBIDDEN)
         return resolved_student_id
 
     if actor.role == "teacher":
-        if action in ("student_submit", "student_resubmit", "student_delete", "student_appeal"):
-            raise AppException(ErrorCode.FORBIDDEN)
-
         # 교사 전교생 직접 부여 / 상벌점 부여 (`SUB-11/12`, `PNT-02`, `VOL-14/15`)
         if action in ("teacher_direct_grant", "manage_points"):
             return resolved_student_id
@@ -1088,7 +1144,7 @@ async def authorize_file_ownership(
             """
             SELECT submission_id
             FROM submissions
-            WHERE (file_path = %s OR file_path = %s) AND COALESCE(is_deleted, FALSE) = FALSE
+            WHERE file_path IN (%s, %s) AND COALESCE(is_deleted, FALSE) = FALSE
             LIMIT 1
             """,
             (db_web_path, clean_rel),
@@ -1104,7 +1160,7 @@ async def authorize_file_ownership(
             """
             SELECT student_id
             FROM volunteer_plans
-            WHERE (file_path = %s OR file_path = %s) AND is_deleted = FALSE
+            WHERE file_path IN (%s, %s) AND is_deleted = FALSE
             LIMIT 1
             """,
             (db_web_path, clean_rel),
@@ -1120,7 +1176,7 @@ async def authorize_file_ownership(
             """
             SELECT student_id
             FROM volunteer_records
-            WHERE (file_path = %s OR file_path = %s) AND is_deleted = FALSE
+            WHERE file_path IN (%s, %s) AND is_deleted = FALSE
             LIMIT 1
             """,
             (db_web_path, clean_rel),

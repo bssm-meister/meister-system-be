@@ -33,20 +33,25 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    TZ=Asia/Seoul
+    TZ=UTC
 
 RUN groupadd -g 10001 appgroup && \
-    useradd -u 10001 -g appgroup -s /sbin/nologin -d /app appuser && \
-    mkdir -p /app/uploads && \
-    chown -R appuser:appgroup /app
+    useradd -u 10001 -g appgroup -s /sbin/nologin -d /app appuser
 
-COPY --chown=appuser:appgroup . /app
+COPY --chown=root:root . /app
+
+RUN find /app -type d -exec chmod 755 {} + && \
+    find /app -type f -exec chmod 644 {} + && \
+    mkdir -p /app/uploads && \
+    chown -R appuser:appgroup /app/uploads && \
+    chmod 750 /app/uploads
 
 USER appuser
 
@@ -55,4 +60,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 EXPOSE 8000
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,172.16.0.0/12"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]

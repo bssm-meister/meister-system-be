@@ -48,7 +48,7 @@ async def init_db_pool() -> Any:
         minsize=cfg.DATABASE_POOL_MIN,
         maxsize=cfg.DATABASE_POOL_MAX,
         pool_recycle=1800,
-        init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        init_command="SET SESSION transaction_isolation = 'READ-COMMITTED', time_zone = '+00:00'",
     )
     return pool
 

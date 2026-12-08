@@ -759,5 +759,90 @@ async def test_sec11d_production_config_and_email_guard() -> None:
         reset_settings_cache()
 
 
+@pytest.mark.asyncio
+async def test_data02_gc_protects_soft_deleted_system_exports_and_failed_unlink(
+    tmp_path: Path,
+    db_conn: Any,
+    db_state: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from schemas.auth import StorageGcRequest
+
+    assert StorageGcRequest().dry_run is True
+
+    old_mtime = datetime.now().timestamp() - 7200
+
+    # 1) 소프트 삭제(2년 보관) 대상 제출 파일은 GC에서 보존되어야 함
+    soft_deleted_rel = "submissions/2026/01/kept_soft_deleted.pdf"
+    soft_deleted_file = tmp_path / soft_deleted_rel
+    soft_deleted_file.parent.mkdir(parents=True, exist_ok=True)
+    soft_deleted_file.write_bytes(b"%PDF-1.7\nsoft-deleted")
+    os.utime(soft_deleted_file, (old_mtime, old_mtime))
+    db_state.submissions.append(
+        {"submission_id": 777, "student_id": 101, "file_path": f"/uploads/{soft_deleted_rel}", "is_deleted": True}
+    )
+
+    # 2) system/ 및 exports/ 디렉토리 파일은 GC 대상에서 완전 제외되어야 함
+    sys_file = tmp_path / "system" / "2026" / "01" / "notice.pdf"
+    sys_file.parent.mkdir(parents=True, exist_ok=True)
+    sys_file.write_bytes(b"%PDF-1.7\nsys")
+    os.utime(sys_file, (old_mtime, old_mtime))
+
+    exp_file = tmp_path / "exports" / "2026" / "01" / "report.xlsx"
+    exp_file.parent.mkdir(parents=True, exist_ok=True)
+    exp_file.write_bytes(b"PK\x03\x04export")
+    os.utime(exp_file, (old_mtime, old_mtime))
+
+    gc_res = await find_and_clean_orphan_files(db_conn, base_upload_dir=tmp_path, max_age_seconds=3600, dry_run=False)
+    assert gc_res["orphans_found"] == 0
+    assert gc_res["orphans_cleaned"] == 0
+    assert soft_deleted_file.exists()
+    assert sys_file.exists()
+    assert exp_file.exists()
+
+    # 3) 실제 고아 파일 unlink() 실패 시 orphans_cleaned=0 및 cleaned_files=[] 반환
+    orphan_file = tmp_path / "submissions" / "2026" / "01" / "locked_orphan.pdf"
+    orphan_file.write_bytes(b"%PDF-1.7\nlocked")
+    os.utime(orphan_file, (old_mtime, old_mtime))
+
+    orig_unlink = Path.unlink
+
+    def _fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == orphan_file:
+            raise OSError("permission denied")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_unlink)
+
+    gc_fail = await find_and_clean_orphan_files(db_conn, base_upload_dir=tmp_path, max_age_seconds=3600, dry_run=False)
+    assert gc_fail["orphans_found"] == 1
+    assert gc_fail["orphans_cleaned"] == 0
+    assert gc_fail["cleaned_files"] == []
+    assert orphan_file.exists()
+
+
+def test_sec01_infra01_infra02_container_hardening() -> None:
+    be_root = Path(__file__).resolve().parents[1]
+
+    dockerignore = (be_root / ".dockerignore").read_text(encoding="utf-8")
+    for pattern in (".env", ".env.*", ".git", "tests/", "docs/"):
+        assert pattern in dockerignore
+
+    dockerfile = (be_root / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY --chown=root:root . /app" in dockerfile
+    assert "chown -R appuser:appgroup /app\n" not in dockerfile
+    assert "chown -R appuser:appgroup /app/uploads" in dockerfile
+
+    compose = (be_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "MYSQL_PWD" in compose
+    assert "REDISCLI_AUTH" in compose
+    assert "--maxmemory 512mb" in compose
+    assert "--maxmemory-policy noeviction" in compose
+    assert "redis://redis:6379/0" in compose
+    assert "-p$${MYSQL_ROOT_PASSWORD}" not in compose
+    assert '"redis-cli", "-a"' not in compose
+
+
+
 
 

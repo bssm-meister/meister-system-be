@@ -15,7 +15,7 @@ from schemas.common import PageMetadata, now_kst_iso
 class PaginationParams(BaseModel):
     """목록 조회 API 공통 페이징/정렬 파라미터."""
 
-    page: int = Field(default=1, ge=1, description="페이지 번호 (1 이상)")
+    page: int = Field(default=1, ge=1, le=10000, description="페이지 번호 (1~10000)")
     size: int = Field(default=20, ge=1, le=100, description="페이지 크기 (1~100)")
     sort_by: Optional[str] = Field(default=None, description="정렬 기준 필드명")
     sort_direction: Literal["asc", "desc"] = Field(default="desc", description="정렬 방향")

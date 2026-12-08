@@ -43,7 +43,7 @@ async def upload_file(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[UploadFileResponse]:
     """[STOR-01] 증빙 및 서류 파일 업로드 (50MB / 19종 확장자 / 32바이트 매직바이트 / Rate Limit / 카테고리 RBAC 검증)."""
-    await check_rate_limit(redis, f"rl:upload:{actor.uuid}", limit=30, window_seconds=60)
+    await check_rate_limit(redis, f"rl:upload:{actor.uuid}", limit=10, window_seconds=60)
 
     norm_category = (category or "submissions").strip().lower()
     if norm_category in _ADMIN_ONLY_UPLOAD_CATEGORIES and actor.role != "admin":
@@ -86,6 +86,7 @@ async def issue_upload_ticket(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[UploadTicketResponse]:
     """[STOR-02] 파일 소유권 및 학급 스코프 검증 후 60초 일회용 다운로드 티켓 발급."""
+    await check_rate_limit(redis, f"rl:upload_ticket:{actor.uuid}", limit=60, window_seconds=60)
     await authorize_file_ownership(actor, req.file_path, conn, request=request)
 
     clean_rel = req.file_path.strip().replace("\\", "/").lstrip("/")

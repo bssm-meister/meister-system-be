@@ -363,10 +363,31 @@ async def store_refresh_token(
     jti: str,
     ttl_seconds: Optional[int] = None,
 ) -> None:
-    """신규 Refresh Token JTI를 Redis에 저장합니다."""
+    """신규 Refresh Token JTI를 Redis에 저장하고 사용자별 JTI Set(`user_refresh_jtis:{uuid}`)에 O(1) 등록합니다."""
     cfg = get_settings()
     ttl = ttl_seconds or (cfg.REFRESH_TOKEN_EXPIRE_DAYS * 86400)
     await redis.setex(f"refresh_token:{user_uuid}:{jti}", ttl, "1")
+    idx_key = f"user_refresh_jtis:{user_uuid}"
+    await redis.sadd(idx_key, jti)
+    await redis.expire(idx_key, ttl + 60)
+
+
+async def revoke_single_refresh_token(redis: Any, user_uuid: str, jti: str) -> None:
+    """단일 Refresh Token JTI를 삭제하고 사용자별 JTI 인덱스에서 제거합니다."""
+    await redis.delete(f"refresh_token:{user_uuid}:{jti}")
+    await redis.srem(f"user_refresh_jtis:{user_uuid}", jti)
+
+
+async def revoke_user_refresh_tokens(redis: Any, user_uuid: str) -> int:
+    """사용자별 JTI Set(`user_refresh_jtis:{uuid}`)을 통해 O(K) 복잡도로 모든 Refresh Token을 삭제합니다."""
+    idx_key = f"user_refresh_jtis:{user_uuid}"
+    jtis = await redis.smembers(idx_key)
+    keys_to_delete = [
+        f"refresh_token:{user_uuid}:{jti.decode('utf-8') if isinstance(jti, bytes) else str(jti)}"
+        for jti in (jtis or ())
+    ]
+    keys_to_delete.append(idx_key)
+    return int(await redis.delete(*keys_to_delete))
 
 
 async def consume_refresh_token_rtr(
@@ -407,9 +428,12 @@ async def consume_refresh_token_rtr(
         result = result.decode("utf-8")
 
     if result in ("REUSED", "REVOKED"):
+        await redis.srem(f"user_refresh_jtis:{user_uuid}", jti)
         raise AppException(ErrorCode.TOKEN_REVOKED, "보안 조치로 세션이 무효화되었습니다. 다시 로그인해주세요.")
     if result != "OK":
+        await redis.srem(f"user_refresh_jtis:{user_uuid}", jti)
         raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 만료된 리프레시 토큰입니다.")
+    await redis.srem(f"user_refresh_jtis:{user_uuid}", jti)
 
 
 def _normalize_rel_file_path(file_path: str) -> str:
@@ -550,19 +574,14 @@ async def revoke_all_user_tokens(
     current_jti: Optional[str] = None,
     exempt_jti: Optional[str] = None,
 ) -> None:
-    """사용자의 기존 발급 토큰(Access + Refresh)을 전역 무효화(`user_token_revoked_at:{uuid}`)합니다."""
+    """사용자의 기존 발급 토큰(Access + Refresh)을 O(K) 복잡도로 전역 무효화(`user_token_revoked_at:{uuid}`)합니다."""
     cfg = get_settings()
     access_ttl = cfg.ACCESS_TOKEN_EXPIRE_MINUTES * 60 + 60
     revoke_ttl = max(cfg.ACCESS_TOKEN_EXPIRE_MINUTES * 60, cfg.REFRESH_TOKEN_EXPIRE_DAYS * 86400) + 60
     now_ts = str(_current_timestamp_float())
     await redis.setex(f"user_token_revoked_at:{user_uuid}", revoke_ttl, now_ts)
 
-    refresh_keys: list[str] = []
-    async for raw_key in redis.scan_iter(match=f"refresh_token:{user_uuid}:*"):
-        key_str = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
-        refresh_keys.append(key_str)
-    if refresh_keys:
-        await redis.delete(*refresh_keys)
+    await revoke_user_refresh_tokens(redis, user_uuid)
 
     if current_jti:
         await redis.setex(f"blacklist:{current_jti}", access_ttl, "1")
@@ -607,32 +626,49 @@ def is_trusted_proxy(ip_str: Optional[str]) -> bool:
         return False
 
 
+def _parse_valid_ip(raw_ip: Optional[str]) -> Optional[str]:
+    """후보 IP 문자열을 `ipaddress.ip_address()`로 엄격 검증하고 정규화된 문자열을 반환합니다."""
+    if not raw_ip:
+        return None
+    candidate = raw_ip.strip()
+    if not candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
 def get_client_ip(request: Optional[Request]) -> str:
-    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하여 클라이언트 IP를 추출합니다."""
+    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 모든 후보 IP에 형식 검증을 강제합니다."""
     if request is None or request.client is None or not request.client.host:
         return "unknown"
 
-    direct_ip = request.client.host
+    direct_ip = request.client.host.strip()
     if not is_trusted_proxy(direct_ip):
-        return direct_ip
+        return _parse_valid_ip(direct_ip) or direct_ip
 
     cfg = get_settings()
     if cfg.TRUST_CLOUDFLARE_HEADERS:
-        cf_ip = request.headers.get("CF-Connecting-IP")
-        if cf_ip and cf_ip.strip():
-            return cf_ip.strip()
+        cf_ip = _parse_valid_ip(request.headers.get("CF-Connecting-IP"))
+        if cf_ip:
+            return cf_ip
 
-    real_ip = request.headers.get("X-Real-IP")
-    if real_ip and real_ip.strip():
-        return real_ip.strip()
+    real_ip = _parse_valid_ip(request.headers.get("X-Real-IP"))
+    if real_ip:
+        return real_ip
 
     forwarded = request.headers.get("X-Forwarded-For")
     if forwarded:
-        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-        for candidate in reversed(parts):
+        valid_parts = [
+            parsed
+            for part in forwarded.split(",")
+            if (parsed := _parse_valid_ip(part)) is not None
+        ]
+        for candidate in reversed(valid_parts):
             if not is_trusted_proxy(candidate):
                 return candidate
-        if parts:
-            return parts[0]
+        if valid_parts:
+            return valid_parts[0]
 
-    return direct_ip
+    return _parse_valid_ip(direct_ip) or direct_ip
