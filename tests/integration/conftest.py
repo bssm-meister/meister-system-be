@@ -7,8 +7,10 @@ tests/integration/conftest.py - Docker MySQL 8.0 실환경 통합 테스트 픽�
 
 from __future__ import annotations
 
+import contextlib
 import os
-from typing import Any, AsyncGenerator
+from collections.abc import AsyncGenerator
+from typing import Any
 
 import pytest_asyncio
 
@@ -52,8 +54,6 @@ async def mysql_conn() -> AsyncGenerator[Any, None]:
             await cur.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
         yield conn
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.rollback()
-        except Exception:
-            pass
         conn.close()

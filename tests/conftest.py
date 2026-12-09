@@ -7,30 +7,29 @@ tests/conftest.py - Part A & Frozen Core 결정론적 테스트 픽스처.
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timedelta, timezone
 import fnmatch
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
-import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any, Self
 
 import pytest
 
 os.environ.setdefault("TESTING", "1")
 os.environ.setdefault("ENVIRONMENT", "development")
 
-from core.circuit_breaker import CircuitBreaker, StrictRedisWrapper  # noqa: E402
-from core.security import hash_password_sync  # noqa: E402
+from core.circuit_breaker import CircuitBreaker, StrictRedisWrapper
+from core.security import hash_password_sync
 
 
 class InMemoryRawRedis:
     """StrictRedisWrapper 하부에서 동작하는 인메모리 + Lua 시뮬레이션 Raw Redis."""
 
     def __init__(self) -> None:
-        self._store: Dict[str, Tuple[str, Optional[float]]] = {}
-        self._sets: Dict[str, Tuple[set[str], Optional[float]]] = {}
-        self.fail_with: Optional[BaseException] = None
+        self._store: dict[str, tuple[str, float | None]] = {}
+        self._sets: dict[str, tuple[set[str], float | None]] = {}
+        self.fail_with: BaseException | None = None
 
     def _purge_if_expired(self, key: str) -> None:
         if key in self._store:
@@ -46,15 +45,15 @@ class InMemoryRawRedis:
         if self.fail_with is not None:
             raise self.fail_with
 
-    async def get(self, key: str) -> Optional[str]:
+    async def get(self, key: str) -> str | None:
         self._maybe_fail()
         self._purge_if_expired(key)
         item = self._store.get(key)
         return item[0] if item else None
 
-    async def mget(self, *keys: str) -> List[Optional[str]]:
+    async def mget(self, *keys: str) -> list[str | None]:
         self._maybe_fail()
-        out: List[Optional[str]] = []
+        out: list[str | None] = []
         for k in keys:
             self._purge_if_expired(k)
             item = self._store.get(k)
@@ -66,14 +65,14 @@ class InMemoryRawRedis:
         key: str,
         value: Any,
         nx: bool = False,
-        ex: Optional[int] = None,
-        px: Optional[int] = None,
+        ex: int | None = None,
+        px: int | None = None,
     ) -> bool:
         self._maybe_fail()
         self._purge_if_expired(key)
         if nx and key in self._store:
             return False
-        exp: Optional[float] = None
+        exp: float | None = None
         if ex is not None:
             exp = time.time() + float(ex)
         elif px is not None:
@@ -164,13 +163,13 @@ class InMemoryRawRedis:
         self._maybe_fail()
         return True
 
-    async def getdel(self, key: str) -> Optional[str]:
+    async def getdel(self, key: str) -> str | None:
         self._maybe_fail()
         self._purge_if_expired(key)
         item = self._store.pop(key, None)
         return item[0] if item else None
 
-    async def scan_iter(self, match: Optional[str] = "*", count: Optional[int] = None) -> Any:
+    async def scan_iter(self, match: str | None = "*", count: int | None = None) -> Any:
         self._maybe_fail()
         pattern = match or "*"
         for k in list(self._store.keys()):
@@ -189,10 +188,9 @@ class InMemoryRawRedis:
             refresh_key, revoked_key, used_key = keys[0], keys[1], keys[2]
             now_ts, rev_ttl, iat_arg, used_ttl = args[0], int(args[1]), args[2], int(args[3])
             revoked_raw = await self.get(revoked_key)
-            if revoked_raw is not None and iat_arg:
-                if float(iat_arg) <= float(revoked_raw):
-                    await self.delete(refresh_key)
-                    return "REVOKED"
+            if revoked_raw is not None and iat_arg and float(iat_arg) <= float(revoked_raw):
+                await self.delete(refresh_key)
+                return "REVOKED"
             if await self.get(used_key):
                 await self.setex(revoked_key, rev_ttl, now_ts)
                 await self.delete(refresh_key)
@@ -214,13 +212,12 @@ class InMemoryRawRedis:
             await self.delete(t_key)
             try:
                 data = json.loads(raw)
-            except Exception:
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return "INVALID"
             if not isinstance(data, dict):
                 return "INVALID"
             expected = str(data.get("file_path") or "").replace("\\", "/").lstrip("/")
-            if expected.startswith("uploads/"):
-                expected = expected[8:]
+            expected = expected.removeprefix("uploads/")
             if expected == req_path:
                 return raw
             return "PATH_MISMATCH"
@@ -279,12 +276,12 @@ class InMemoryDBState:
         self.reset()
 
     def reset(self) -> None:
-        now = datetime.now(timezone.utc)
-        self.academic_years: List[Dict[str, Any]] = [
+        now = datetime.now(UTC)
+        self.academic_years: list[dict[str, Any]] = [
             {"year_id": 1, "year": 2026, "is_activated": True, "status": "ACTIVE"},
             {"year_id": 2, "year": 2025, "is_activated": False, "status": "CLOSED"},
         ]
-        self.users: List[Dict[str, Any]] = [
+        self.users: list[dict[str, Any]] = [
             {
                 "uuid": "00000000-0000-0000-0000-000000000001",
                 "id": "admin01",
@@ -358,7 +355,7 @@ class InMemoryDBState:
                 "is_deleted": True,
             },
         ]
-        self.teachers: List[Dict[str, Any]] = [
+        self.teachers: list[dict[str, Any]] = [
             {
                 "teachers_id": 1,
                 "uuid": "00000000-0000-0000-0000-000000000001",
@@ -400,7 +397,7 @@ class InMemoryDBState:
                 "is_deleted": True,
             },
         ]
-        self.teacher_yearly_assignments: List[Dict[str, Any]] = [
+        self.teacher_yearly_assignments: list[dict[str, Any]] = [
             {
                 "assignment_id": 1,
                 "teacher_id": 11,
@@ -411,7 +408,7 @@ class InMemoryDBState:
                 "is_active": True,
             }
         ]
-        self.teacher_delegated_permissions: List[Dict[str, Any]] = [
+        self.teacher_delegated_permissions: list[dict[str, Any]] = [
             {
                 "delegation_id": 1,
                 "teacher_id": 11,
@@ -419,7 +416,7 @@ class InMemoryDBState:
                 "granted_by_uuid": "00000000-0000-0000-0000-000000000001",
             }
         ]
-        self.students: List[Dict[str, Any]] = [
+        self.students: list[dict[str, Any]] = [
             {
                 "student_id": 101,
                 "uuid": "33333333-3333-3333-3333-333333333333",
@@ -443,11 +440,11 @@ class InMemoryDBState:
                 "is_deleted": False,
             },
         ]
-        self.student_academic_records: List[Dict[str, Any]] = [
+        self.student_academic_records: list[dict[str, Any]] = [
             {"record_id": 1, "student_id": 101, "year_id": 1, "grade": 2, "class": 1, "number": 5, "record_status": "ACTIVE"},
             {"record_id": 2, "student_id": 102, "year_id": 1, "grade": 2, "class": 2, "number": 3, "record_status": "ACTIVE"},
         ]
-        self.invitations: List[Dict[str, Any]] = [
+        self.invitations: list[dict[str, Any]] = [
             {
                 "invitation_id": 1,
                 "code": "STU-07EA-VALID1",
@@ -471,11 +468,11 @@ class InMemoryDBState:
                 "revoked_at": None,
             },
         ]
-        self.submissions: List[Dict[str, Any]] = []
-        self.submissions_logs: List[Dict[str, Any]] = []
-        self.volunteer_plans: List[Dict[str, Any]] = []
-        self.volunteer_records: List[Dict[str, Any]] = []
-        self.merit_rules: List[Dict[str, Any]] = [
+        self.submissions: list[dict[str, Any]] = []
+        self.submissions_logs: list[dict[str, Any]] = []
+        self.volunteer_plans: list[dict[str, Any]] = []
+        self.volunteer_records: list[dict[str, Any]] = []
+        self.merit_rules: list[dict[str, Any]] = [
             {
                 "rule_id": 1,
                 "year_id": 1,
@@ -497,16 +494,16 @@ class InMemoryDBState:
                 "display_order": 2,
             },
         ]
-        self.merits: List[Dict[str, Any]] = []
-        self.merits_log: List[Dict[str, Any]] = []
-        self.notifications: List[Dict[str, Any]] = [
+        self.merits: list[dict[str, Any]] = []
+        self.merits_log: list[dict[str, Any]] = []
+        self.notifications: list[dict[str, Any]] = [
             {"notification_id": 1, "recipient_uuid": "33333333-3333-3333-3333-333333333333", "is_read": False},
             {"notification_id": 2, "recipient_uuid": "33333333-3333-3333-3333-333333333333", "is_read": True},
         ]
-        self.system_audit_logs: List[Dict[str, Any]] = []
+        self.system_audit_logs: list[dict[str, Any]] = []
         self.fail_on_academic_record_insert: bool = False
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(
             {
                 "users": self.users,
@@ -521,25 +518,25 @@ class InMemoryDBState:
             }
         )
 
-    def restore(self, snap: Dict[str, Any]) -> None:
+    def restore(self, snap: dict[str, Any]) -> None:
         for k, v in snap.items():
             setattr(self, k, v)
 
 
 class FakeCursor:
-    def __init__(self, conn: "FakeConn") -> None:
+    def __init__(self, conn: FakeConn) -> None:
         self.conn = conn
-        self._results: List[Dict[str, Any]] = []
+        self._results: list[dict[str, Any]] = []
         self.rowcount: int = 0
         self.lastrowid: int = 0
 
-    async def __aenter__(self) -> "FakeCursor":
+    async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         return None
 
-    async def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         db = self.conn.state
         norm = " ".join(sql.split())
         norm_upper = norm.upper()
@@ -562,7 +559,7 @@ class FakeCursor:
                     "target_name": params[7],
                     "ip_address": params[8],
                     "details": params[9],
-                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "created_at": datetime.now(UTC).isoformat(),
                 }
             )
             self.rowcount = 1
@@ -622,7 +619,7 @@ class FakeCursor:
             u_uuid = params[0]
             for u in db.users:
                 if u["uuid"] == u_uuid:
-                    u["last_login_at"] = datetime.now(timezone.utc)
+                    u["last_login_at"] = datetime.now(UTC)
                     self.rowcount = 1
             return
 
@@ -643,7 +640,7 @@ class FakeCursor:
                 if u["uuid"] == u_uuid and not u["is_deleted"] and (extra_email is None or (u.get("email") or "").lower() == extra_email):
                     u["password"] = pw_hash
                     u["must_change_password"] = False
-                    u["password_changed_at"] = datetime.now(timezone.utc)
+                    u["password_changed_at"] = datetime.now(UTC)
                     self.rowcount = 1
             return
 
@@ -652,7 +649,7 @@ class FakeCursor:
             for u in db.users:
                 if u["uuid"] == u_uuid and not u["is_deleted"]:
                     u["password"] = pw_hash
-                    u["password_changed_at"] = datetime.now(timezone.utc)
+                    u["password_changed_at"] = datetime.now(UTC)
                     self.rowcount = 1
             return
 
@@ -683,7 +680,7 @@ class FakeCursor:
         # invitations & register
         if "FROM INVITATIONS WHERE CODE = %S" in norm_upper:
             code = params[0]
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             out = []
             for inv in db.invitations:
                 if inv["code"] == code:
@@ -1101,7 +1098,7 @@ class FakeCursor:
 
         # purge counts / expired students / deletes
         if "SELECT STUDENT_ID, UUID FROM STUDENTS WHERE RETENTION_UNTIL IS NOT NULL" in norm_upper:
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            today_str = datetime.now(UTC).strftime("%Y-%m-%d")
             self._results = [
                 {"student_id": s["student_id"], "uuid": s["uuid"]}
                 for s in db.students
@@ -1109,7 +1106,7 @@ class FakeCursor:
             ]
             return
         if "RETENTION_UNTIL IS NOT NULL" in norm_upper:
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            today_str = datetime.now(UTC).strftime("%Y-%m-%d")
             cnt = sum(
                 1 for s in db.students
                 if s.get("retention_until") and str(s["retention_until"])[:10] < today_str
@@ -1188,10 +1185,10 @@ class FakeCursor:
 
         raise NotImplementedError(f"Unhandled SQL in FakeCursor: {norm}")
 
-    async def fetchone(self) -> Optional[Dict[str, Any]]:
+    async def fetchone(self) -> dict[str, Any] | None:
         return self._results[0] if self._results else None
 
-    async def fetchall(self) -> List[Dict[str, Any]]:
+    async def fetchall(self) -> list[dict[str, Any]]:
         return list(self._results)
 
 
@@ -1199,7 +1196,7 @@ class FakeConn:
     def __init__(self, state: InMemoryDBState) -> None:
         self.state = state
         self._autocommit = True
-        self._snapshot: Optional[Dict[str, Any]] = None
+        self._snapshot: dict[str, Any] | None = None
 
     def cursor(self, *_args: Any, **_kwargs: Any) -> FakeCursor:
         return FakeCursor(self)

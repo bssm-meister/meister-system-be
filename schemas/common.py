@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Generic, Optional, TypeVar, Union
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
-
-T = TypeVar("T")
 
 KST = timezone(timedelta(hours=9))
 
@@ -42,7 +40,7 @@ class PageMetadata(BaseModel):
     server_time: str = Field(default_factory=now_kst_iso, description="서버 현재 시각 (KST ISO-8601)")
 
 
-class SrFormat(BaseModel, Generic[T]):
+class SrFormat[T](BaseModel):
     """
     Meister V2 표준 응답 봉투.
     표준 5필드(status, code, message, data, metadata)와
@@ -53,25 +51,25 @@ class SrFormat(BaseModel, Generic[T]):
     status: int = Field(default=200, description="HTTP 상태 코드")
     code: str = Field(default="SUCCESS", description="비즈니스 결과/에러 코드")
     message: str = Field(default="요청이 성공적으로 처리되었습니다.", description="응답 메시지")
-    data: Optional[T] = Field(default=None, description="응답 데이터 페이로드")
-    metadata: Optional[Union[PageMetadata, Dict[str, Any]]] = Field(
+    data: T | None = Field(default=None, description="응답 데이터 페이로드")
+    metadata: PageMetadata | dict[str, Any] | None = Field(
         default=None, description="페이징 또는 부가 메타데이터"
     )
 
     # 레거시 3필드 동시 직렬화
     status_code: int = Field(default=200, description="HTTP 상태 코드 (레거시 호환)")
     success: bool = Field(default=True, description="성공 여부")
-    error: Optional[ErrorDetail] = Field(default=None, description="실패 시 에러 객체")
+    error: ErrorDetail | None = Field(default=None, description="실패 시 에러 객체")
 
     @classmethod
     def ok(
         cls,
-        data: Optional[T] = None,
+        data: T | None = None,
         message: str = "요청이 성공적으로 처리되었습니다.",
         status_code: int = 200,
-        metadata: Optional[Union[PageMetadata, Dict[str, Any]]] = None,
+        metadata: PageMetadata | dict[str, Any] | None = None,
         code: str = "SUCCESS",
-    ) -> "SrFormat[T]":
+    ) -> SrFormat[T]:
         """표준 성공 응답 봉투를 생성합니다."""
         return cls(
             status=status_code,
@@ -90,9 +88,9 @@ class SrFormat(BaseModel, Generic[T]):
         code: Any,
         message: str,
         status_code: int = 400,
-        data: Optional[Any] = None,
-        metadata: Optional[Union[PageMetadata, Dict[str, Any]]] = None,
-    ) -> "SrFormat[None]":
+        data: Any | None = None,
+        metadata: PageMetadata | dict[str, Any] | None = None,
+    ) -> SrFormat[None]:
         """표준 실패 응답 봉투를 생성합니다."""
         code_str = str(code.value) if hasattr(code, "value") else str(code)
         return cls(

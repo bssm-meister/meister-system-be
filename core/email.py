@@ -4,12 +4,11 @@ core/email.py - 비동기 이메일/OTP 발송기 (SMTP / Brevo / Console 안전
 
 from __future__ import annotations
 
-from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
 import html as html_module
 import logging
 import re
-from typing import Optional
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 import aiosmtplib
 import httpx
@@ -59,7 +58,7 @@ def _create_otp_html(otp_code: str, user_name: str = "사용자") -> str:
 </html>"""
 
 
-async def _send_via_smtp(to_email: str, subject: str, html_content: str, text_content: Optional[str] = None) -> None:
+async def _send_via_smtp(to_email: str, subject: str, html_content: str, text_content: str | None = None) -> None:
     cfg = get_settings()
     if not cfg.SMTP_USER or not cfg.SMTP_PASSWORD:
         raise RuntimeError("SMTP 설정(SMTP_USER/SMTP_PASSWORD)이 누락되었습니다.")
@@ -138,7 +137,7 @@ async def send_email(
     to_email: str,
     subject: str,
     html_content: str,
-    text_content: Optional[str] = None,
+    text_content: str | None = None,
 ) -> None:
     """설정된 공급자(console/smtp/brevo)를 통해 비동기로 이메일을 발송합니다."""
     if not validate_email_format(to_email):

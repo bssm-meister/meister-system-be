@@ -52,3 +52,15 @@ markers = [
 [tool.ruff]
 target-version = "py312"
 line-length = 120
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Body",
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Header",
+    "fastapi.Path",
+    "fastapi.Query",
+    "core.authorization.require_roles",
+]

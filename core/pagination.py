@@ -4,7 +4,8 @@ core/pagination.py - 표준 페이지네이션 및 화이트리스트 기반 ORD
 
 from __future__ import annotations
 
-from typing import Literal, Mapping, Optional
+from collections.abc import Mapping
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -17,7 +18,7 @@ class PaginationParams(BaseModel):
 
     page: int = Field(default=1, ge=1, le=10000, description="페이지 번호 (1~10000)")
     size: int = Field(default=20, ge=1, le=100, description="페이지 크기 (1~100)")
-    sort_by: Optional[str] = Field(default=None, description="정렬 기준 필드명")
+    sort_by: str | None = Field(default=None, description="정렬 기준 필드명")
     sort_direction: Literal["asc", "desc"] = Field(default="desc", description="정렬 방향")
 
     @property
@@ -26,8 +27,8 @@ class PaginationParams(BaseModel):
 
 
 def validate_sort_order(
-    sort_by: Optional[str],
-    sort_direction: Optional[str],
+    sort_by: str | None,
+    sort_direction: str | None,
     allowed_columns: Mapping[str, str],
     default_column: str,
 ) -> str:

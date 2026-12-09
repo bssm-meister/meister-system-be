@@ -6,8 +6,6 @@ Redis Lua 4종 원자적 스크립트 및 신뢰 프록시 기반 클라이언�
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
-from enum import StrEnum
 import hashlib
 import hmac
 import ipaddress
@@ -16,12 +14,14 @@ import os
 import re
 import secrets
 import time
-from typing import Any, Dict, Optional
 import uuid
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
 
 import bcrypt
-from fastapi import Request
 import jwt
+from fastapi import Request
 
 from core.config import _ALLOWED_JWT_ALGORITHMS, get_settings
 from core.exceptions import AppException, ErrorCode
@@ -41,7 +41,7 @@ class TokenPurpose(StrEnum):
     REGISTER = "register"
 
 
-_PURPOSE_DEFAULT_TTL: Dict[TokenPurpose, timedelta] = {
+_PURPOSE_DEFAULT_TTL: dict[TokenPurpose, timedelta] = {
     TokenPurpose.ACCESS: timedelta(minutes=240),
     TokenPurpose.REFRESH: timedelta(days=14),
     TokenPurpose.RESET_PASSWORD: timedelta(minutes=10),
@@ -103,7 +103,7 @@ async def hash_password(password: str) -> str:
     return await asyncio.to_thread(hash_password_sync, password)
 
 
-def verify_password_sync(plain_password: str, hashed_password: Optional[str]) -> bool:
+def verify_password_sync(plain_password: str, hashed_password: str | None) -> bool:
     """bcrypt 상수시간 비밀번호 검증 (비유효/누락 해시에도 DUMMY_HASH로 동일 연산 수행)."""
     if not plain_password:
         bcrypt.checkpw(b"empty-password-guard", DUMMY_HASH.encode("utf-8"))
@@ -125,7 +125,7 @@ def verify_password_sync(plain_password: str, hashed_password: Optional[str]) ->
         return False
 
 
-async def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
+async def verify_password(plain_password: str, hashed_password: str | None) -> bool:
     """이벤트 루프 블로킹 없이 비동기로 비밀번호를 검증합니다."""
     return await asyncio.to_thread(verify_password_sync, plain_password, hashed_password)
 
@@ -153,17 +153,17 @@ def _current_timestamp_float() -> float:
 def create_access_token(
     subject_uuid: str,
     *,
-    login_id: Optional[str] = None,
-    role: Optional[str] = None,
-    jti: Optional[str] = None,
-    expires_delta: Optional[timedelta] = None,
-    extra_claims: Optional[Dict[str, Any]] = None,
+    login_id: str | None = None,
+    role: str | None = None,
+    jti: str | None = None,
+    expires_delta: timedelta | None = None,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """Access Token (HS256, purpose='access', 기본 240분)을 발급합니다."""
     cfg = get_settings()
     now_ts = _current_timestamp_float()
     ttl = expires_delta or timedelta(minutes=cfg.ACCESS_TOKEN_EXPIRE_MINUTES)
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "sub": subject_uuid,
         "jti": jti or str(uuid.uuid4()),
         "purpose": TokenPurpose.ACCESS.value,
@@ -184,14 +184,14 @@ def create_access_token(
 def create_refresh_token(
     subject_uuid: str,
     *,
-    jti: Optional[str] = None,
-    expires_delta: Optional[timedelta] = None,
+    jti: str | None = None,
+    expires_delta: timedelta | None = None,
 ) -> str:
     """Refresh Token (HS256, purpose='refresh', 기본 14일)을 발급합니다."""
     cfg = get_settings()
     now_ts = _current_timestamp_float()
     ttl = expires_delta or timedelta(days=cfg.REFRESH_TOKEN_EXPIRE_DAYS)
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "sub": subject_uuid,
         "jti": jti or str(uuid.uuid4()),
         "purpose": TokenPurpose.REFRESH.value,
@@ -205,9 +205,9 @@ def create_purpose_token(
     subject_uuid: str,
     purpose: TokenPurpose | str,
     *,
-    jti: Optional[str] = None,
-    expires_delta: Optional[timedelta] = None,
-    extra_claims: Optional[Dict[str, Any]] = None,
+    jti: str | None = None,
+    expires_delta: timedelta | None = None,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """단기 목적성 토큰(reset_password, email_change, register — 기본 10분)을 발급합니다."""
     cfg = get_settings()
@@ -217,7 +217,7 @@ def create_purpose_token(
 
     now_ts = _current_timestamp_float()
     ttl = expires_delta or timedelta(minutes=cfg.PURPOSE_TOKEN_EXPIRE_MINUTES)
-    payload: Dict[str, Any] = {
+    payload: dict[str, Any] = {
         "sub": subject_uuid,
         "jti": jti or str(uuid.uuid4()),
         "purpose": resolved_purpose.value,
@@ -231,7 +231,7 @@ def create_purpose_token(
     return jwt.encode(payload, cfg.JWT_SECRET_KEY, algorithm=cfg.JWT_ALGORITHM)
 
 
-def decode_token(token: str, expected_purpose: TokenPurpose | str) -> Dict[str, Any]:
+def decode_token(token: str, expected_purpose: TokenPurpose | str) -> dict[str, Any]:
     """
     HS256 알고리즘 고정 및 필수 클레임(sub, jti, purpose, iat, exp) · purpose 핀닝을 검증합니다.
     실패 시 `401 UNAUTHORIZED`를 발생시킵니다.
@@ -359,7 +359,7 @@ async def store_refresh_token(
     redis: Any,
     user_uuid: str,
     jti: str,
-    ttl_seconds: Optional[int] = None,
+    ttl_seconds: int | None = None,
 ) -> None:
     """신규 Refresh Token JTI를 Redis에 저장하고 사용자별 JTI Set(`user_refresh_jtis:{uuid}`)에 O(1) 등록합니다."""
     cfg = get_settings()
@@ -393,9 +393,9 @@ async def consume_refresh_token_rtr(
     user_uuid: str,
     jti: str,
     *,
-    token_iat: Optional[float | int] = None,
-    revocation_ttl_seconds: Optional[int] = None,
-    used_marker_ttl_seconds: Optional[int] = None,
+    token_iat: float | None = None,
+    revocation_ttl_seconds: int | None = None,
+    used_marker_ttl_seconds: int | None = None,
 ) -> None:
     """
     Refresh Token Rotation(RTR) 원자적 소비:
@@ -436,8 +436,7 @@ async def consume_refresh_token_rtr(
 
 def _normalize_rel_file_path(file_path: str) -> str:
     clean = file_path.strip().replace("\\", "/").lstrip("/")
-    if clean.startswith("uploads/"):
-        clean = clean[8:]
+    clean = clean.removeprefix("uploads/")
     return os.path.normpath(clean).replace("\\", "/")
 
 
@@ -456,7 +455,7 @@ async def create_download_ticket(
             "uuid": user_uuid,
             "role": str(role),
             "file_path": normalized_path,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(UTC).isoformat(),
         },
         ensure_ascii=False,
     )
@@ -468,7 +467,7 @@ async def consume_download_ticket(
     redis: Any,
     ticket_id: str,
     requested_file_path: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     60초 1회용 다운로드 티켓을 원자적 Lua(GET+DEL)로 소비합니다.
     경로 불일치·파싱 실패 시에도 티켓을 즉시 삭제하고 `401 INVALID_DOWNLOAD_TICKET`을 발생시킵니다.
@@ -552,7 +551,7 @@ async def verify_and_track_otp_attempt(
     raise AppException(ErrorCode.INVALID_OTP_CODE)
 
 
-async def consume_one_time_key(redis: Any, key: str) -> Optional[str]:
+async def consume_one_time_key(redis: Any, key: str) -> str | None:
     """Redis에서 일회용 키를 Lua 스크립트로 원자적으로 조회 및 삭제합니다."""
     raw = await redis.eval(_LUA_CONSUME_ONCE, 1, key)
     if raw is None:
@@ -569,8 +568,8 @@ async def blacklist_token(redis: Any, jti: str, ttl_seconds: int) -> None:
 async def revoke_all_user_tokens(
     redis: Any,
     user_uuid: str,
-    current_jti: Optional[str] = None,
-    exempt_jti: Optional[str] = None,
+    current_jti: str | None = None,
+    exempt_jti: str | None = None,
 ) -> None:
     """사용자의 기존 발급 토큰(Access + Refresh)을 O(K) 복잡도로 전역 무효화(`user_token_revoked_at:{uuid}`)합니다."""
     cfg = get_settings()
@@ -618,7 +617,7 @@ _CLOUDFLARE_NETWORKS = (
 )
 
 
-def _is_cloudflare_ip(ip_str: Optional[str]) -> bool:
+def _is_cloudflare_ip(ip_str: str | None) -> bool:
     if not ip_str:
         return False
     try:
@@ -628,7 +627,7 @@ def _is_cloudflare_ip(ip_str: Optional[str]) -> bool:
     return any(ip_obj in net for net in _CLOUDFLARE_NETWORKS)
 
 
-def is_trusted_proxy(ip_str: Optional[str]) -> bool:
+def is_trusted_proxy(ip_str: str | None) -> bool:
     """직접 연결 IP가 설정된 TRUSTED_PROXIES 목록/대역에 속하는지 엄격히 판별합니다."""
     if not ip_str:
         return False
@@ -657,7 +656,7 @@ def is_trusted_proxy(ip_str: Optional[str]) -> bool:
     return False
 
 
-def _parse_valid_ip(raw_ip: Optional[str]) -> Optional[str]:
+def _parse_valid_ip(raw_ip: str | None) -> str | None:
     """후보 IP 문자열을 `ipaddress.ip_address()`로 엄격 검증하고 정규화된 문자열을 반환합니다."""
     if not raw_ip:
         return None
@@ -670,7 +669,7 @@ def _parse_valid_ip(raw_ip: Optional[str]) -> Optional[str]:
         return None
 
 
-def get_client_ip(request: Optional[Request]) -> str:
+def get_client_ip(request: Request | None) -> str:
     """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 우측->좌측 XFF 파싱 및 CF 대역 검증을 강제합니다."""
     if request is None or request.client is None or not request.client.host:
         return "unknown"
@@ -681,7 +680,7 @@ def get_client_ip(request: Optional[Request]) -> str:
 
     forwarded = request.headers.get("X-Forwarded-For")
     valid_xff: list[str] = []
-    xff_client_ip: Optional[str] = None
+    xff_client_ip: str | None = None
     if forwarded:
         valid_xff = [
             parsed

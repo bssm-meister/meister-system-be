@@ -5,10 +5,11 @@ routers/system.py - Part A 관리자 운영, 코드북, 감사 로그, 스토리
 
 from __future__ import annotations
 
+import contextlib
 import secrets
 import string
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
@@ -30,7 +31,7 @@ from schemas.common import SrFormat
 
 system_router = APIRouter(tags=["Part A - Platform & Auth"])
 
-_AUDIT_SORT_MAP: Dict[tuple[str, str], str] = {
+_AUDIT_SORT_MAP: dict[tuple[str, str], str] = {
     ("created_at", "desc"): "created_at DESC, log_id DESC",
     ("created_at", "asc"): "created_at ASC, log_id ASC",
     ("log_id", "desc"): "log_id DESC",
@@ -40,7 +41,7 @@ _AUDIT_SORT_MAP: Dict[tuple[str, str], str] = {
 }
 
 
-def _cursor_kwargs() -> Dict[str, Any]:
+def _cursor_kwargs() -> dict[str, Any]:
     return {"cursor": DictCursor} if DictCursor is not None else {}
 
 
@@ -68,7 +69,7 @@ async def admin_reset_password(
     actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-12] 관리자 비밀번호 강제 초기화 (must_change_password=TRUE, 전역 세션 무효화)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rl:admin_reset_pw:{actor.uuid}", limit=20, window_seconds=60)
@@ -115,10 +116,8 @@ async def admin_reset_password(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return SrFormat.ok(
         data={
@@ -133,18 +132,18 @@ async def admin_reset_password(
 
 @system_router.get("/admin/audit-logs")
 async def list_audit_logs(
-    action_type: Optional[str] = Query(default=None, description="행위 구분 필터"),
-    actor_role: Optional[str] = Query(default=None, description="행위자 역할 (student|teacher|admin)"),
-    keyword: Optional[str] = Query(default=None, description="행위자 ID/이름 검색어"),
-    start_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="시작일"),
-    end_date: Optional[str] = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="종료일"),
+    action_type: str | None = Query(default=None, description="행위 구분 필터"),
+    actor_role: str | None = Query(default=None, description="행위자 역할 (student|teacher|admin)"),
+    keyword: str | None = Query(default=None, description="행위자 ID/이름 검색어"),
+    start_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="시작일"),
+    end_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="종료일"),
     sort_by: str = Query(default="created_at", description="정렬 필드"),
     sort_direction: str = Query(default="desc", description="정렬 방향 (asc|desc)"),
     page: int = Query(default=1, ge=1, le=10000, description="페이지 번호 (1~10000)"),
     size: int = Query(default=20, ge=1, le=100, description="페이지 크기"),
     _actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUDIT-01] 통합 감사 로그 목록 페이징 조회 (관리자 전용, SARGable 범위 조건)."""
     sort_key = sort_by.strip()
     sort_dir = sort_direction.strip().lower()
@@ -152,8 +151,8 @@ async def list_audit_logs(
     if order_sql is None:
         raise AppException(ErrorCode.VALIDATION_ERROR, "지원하지 않는 감사 로그 정렬 기준입니다.")
 
-    clauses: List[str] = []
-    params: List[Any] = []
+    clauses: list[str] = []
+    params: list[Any] = []
 
     if action_type and action_type.strip():
         clauses.append("action_type = %s")
@@ -208,7 +207,7 @@ async def list_audit_logs(
 async def get_codebook(
     _actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[SYS-02] 프론트엔드 드롭다운용 전역 코드북 조회 (부서/교과 폐지 반영)."""
     async with conn.cursor(**_cursor_kwargs()) as cur:
         await cur.execute("SELECT year FROM academic_years ORDER BY year DESC")
@@ -224,7 +223,7 @@ async def get_codebook(
         )
         rule_rows = await cur.fetchall() or []
 
-    years: List[int] = [int(r["year"]) for r in year_rows if r.get("year") is not None]
+    years: list[int] = [int(r["year"]) for r in year_rows if r.get("year") is not None]
     merit_rules = [
         {
             "code": r["rule_code"],
@@ -257,7 +256,7 @@ async def run_storage_gc(
     request: Request,
     actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[STOR-GC] DB 미참조 1시간 경과 스토리지 고아 파일 정리 (관리자 전용)."""
     effective_age = (
         req.grace_period_hours * 3600
@@ -286,8 +285,8 @@ async def run_storage_gc(
 async def _purge_expired_student_in_tx(
     cur: Any,
     sid: int,
-    suuid: Optional[str],
-    files_to_unlink: List[str],
+    suuid: str | None,
+    files_to_unlink: list[str],
 ) -> None:
     """트랜잭션 내부에서 보존 기한 만료 학생의 모든 하위 데이터 및 PII를 완전 파기합니다."""
     for stu_fp_sql in (
@@ -365,9 +364,9 @@ async def purge_soft_deleted_records(
     actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[SYS-PURGE] 보관 기한 만료 소프트 삭제 레코드 및 만료 학생 PII 영구 파기 (관리자 전용)."""
-    results: Dict[str, int] = {
+    results: dict[str, int] = {
         "expired_students": 0,
         "deleted_submissions": 0,
         "deleted_volunteer_plans": 0,
@@ -375,8 +374,8 @@ async def purge_soft_deleted_records(
         "deleted_merits": 0,
         "deleted_files": 0,
     }
-    files_to_unlink: List[str] = []
-    purged_uuids: List[str] = []
+    files_to_unlink: list[str] = []
+    purged_uuids: list[str] = []
 
     include_soft = req.target in ("all", "soft_deleted")
     include_expired = req.target in ("all", "expired_students")
@@ -512,10 +511,8 @@ async def purge_soft_deleted_records(
             await conn.rollback()
             raise
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 await conn.autocommit(True)
-            except Exception:
-                pass
 
         for suuid in purged_uuids:
             await revoke_all_user_tokens(redis, suuid)
@@ -543,10 +540,10 @@ async def purge_expired_graduates(
     actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[DATA-03] 보존 기한 만료 졸업생/전출생 PII 전용 파기 엔드포인트 (개인정보보호법 제21조)."""
-    files_to_unlink: List[str] = []
-    purged_uuids: List[str] = []
+    files_to_unlink: list[str] = []
+    purged_uuids: list[str] = []
     purged_count = 0
     deleted_files = 0
 
@@ -585,10 +582,8 @@ async def purge_expired_graduates(
             await conn.rollback()
             raise
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 await conn.autocommit(True)
-            except Exception:
-                pass
 
         for suuid in purged_uuids:
             await revoke_all_user_tokens(redis, suuid)
@@ -613,7 +608,7 @@ async def purge_expired_graduates(
 async def issue_sse_stream_ticket(
     actor: Actor = Depends(get_current_user),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[SEC-11e] SSE 연결용 60초 1회용 스트림 티켓 발급 (URL 장기 JWT 노출 차단 + 단일 로그아웃 JTI 연동)."""
     await check_rate_limit(redis, f"rl:sse_ticket:{actor.uuid}", limit=30, window_seconds=60)
     ticket = secrets.token_urlsafe(32)
@@ -628,7 +623,7 @@ async def issue_sse_stream_ticket(
 async def get_unread_notification_count(
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[NOTIF-COUNT] 현재 사용자의 읽지 않은 알림 개수를 조회합니다."""
     async with conn.cursor(**_cursor_kwargs()) as cur:
         await cur.execute(

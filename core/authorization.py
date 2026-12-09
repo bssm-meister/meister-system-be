@@ -11,7 +11,8 @@ core/authorization.py - Meister V2 실시간 RBAC, Bug 8 학급 격리 및 Part 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from collections.abc import Callable
+from typing import Any
 
 from fastapi import Depends, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -41,7 +42,7 @@ MUST_CHANGE_ALLOWED_ENDPOINTS = frozenset(
     }
 )
 
-_ROLE_STR_MAP: Dict[Any, str] = {
+_ROLE_STR_MAP: dict[Any, str] = {
     0: "student",
     "0": "student",
     "student": "student",
@@ -53,7 +54,7 @@ _ROLE_STR_MAP: Dict[Any, str] = {
     "admin": "admin",
 }
 
-_ROLE_CODE_MAP: Dict[str, int] = {
+_ROLE_CODE_MAP: dict[str, int] = {
     "student": 0,
     "teacher": 1,
     "admin": 2,
@@ -83,7 +84,7 @@ class Actor(BaseModel):
     uuid: str
     id: str
     name: str
-    email: Optional[str] = None
+    email: str | None = None
     role: str
     role_code: int
     must_change_password: bool = False
@@ -93,27 +94,27 @@ class Actor(BaseModel):
     token: str = ""
 
     # Student attributes
-    student_id: Optional[int] = None
-    student_uid: Optional[str] = None
-    admission_year: Optional[int] = None
-    enrollment_status: Optional[str] = None
+    student_id: int | None = None
+    student_uid: str | None = None
+    admission_year: int | None = None
+    enrollment_status: str | None = None
 
     # Teacher attributes
-    teachers_id: Optional[int] = None
-    position: Optional[str] = None
-    delegated_permissions: Tuple[str, ...] = Field(default_factory=tuple)
+    teachers_id: int | None = None
+    position: str | None = None
+    delegated_permissions: tuple[str, ...] = Field(default_factory=tuple)
 
     # Shared academic / homeroom class attributes
-    grade: Optional[int] = None
-    class_no: Optional[int] = None
-    number: Optional[int] = None
-    year_id: Optional[int] = None
+    grade: int | None = None
+    class_no: int | None = None
+    number: int | None = None
+    year_id: int | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         return getattr(self, key, default)
 
 
-def _cursor_kwargs() -> Dict[str, Any]:
+def _cursor_kwargs() -> dict[str, Any]:
     return {"cursor": DictCursor} if DictCursor is not None else {}
 
 
@@ -144,7 +145,7 @@ async def _load_actor_from_db(
         role_code = _ROLE_CODE_MAP[role_str]
         must_change = bool(u_row["must_change_password"])
 
-        actor_data: Dict[str, Any] = {
+        actor_data: dict[str, Any] = {
             "uuid": u_row["uuid"],
             "id": u_row["id"],
             "name": u_row["id"],
@@ -252,7 +253,7 @@ async def _load_actor_from_db(
     return Actor(**actor_data)
 
 
-def _is_must_change_allowed_request(request: Optional[Request]) -> bool:
+def _is_must_change_allowed_request(request: Request | None) -> bool:
     if request is None:
         return False
     method = request.method.upper()
@@ -265,7 +266,7 @@ async def authenticate_bearer_token(
     token: str,
     conn: Any,
     redis: StrictRedisWrapper,
-    request: Optional[Request] = None,
+    request: Request | None = None,
     allow_must_change: bool = False,
 ) -> Actor:
     """JWT 검증 + Redis 블랙리스트/전역 폐기 + MySQL 실시간 Actor 재조회를 수행합니다."""
@@ -299,7 +300,7 @@ async def authenticate_bearer_token(
 
 async def get_current_user(
     request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(http_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(http_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Actor:
@@ -317,7 +318,7 @@ async def get_current_user(
 
 async def get_current_user_allow_must_change(
     request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(http_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(http_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Actor:
@@ -335,9 +336,9 @@ async def get_current_user_allow_must_change(
 
 async def get_current_user_with_query_token(
     request: Request,
-    ticket: Optional[str] = Query(default=None, description="SSE 전용 60초 1회용 스트림 티켓 (권장)"),
-    token: Optional[str] = Query(default=None, description="SSE 액세스 토큰 (비프로덕션 하위 호환)"),
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(http_bearer),
+    ticket: str | None = Query(default=None, description="SSE 전용 60초 1회용 스트림 티켓 (권장)"),
+    token: str | None = Query(default=None, description="SSE 액세스 토큰 (비프로덕션 하위 호환)"),
+    credentials: HTTPAuthorizationCredentials | None = Depends(http_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> Actor:
@@ -362,7 +363,7 @@ async def get_current_user_with_query_token(
         if not consumed_raw:
             raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 만료된 SSE 티켓입니다.")
 
-        ticket_issued_at: Optional[float] = None
+        ticket_issued_at: float | None = None
         ticket_jti: str = ""
         consumed_uuid: str = ""
         if consumed_raw.startswith("{"):
@@ -440,7 +441,7 @@ async def get_current_user_with_query_token(
     raise AppException(ErrorCode.UNAUTHORIZED, "인증 토큰 또는 SSE 티켓이 누락되었습니다.")
 
 
-def require_roles(*roles: Union[str, int]) -> Callable[..., Actor]:
+def require_roles(*roles: str | int) -> Callable[..., Actor]:
     """허용된 역할 집합 중 하나를 보유한 인증 사용자만 통과시키는 의존성 팩토리."""
     allowed = frozenset(normalize_role(r) for r in roles)
 
@@ -477,10 +478,10 @@ async def _log_class_scope_violation(
     actor: Actor,
     *,
     target_type: str,
-    target_id: Optional[Union[int, str]] = None,
-    target_name: Optional[str] = None,
-    request: Optional[Request] = None,
-    details: Optional[Dict[str, Any]] = None,
+    target_id: int | str | None = None,
+    target_name: str | None = None,
+    request: Request | None = None,
+    details: dict[str, Any] | None = None,
 ) -> None:
     payload = {
         "assigned_grade": actor.grade,
@@ -507,11 +508,11 @@ async def resolve_teacher_scope(
     actor: Actor,
     conn: Any,
     *,
-    requested_grade: Optional[int] = None,
-    requested_class: Optional[int] = None,
-    requested_all: Optional[bool] = None,
-    request: Optional[Request] = None,
-) -> Dict[str, Any]:
+    requested_grade: int | None = None,
+    requested_class: int | None = None,
+    requested_all: bool | None = None,
+    request: Request | None = None,
+) -> dict[str, Any]:
     """
     Bug 8 학급 격리 검증기:
     - `admin`: 전 학급 허용
@@ -573,12 +574,12 @@ async def resolve_teacher_scope(
 
 async def get_current_teacher_scope(
     request: Request,
-    grade: Optional[int] = Query(default=None),
-    class_no: Optional[int] = Query(default=None),
-    all: Optional[bool] = Query(default=None),
+    grade: int | None = Query(default=None),
+    class_no: int | None = Query(default=None),
+    all: bool | None = Query(default=None),
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """FastAPI 의존성용 학급 격리 스코프 검증기."""
     return await resolve_teacher_scope(
         actor,
@@ -590,7 +591,7 @@ async def get_current_teacher_scope(
     )
 
 
-async def resolve_student_id(conn: Any, identifier: Any) -> Optional[int]:
+async def resolve_student_id(conn: Any, identifier: Any) -> int | None:
     """정수 PK, 로그인 ID, UUID 또는 이메일로부터 `students.student_id`를 조회합니다."""
     if identifier is None:
         return None
@@ -653,9 +654,9 @@ async def resolve_student_id(conn: Any, identifier: Any) -> Optional[int]:
 async def get_student_academic_record(
     student_id: int,
     conn: Any,
-    year: Optional[int] = None,
-    year_id: Optional[int] = None,
-) -> Optional[Dict[str, Any]]:
+    year: int | None = None,
+    year_id: int | None = None,
+) -> dict[str, Any] | None:
     """학생의 특정 학년도(또는 활성/최신 학년도) 학적(학년·반·번호)을 조회합니다."""
     async with conn.cursor(**_cursor_kwargs()) as cur:
         if year_id is not None:
@@ -700,12 +701,12 @@ async def get_student_academic_record(
 
 async def authorize_student_access(
     actor: Actor,
-    student_id: Union[int, str],
+    student_id: int | str,
     conn: Any,
-    year: Optional[int] = None,
-    year_id: Optional[int] = None,
+    year: int | None = None,
+    year_id: int | None = None,
     action: str = "read",
-    request: Optional[Request] = None,
+    request: Request | None = None,
 ) -> int:
     """
     학생 스코프 IDOR/BOLA 및 Bug 8 학급 격리 통합 검증.
@@ -789,7 +790,7 @@ async def authorize_student_access(
     raise AppException(ErrorCode.FORBIDDEN)
 
 
-async def _fetch_submission_with_student(conn: Any, submission_id: int) -> Dict[str, Any]:
+async def _fetch_submission_with_student(conn: Any, submission_id: int) -> dict[str, Any]:
     async with conn.cursor(**_cursor_kwargs()) as cur:
         await cur.execute(
             """
@@ -814,9 +815,9 @@ async def get_teacher_yearly_assignment(
     teacher_id: int,
     conn: Any,
     *,
-    year_id: Optional[int] = None,
-    year: Optional[int] = None,
-) -> Optional[Dict[str, Any]]:
+    year_id: int | None = None,
+    year: int | None = None,
+) -> dict[str, Any] | None:
     """특정 학년도(또는 활성 학년도)의 활성 교사 보직/담임 배정(`is_active = TRUE`)을 조회합니다."""
     async with conn.cursor(**_cursor_kwargs()) as cur:
         if year_id is not None:
@@ -862,9 +863,9 @@ async def _is_homeroom_of_student(
     student_id: int,
     conn: Any,
     *,
-    year_id: Optional[int] = None,
-    year: Optional[int] = None,
-) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    year_id: int | None = None,
+    year: int | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
     rec = await get_student_academic_record(student_id, conn, year=year, year_id=year_id)
     if not rec:
         return False, None
@@ -899,8 +900,8 @@ async def authorize_submission_review(
     actor: Actor,
     submission_id: int,
     conn: Any,
-    request: Optional[Request] = None,
-) -> Dict[str, Any]:
+    request: Request | None = None,
+) -> dict[str, Any]:
     """
     `SUB-06` 승인 / `SUB-07` 반려 전용 인가:
     오직 해당 학생 학급의 `정담임`/`부담임` 교사만 허용합니다.
@@ -973,8 +974,8 @@ async def authorize_submission_access(
     submission_id: int,
     conn: Any,
     action: str = "read",
-    request: Optional[Request] = None,
-) -> Dict[str, Any]:
+    request: Request | None = None,
+) -> dict[str, Any]:
     """
     제출물(`submissions`) 행 단위 통합 인가 (`SUB-03/04/05/06/07/08/09/10/17`).
     """
@@ -1140,7 +1141,7 @@ def authorize_point_grant(actor: Actor) -> None:
 
 async def authorize_point_mutation(
     actor: Actor,
-    point_row: Dict[str, Any],
+    point_row: dict[str, Any],
     conn: Any,
     action: str = "modify",
 ) -> None:
@@ -1187,7 +1188,7 @@ async def authorize_file_ownership(
     actor: Actor,
     file_path: str,
     conn: Any,
-    request: Optional[Request] = None,
+    request: Request | None = None,
 ) -> None:
     """
     3개 파일 참조 테이블(`submissions`, `volunteer_plans`, `volunteer_records`)을 조회하여
@@ -1195,8 +1196,7 @@ async def authorize_file_ownership(
     DB에 참조가 없는 파일(예: `system/`, `exports/`)은 `admin` 전용입니다.
     """
     clean_rel = file_path.strip().replace("\\", "/").lstrip("/")
-    if clean_rel.startswith("uploads/"):
-        clean_rel = clean_rel[8:]
+    clean_rel = clean_rel.removeprefix("uploads/")
     db_web_path = f"/uploads/{clean_rel}"
 
     async with conn.cursor(**_cursor_kwargs()) as cur:

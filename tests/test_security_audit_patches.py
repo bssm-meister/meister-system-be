@@ -4,19 +4,19 @@ tests/test_security_audit_patches.py - 전체 보안 감사 15건(VULN-01 ~ VULN
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from datetime import datetime, timedelta, timezone
 import io
-from pathlib import Path
 import struct
-from typing import Any
 import zipfile
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Self
 
-from fastapi import Request
 import httpx
 import openpyxl
 import pytest
 import pytest_asyncio
+from fastapi import Request
 
 from core.audit import CRITICAL_AUDIT_ACTIONS, AuditAction
 from core.authorization import (
@@ -114,7 +114,7 @@ async def test_vuln01_admin_registration_2fa_must_change_and_no_teacher_row(
             "max_uses": 2,
             "used_count": 0,
             "is_used": False,
-            "expires_at": datetime.now(timezone.utc) + timedelta(days=1),
+            "expires_at": datetime.now(UTC) + timedelta(days=1),
             "revoked_at": None,
         }
     )
@@ -214,10 +214,10 @@ async def test_vuln02_ssrf_subdomain_localhost_nonstandard_ip_port_and_safe_http
         def __init__(self, **kwargs: Any) -> None:
             captured["client_kwargs"] = kwargs
 
-        async def __aenter__(self) -> "_DummyClient":
+        async def __aenter__(self) -> Self:
             return self
 
-        async def __aexit__(self, *args: Any) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
         async def request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:

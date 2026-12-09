@@ -4,22 +4,18 @@ tests/test_core.py - Frozen Core(`be/core/`) 보안 불변성 · Fail-Closed · 
 
 from __future__ import annotations
 
-import asyncio
-from datetime import datetime, timedelta, timezone
 import io
-import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import jwt
 import pytest
-from starlette.datastructures import UploadFile
 
 from core.audit import redact_sensitive_data, write_audit_log
 from core.authorization import (
     Actor,
-    authorize_file_ownership,
     authorize_point_grant,
     authorize_point_mutation,
     authorize_student_access,
@@ -33,18 +29,15 @@ from core.exceptions import AppException, ErrorCode, RedisUnavailableError
 from core.optimistic_lock import assert_optimistic_lock
 from core.pagination import validate_sort_order
 from core.security import (
-    DUMMY_HASH,
     TokenPurpose,
     check_rate_limit,
     constant_time_equals,
     consume_download_ticket,
     consume_refresh_token_rtr,
-    create_access_token,
     create_download_ticket,
     create_refresh_token,
     decode_token,
     ensure_password_complexity,
-    get_client_ip,
     hash_password_sync,
     store_refresh_token,
     verify_and_track_otp_attempt,
@@ -52,7 +45,6 @@ from core.security import (
     verify_password_sync,
 )
 from core.storage import (
-    MAX_FILE_SIZE_BYTES,
     find_and_clean_orphan_files,
     open_download_stream,
     save_upload_file,
@@ -461,6 +453,7 @@ def test_trusted_proxy_does_not_trust_arbitrary_docker_subnet() -> None:
 def test_security_utils_excel_zipbomb_and_ssrf() -> None:
     import zipfile
     from decimal import Decimal
+
     from core.security_utils import (
         contains_excel_formula,
         is_blocked_ip,
@@ -566,7 +559,7 @@ async def test_performance_redis_mget_get_db_skip_rollback_and_pool_defaults(mon
                 async def __aenter__(self) -> _SpyConn:
                     return conn_obj
 
-                async def __aexit__(self, *_args: Any) -> None:
+                async def __aexit__(self, *_args: object) -> None:
                     return None
 
             return _Ctx()

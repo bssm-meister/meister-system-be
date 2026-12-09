@@ -8,8 +8,8 @@ core/config.py - 중앙 집중식 환경설정 및 프로덕션 시크릿 Fail-F
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import List, Mapping, Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -32,25 +32,25 @@ _ALLOWED_PROD_EMAIL_PROVIDERS = frozenset({"smtp", "brevo"})
 _ALLOWED_SMTP_TLS_MODES = frozenset({"auto", "starttls", "ssl", "none"})
 
 
-def _parse_bool(raw: Optional[str], default: bool = False) -> bool:
+def _parse_bool(raw: str | None, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _parse_int(raw: Optional[str], default: int) -> int:
+def _parse_int(raw: str | None, default: int) -> int:
     if raw is None or not raw.strip():
         return default
     return int(raw.strip())
 
 
-def _parse_float(raw: Optional[str], default: float) -> float:
+def _parse_float(raw: str | None, default: float) -> float:
     if raw is None or not raw.strip():
         return default
     return float(raw.strip())
 
 
-def _parse_csv(raw: Optional[str], default: List[str]) -> List[str]:
+def _parse_csv(raw: str | None, default: list[str]) -> list[str]:
     if raw is None or not raw.strip():
         return list(default)
     return [item.strip() for item in raw.split(",") if item.strip()]
@@ -76,11 +76,11 @@ class Settings(BaseModel):
     PROD: bool = False
 
     # Network & Proxy
-    TRUSTED_PROXIES: List[str] = Field(
+    TRUSTED_PROXIES: list[str] = Field(
         default_factory=lambda: ["127.0.0.1", "::1", "localhost", "testclient"]
     )
     TRUST_CLOUDFLARE_HEADERS: bool = False
-    CORS_ORIGINS: List[str] = Field(
+    CORS_ORIGINS: list[str] = Field(
         default_factory=lambda: [
             "http://localhost:3000",
             "http://127.0.0.1:3000",
@@ -201,15 +201,16 @@ class Settings(BaseModel):
                 f"[FATAL] 허용되지 않은 SMTP_TLS_MODE 설정입니다: {self.SMTP_TLS_MODE!r} "
                 f"(허용: {', '.join(sorted(_ALLOWED_SMTP_TLS_MODES))})."
             )
-        if email_provider == "smtp":
-            if smtp_tls_mode == "none" or (smtp_tls_mode == "auto" and self.SMTP_PORT not in (465, 587)):
-                raise RuntimeError(
-                    "[FATAL] 프로덕션 환경에서는 평문 SMTP 전송이 차단됩니다. "
-                    "SMTP_TLS_MODE를 'starttls' 또는 'ssl'로 명시하거나 465/587 포트를 사용하십시오."
-                )
+        if email_provider == "smtp" and (
+            smtp_tls_mode == "none" or (smtp_tls_mode == "auto" and self.SMTP_PORT not in (465, 587))
+        ):
+            raise RuntimeError(
+                "[FATAL] 프로덕션 환경에서는 평문 SMTP 전송이 차단됩니다. "
+                "SMTP_TLS_MODE를 'starttls' 또는 'ssl'로 명시하거나 465/587 포트를 사용하십시오."
+            )
 
 
-def load_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = True) -> Settings:
+def load_settings(env: Mapping[str, str] | None = None, *, validate: bool = True) -> Settings:
     """환경변수 매핑으로부터 Settings 인스턴스를 생성하고 프로덕션 시크릿을 검증합니다."""
     source: Mapping[str, str] = os.environ if env is None else env
 
@@ -286,7 +287,7 @@ def get_settings() -> Settings:
     return settings
 
 
-def reload_settings(env: Optional[Mapping[str, str]] = None, *, validate: bool = True) -> Settings:
+def reload_settings(env: Mapping[str, str] | None = None, *, validate: bool = True) -> Settings:
     """환경변수 매핑으로부터 Settings를 다시 로드해 전역 캐시를 갱신합니다."""
     global settings
     settings = load_settings(env=env, validate=validate)

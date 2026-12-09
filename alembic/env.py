@@ -10,11 +10,11 @@ import asyncio
 from logging.config import fileConfig
 from urllib.parse import quote_plus
 
-from alembic import context
 from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from alembic import context
 from core.config import get_settings
 
 config = context.config
