@@ -5,10 +5,11 @@ routers/auth.py - Part A 인증 · 세션 · OTP · 회원가입 엔드포인트
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -72,14 +73,14 @@ auth_router = APIRouter(prefix="/auth", tags=["Part A - Platform & Auth"])
 _optional_bearer = HTTPBearer(auto_error=False)
 
 
-def _cursor_kwargs() -> Dict[str, Any]:
+def _cursor_kwargs() -> dict[str, Any]:
     return {"cursor": DictCursor} if DictCursor is not None else {}
 
 
-async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, Any]:
+async def _load_login_profile(conn: Any, user_row: dict[str, Any]) -> dict[str, Any]:
     role_str = normalize_role(user_row["role"])
     role_code = role_to_code(role_str)
-    profile: Dict[str, Any] = {
+    profile: dict[str, Any] = {
         "uuid": user_row["uuid"],
         "id": user_row["id"],
         "name": user_row["id"],
@@ -189,7 +190,7 @@ async def login(
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-01] 사용자 로그인 (IP Rate Limit, DUMMY_HASH 타이밍 방어, Access+Refresh 발급)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:login:{client_ip}", limit=20, window_seconds=60)
@@ -294,7 +295,7 @@ async def refresh_session(
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-02] Refresh Token Rotation(RTR) 원자적 소비 및 재발급."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:refresh:{client_ip}", limit=30, window_seconds=60)
@@ -367,11 +368,11 @@ async def refresh_session(
 @auth_router.post("/logout")
 async def logout(
     request: Request,
-    req: Optional[LogoutRequest] = Body(default=None),
+    req: LogoutRequest | None = Body(default=None),
     actor: Actor = Depends(get_current_user_allow_must_change),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-03] Access Token JTI 블랙리스트 등록 및 세션 로그아웃 (전체 로그아웃 시 user_token_revoked_at 전역 무효화)."""
     if req and req.refresh_token:
         r_payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
@@ -398,9 +399,9 @@ async def logout(
 @auth_router.get("/me")
 async def get_me(
     actor: Actor = Depends(get_current_user_allow_must_change),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-04] 현재 로그인 사용자 프로필 조회 (must_change_password=TRUE에서도 접근 가능)."""
-    data: Dict[str, Any] = {
+    data: dict[str, Any] = {
         "uuid": actor.uuid,
         "id": actor.id,
         "name": actor.name,
@@ -436,10 +437,10 @@ async def get_me(
 async def send_otp(
     req: SendOtpRequest,
     request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-05] 이메일 OTP 6자리 인증번호 발송 (60초 쿨다운, IP 10회/분)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:otp:{client_ip}", limit=10, window_seconds=60)
@@ -452,7 +453,7 @@ async def send_otp(
 
     user_name = "사용자"
     should_dispatch = True
-    email_change_actor: Optional[Actor] = None
+    email_change_actor: Actor | None = None
     if req.purpose == "email_change":
         if not credentials or not credentials.credentials:
             raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
@@ -512,10 +513,10 @@ async def send_otp(
 async def verify_otp_code(
     req: VerifyOtpRequest,
     request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-06] 이메일 OTP 검증 (최대 5회 제한) 및 10분 1회성 토큰 발급."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:otp_verify:{client_ip}", limit=10, window_seconds=60)
@@ -523,7 +524,7 @@ async def verify_otp_code(
     email = req.email.strip().lower()
 
     # SEC-06: email_change OTP 검증은 로그인 인증 필수 및 actor.uuid(sub) 바인딩
-    email_change_actor: Optional[Actor] = None
+    email_change_actor: Actor | None = None
     if req.purpose == "email_change":
         if not credentials or not credentials.credentials:
             raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
@@ -589,7 +590,7 @@ async def forgot_password(
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-07] 1회성 reset_token 기반 비밀번호 재설정 및 전체 세션 무효화."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:forgot_pw:{client_ip}", limit=10, window_seconds=60)
@@ -643,10 +644,8 @@ async def forgot_password(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return SrFormat.ok(
         data=None,
@@ -660,7 +659,7 @@ async def register_with_invitation(
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-08] 초대 코드 기반 회원가입 (Rate Limit, 1회성 가입 토큰 검증, 단일 MySQL 트랜잭션)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:register:{client_ip}", limit=10, window_seconds=60)
@@ -751,7 +750,7 @@ async def register_with_invitation(
                     raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 가입을 처리할 수 없습니다.")
                 target_year = int(active_yr["year"])
 
-            yr_row: Optional[Dict[str, Any]] = None
+            yr_row: dict[str, Any] | None = None
             if role_str == "student":
                 await cur.execute(
                     """
@@ -842,10 +841,8 @@ async def register_with_invitation(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return SrFormat.ok(
         data={"uuid": new_uuid, "id": login_id, "email": email},
@@ -861,7 +858,7 @@ async def force_change_password(
     actor: Actor = Depends(get_current_user_allow_must_change),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-09] must_change_password 강제 변경 완료 및 세션 갱신."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:force_change_pw:{actor.uuid}", limit=5, window_seconds=60)
@@ -930,10 +927,8 @@ async def force_change_password(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return SrFormat.ok(
         data={
@@ -952,7 +947,7 @@ async def change_email(
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-10] 내 이메일 변경 (비밀번호 + 1회성 OTP 토큰 검증 후 전역 세션 무효화)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:change_email:{actor.uuid}", limit=5, window_seconds=60)
@@ -1031,10 +1026,8 @@ async def change_email(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return SrFormat.ok(
         data=None,
@@ -1049,7 +1042,7 @@ async def change_password(
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-11] 마이페이지 일반 비밀번호 변경 및 전체 기기 세션 무효화."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:change_pw:{actor.uuid}", limit=5, window_seconds=60)
@@ -1106,10 +1099,8 @@ async def change_password(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return SrFormat.ok(
         data=None,

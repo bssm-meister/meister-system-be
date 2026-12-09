@@ -4,10 +4,10 @@ core/audit.py - 민감키 자동 마스킹 기반 시스템 종합 감사 로그
 
 from __future__ import annotations
 
-from enum import StrEnum
 import json
 import logging
-from typing import Any, Dict, Optional, Union
+from enum import StrEnum
+from typing import Any
 
 from core.exceptions import AppException, ErrorCode
 
@@ -101,7 +101,7 @@ def _is_sensitive_key(key: str) -> bool:
 def redact_sensitive_data(data: Any) -> Any:
     """딕셔너리·리스트 내부의 민감 키 값을 재귀적으로 '[REDACTED]'로 마스킹합니다."""
     if isinstance(data, dict):
-        sanitized: Dict[str, Any] = {}
+        sanitized: dict[str, Any] = {}
         for k, v in data.items():
             key_str = str(k)
             if _is_sensitive_key(key_str):
@@ -119,17 +119,17 @@ def redact_sensitive_data(data: Any) -> Any:
 async def write_audit_log(
     conn: Any,
     *,
-    actor_uuid: Optional[str] = None,
-    actor_id: Optional[str] = None,
-    actor_name: Optional[str] = None,
+    actor_uuid: str | None = None,
+    actor_id: str | None = None,
+    actor_name: str | None = None,
     actor_role: str = "system",
     action_type: str,
     target_type: str,
-    target_id: Optional[Union[int, str]] = None,
-    target_name: Optional[str] = None,
-    ip_address: Optional[str] = None,
-    details: Optional[Any] = None,
-    raise_on_error: Optional[bool] = None,
+    target_id: int | str | None = None,
+    target_name: str | None = None,
+    ip_address: str | None = None,
+    details: Any | None = None,
+    raise_on_error: bool | None = None,
 ) -> None:
     """
     `system_audit_logs` 테이블에 파라미터 바인딩으로 감사 로그를 기록합니다.
@@ -137,7 +137,7 @@ async def write_audit_log(
     - `raise_on_error=True` 또는 `CRITICAL_AUDIT_ACTIONS`에 해당하는 민감 액션은
       감사 로그 기록 실패 시 예외를 삼키지 않고 즉시 전파하여 트랜잭션을 중단합니다.
     """
-    details_json: Optional[str] = None
+    details_json: str | None = None
     if details is not None:
         redacted = redact_sensitive_data(details)
         if isinstance(redacted, (dict, list)):
@@ -195,14 +195,14 @@ async def write_audit_log(
 
 async def record_audit_log(
     conn: Any,
-    actor: Optional[Any] = None,
+    actor: Any | None = None,
     action_type: str = "UNKNOWN",
     target_type: str = "SYSTEM",
-    target_id: Optional[Union[int, str]] = None,
-    target_name: Optional[str] = None,
-    details: Optional[Any] = None,
-    ip_address: Optional[str] = None,
-    raise_on_error: Optional[bool] = None,
+    target_id: int | str | None = None,
+    target_name: str | None = None,
+    details: Any | None = None,
+    ip_address: str | None = None,
+    raise_on_error: bool | None = None,
 ) -> None:
     """Actor 객체 또는 dict를 받아 `write_audit_log`로 위임하는 편의 래퍼."""
     actor_uuid = None

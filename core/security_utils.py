@@ -11,14 +11,15 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
-from pathlib import Path
 import re
 import socket
 import time
-from typing import Any, Iterable, Optional, Sequence, Tuple, Union
-from urllib.parse import urlparse, urlunparse
 import zipfile
 import zlib
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse, urlunparse
 
 from core.exceptions import AppException, ErrorCode
 
@@ -73,7 +74,7 @@ DEFAULT_MAX_XLSX_TOTAL_CELLS: int = 200_000
 DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS: float = 10.0
 
 
-def _measure_archive_size(source: Union[bytes, bytearray, io.BytesIO, str, Path]) -> int:
+def _measure_archive_size(source: bytes | bytearray | io.BytesIO | str | Path) -> int:
     """압축 파일의 실제 바이트 크기를 측정합니다 (Central Directory compress_size 위조 우회 방어)."""
     if isinstance(source, (bytes, bytearray)):
         return len(source)
@@ -89,7 +90,7 @@ def _measure_archive_size(source: Union[bytes, bytearray, io.BytesIO, str, Path]
 
 
 def validate_zip_bomb(
-    source: Union[bytes, bytearray, io.BytesIO, str, Path],
+    source: bytes | bytearray | io.BytesIO | str | Path,
     *,
     max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     max_ratio: float = DEFAULT_MAX_ZIP_RATIO,
@@ -177,7 +178,7 @@ def validate_zip_bomb(
 
 
 def validate_xlsx_workbook_limits(
-    source: Union[bytes, bytearray, io.BytesIO, str, Path],
+    source: bytes | bytearray | io.BytesIO | str | Path,
     *,
     max_sheets: int = DEFAULT_MAX_XLSX_SHEETS,
     max_rows: int = DEFAULT_MAX_XLSX_ROWS,
@@ -254,8 +255,7 @@ def validate_xlsx_workbook_limits(
                         ErrorCode.VALIDATION_ERROR,
                         f"Excel 총 셀 수가 허용 한도({max_total_cells}셀)를 초과했습니다.",
                     )
-                if col_count > sheet_max_col:
-                    sheet_max_col = col_count
+                sheet_max_col = max(sheet_max_col, col_count)
             max_seen_rows = max(max_seen_rows, row_count)
             max_seen_cols = max(max_seen_cols, sheet_max_col)
 
@@ -305,7 +305,7 @@ def is_blocked_ip(ip_str: str) -> bool:
     return any(ip_obj in net for net in _CLOUD_METADATA_NETWORKS)
 
 
-def _normalize_hostname(raw_hostname: Optional[str]) -> str:
+def _normalize_hostname(raw_hostname: str | None) -> str:
     """호스트명 소문자화 및 trailing dot(`localhost.`) 제거."""
     return (raw_hostname or "").strip().lower().rstrip(".")
 
@@ -353,9 +353,9 @@ async def _resolve_host_ips_async(hostname: str, port: int) -> list[str]:
 def _validate_url_basics(
     raw_url: str,
     *,
-    allowed_hosts: Optional[Iterable[str]] = None,
+    allowed_hosts: Iterable[str] | None = None,
     allow_http: bool = False,
-) -> Tuple[str, Any, str, bool]:
+) -> tuple[str, Any, str, bool]:
     if not raw_url or not isinstance(raw_url, str):
         raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 외부 URL입니다.")
 
@@ -379,10 +379,7 @@ def _validate_url_basics(
     if (
         not hostname
         or hostname in ("localhost", "localhost.localdomain")
-        or hostname.endswith(".localhost")
-        or hostname.endswith(".localhost.localdomain")
-        or hostname.endswith(".local")
-        or hostname.endswith(".internal")
+        or hostname.endswith((".localhost", ".localhost.localdomain", ".local", ".internal"))
     ):
         raise AppException(ErrorCode.VALIDATION_ERROR, "내부 호스트 URL은 허용되지 않습니다.")
 
@@ -415,7 +412,7 @@ def _validate_url_basics(
 def validate_external_url(
     raw_url: str,
     *,
-    allowed_hosts: Optional[Iterable[str]] = None,
+    allowed_hosts: Iterable[str] | None = None,
     allow_http: bool = False,
     resolve_dns: bool = True,
 ) -> str:
@@ -450,10 +447,10 @@ def validate_external_url(
 async def validate_external_url_async(
     raw_url: str,
     *,
-    allowed_hosts: Optional[Iterable[str]] = None,
+    allowed_hosts: Iterable[str] | None = None,
     allow_http: bool = False,
     resolve_dns: bool = True,
-) -> Tuple[str, str, Optional[str]]:
+) -> tuple[str, str, str | None]:
     """
     비동기 DNS 해석(`loop.getaddrinfo`) 기반 SSRF 검증.
     DNS Rebinding 방어를 위해 `(정규화 URL, 원본 hostname, 검증된 첫 번째 IP)` 튜플을 반환합니다.
@@ -485,9 +482,9 @@ async def safe_http_request(
     method: str,
     raw_url: str,
     *,
-    allowed_hosts: Optional[Iterable[str]] = None,
+    allowed_hosts: Iterable[str] | None = None,
     allow_http: bool = False,
-    headers: Optional[dict[str, str]] = None,
+    headers: dict[str, str] | None = None,
     timeout: float = 10.0,
     **kwargs: Any,
 ) -> Any:

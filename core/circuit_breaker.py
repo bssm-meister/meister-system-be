@@ -9,11 +9,12 @@ core/circuit_breaker.py - 100% Fail-Closed Redis 서킷 브레이커 및 StrictR
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from enum import StrEnum
 import logging
 import time
-from typing import Any, AsyncIterator, Deque, List, Optional
+from collections import deque
+from collections.abc import AsyncIterator
+from enum import StrEnum
+from typing import Any
 
 from core.exceptions import RedisUnavailableError
 
@@ -42,7 +43,7 @@ class CircuitBreaker:
         self.recovery_timeout_sec = recovery_timeout_sec
 
         self.state: CircuitState = CircuitState.CLOSED
-        self._failures: Deque[float] = deque()
+        self._failures: deque[float] = deque()
         self._opened_at: float = 0.0
         self._lock = asyncio.Lock()
 
@@ -74,7 +75,7 @@ class CircuitBreaker:
             self._failures.clear()
             self._opened_at = 0.0
 
-    async def record_failure(self, error: Optional[BaseException] = None) -> None:
+    async def record_failure(self, error: BaseException | None = None) -> None:
         async with self._lock:
             now = time.monotonic()
             if self.state == CircuitState.HALF_OPEN:
@@ -105,7 +106,7 @@ class StrictRedisWrapper:
     def __init__(
         self,
         raw_redis: Any,
-        breaker: Optional[CircuitBreaker] = None,
+        breaker: CircuitBreaker | None = None,
         timeout_seconds: float = 3.0,
     ) -> None:
         self._raw_redis = raw_redis
@@ -128,10 +129,10 @@ class StrictRedisWrapper:
                 f"Redis 연산({op_name}) 실패로 요청을 안전하게 차단합니다."
             ) from exc
 
-    async def get(self, key: str) -> Optional[str]:
+    async def get(self, key: str) -> str | None:
         return await self._execute("get", lambda: self._raw_redis.get(key))
 
-    async def mget(self, *keys: str) -> List[Optional[str]]:
+    async def mget(self, *keys: str) -> list[str | None]:
         if not keys:
             return []
         res = await self._execute("mget", lambda: self._raw_redis.mget(*keys))
@@ -142,8 +143,8 @@ class StrictRedisWrapper:
         key: str,
         value: Any,
         nx: bool = False,
-        ex: Optional[int] = None,
-        px: Optional[int] = None,
+        ex: int | None = None,
+        px: int | None = None,
     ) -> bool:
         kwargs: dict[str, Any] = {}
         if nx:
@@ -177,7 +178,7 @@ class StrictRedisWrapper:
         res = await self._execute("expire", lambda: self._raw_redis.expire(key, time_sec))
         return bool(res)
 
-    async def getdel(self, key: str) -> Optional[str]:
+    async def getdel(self, key: str) -> str | None:
         return await self._execute("getdel", lambda: self._raw_redis.getdel(key))
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
@@ -186,14 +187,14 @@ class StrictRedisWrapper:
             lambda: self._raw_redis.eval(script, numkeys, *keys_and_args),
         )
 
-    async def keys(self, pattern: str = "*") -> List[str]:
+    async def keys(self, pattern: str = "*") -> list[str]:
         res = await self._execute("keys", lambda: self._raw_redis.keys(pattern))
         return list(res or [])
 
     async def scan_iter(
         self,
-        match: Optional[str] = None,
-        count: Optional[int] = None,
+        match: str | None = None,
+        count: int | None = None,
     ) -> AsyncIterator[str]:
         if self._raw_redis is None:
             raise RedisUnavailableError("Redis 클라이언트가 초기화되지 않았습니다.")

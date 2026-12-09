@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-from datetime import datetime
+import contextlib
 import os
-from pathlib import Path
 import re
-from typing import Any, AsyncIterator, Dict, Optional, Set, Tuple
-from urllib.parse import quote
 import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 from fastapi import UploadFile
 from fastapi.responses import StreamingResponse
@@ -28,7 +30,7 @@ from core.config import get_settings
 from core.exceptions import AppException, ErrorCode
 from core.security_utils import validate_xlsx_workbook_limits, validate_zip_bomb
 
-ALLOWED_EXTENSIONS: Set[str] = {
+ALLOWED_EXTENSIONS: set[str] = {
     # 이미지 (7)
     ".jpg",
     ".jpeg",
@@ -75,7 +77,7 @@ GC_SCANNABLE_CATEGORIES = frozenset(
 MAX_FILE_SIZE_BYTES: int = 52_428_800  # 50MB
 CHUNK_SIZE_BYTES: int = 64 * 1024      # 64KB
 
-_PREFIX_SIGNATURES: Dict[str, Tuple[bytes, ...]] = {
+_PREFIX_SIGNATURES: dict[str, tuple[bytes, ...]] = {
     ".jpg": (b"\xFF\xD8\xFF",),
     ".jpeg": (b"\xFF\xD8\xFF",),
     ".png": (b"\x89PNG\r\n\x1a\n",),
@@ -115,7 +117,7 @@ _BINARY_EXPLOIT_PREFIXES = (
 )
 
 
-def get_upload_root(base_upload_dir: Optional[str | Path] = None) -> Path:
+def get_upload_root(base_upload_dir: str | Path | None = None) -> Path:
     """정규화된 업로드 루트 Path를 반환합니다."""
     if base_upload_dir is not None:
         return Path(base_upload_dir).resolve()
@@ -127,7 +129,7 @@ def get_upload_base_dir() -> str:
     return str(get_upload_root())
 
 
-def get_file_extension(filename: Optional[str]) -> str:
+def get_file_extension(filename: str | None) -> str:
     """파일명에서 소문자 확장자를 추출합니다."""
     if not filename or "." not in filename:
         return ""
@@ -135,7 +137,7 @@ def get_file_extension(filename: Optional[str]) -> str:
     return ext.lower().strip()
 
 
-def sanitize_filename(filename: Optional[str]) -> str:
+def sanitize_filename(filename: str | None) -> str:
     """원본 파일명에서 경로 구분자, 널 바이트, 제어 문자 및 트래버설 패턴을 정제합니다."""
     if not filename:
         return "unnamed_file"
@@ -151,7 +153,7 @@ def sanitize_filename(filename: Optional[str]) -> str:
     return clean_name
 
 
-def validate_file_extension(filename: Optional[str]) -> str:
+def validate_file_extension(filename: str | None) -> str:
     """19종 허용 확장자 화이트리스트를 검증합니다."""
     ext = get_file_extension(filename)
     if not ext or ext not in ALLOWED_EXTENSIONS:
@@ -162,9 +164,9 @@ def validate_file_extension(filename: Optional[str]) -> str:
     return ext
 
 
-def _extract_ftyp_brands(header_bytes: bytes) -> Set[bytes]:
+def _extract_ftyp_brands(header_bytes: bytes) -> set[bytes]:
     """ISO BMFF `ftyp` 박스의 major brand(8:12) 및 compatible brands(16:32)를 4바이트 단위로 추출합니다."""
-    brands: Set[bytes] = set()
+    brands: set[bytes] = set()
     limit = min(len(header_bytes), 32)
     if limit >= 12:
         brands.add(header_bytes[8:12])
@@ -184,7 +186,7 @@ def _is_valid_text_sample(sample: bytes) -> bool:
         return False
 
     # 32바이트 절단 경계의 불완전 멀티바이트 시퀀스를 고려하여 끝 최대 3바이트까지 트리밍 허용
-    for trim in range(0, min(4, len(sample))):
+    for trim in range(min(4, len(sample))):
         chunk = sample[: len(sample) - trim] if trim > 0 else sample
         if not chunk:
             continue
@@ -250,9 +252,7 @@ def validate_magic_bytes(header_bytes: bytes, ext: str) -> bool:
                 return False
             ext_size = int.from_bytes(sample[8:16], "big")
             return 16 <= ext_size <= MAX_FILE_SIZE_BYTES
-        if box_size < 8 or box_size > MAX_FILE_SIZE_BYTES:
-            return False
-        return True
+        return 8 <= box_size <= MAX_FILE_SIZE_BYTES
 
     if norm_ext == ".txt":
         return _is_valid_text_sample(sample)
@@ -302,7 +302,7 @@ def _assert_no_symlinks_under_root(root: Path, target: Path) -> None:
 
 def validate_file_path_under_root(
     file_path: str,
-    base_upload_dir: Optional[str | Path] = None,
+    base_upload_dir: str | Path | None = None,
 ) -> Path:
     """
     상대/웹 경로(`/uploads/...`)가 UPLOAD_ROOT 내부인지 검증하고
@@ -324,8 +324,8 @@ async def save_upload_file(
     file: UploadFile,
     category: str = "submissions",
     max_size_bytes: int = MAX_FILE_SIZE_BYTES,
-    base_upload_dir: Optional[str | Path] = None,
-) -> Dict[str, Any]:
+    base_upload_dir: str | Path | None = None,
+) -> dict[str, Any]:
     """
     64KB 청크 `.tmp` 스트리밍 + 50MB 상한 + 0B 차단 + 19종 확장자 & 32B 매직바이트 검증 +
     심볼릭 링크 차단 + `os.replace` 원자적 저장을 수행합니다.
@@ -363,7 +363,8 @@ async def save_upload_file(
     cp949_valid = ext == ".txt"
 
     try:
-        with open(tmp_path, "wb") as out_fp:
+        out_fp = await asyncio.to_thread(open, tmp_path, "wb")
+        try:
             while True:
                 chunk = await file.read(CHUNK_SIZE_BYTES)
                 if not chunk:
@@ -397,6 +398,8 @@ async def save_upload_file(
                         raise AppException(ErrorCode.INVALID_FILE_TYPE)
 
                 await asyncio.to_thread(out_fp.write, chunk)
+        finally:
+            await asyncio.to_thread(out_fp.close)
 
         if total_bytes == 0:
             raise AppException(ErrorCode.INVALID_FILE_TYPE, "빈 파일(0바이트)은 업로드할 수 없습니다.")
@@ -435,10 +438,8 @@ async def save_upload_file(
                 await asyncio.to_thread(tmp_path.unlink)
             except OSError:
                 pass
-        try:
+        with contextlib.suppress(Exception):
             await file.seek(0)
-        except Exception:
-            pass
 
     rel_path = final_path.relative_to(upload_root).as_posix()
     web_path = f"/uploads/{rel_path}"
@@ -454,12 +455,15 @@ async def save_upload_file(
 
 
 async def _iter_file_chunks(path: Path, chunk_size: int = CHUNK_SIZE_BYTES) -> AsyncIterator[bytes]:
-    with open(path, "rb") as fp:
+    fp = await asyncio.to_thread(open, path, "rb")
+    try:
         while True:
             data = await asyncio.to_thread(fp.read, chunk_size)
             if not data:
                 break
             yield data
+    finally:
+        await asyncio.to_thread(fp.close)
 
 
 def _build_ascii_fallback_filename(filename: str) -> str:
@@ -477,8 +481,8 @@ def _build_ascii_fallback_filename(filename: str) -> str:
 
 def open_download_stream(
     file_path: str,
-    original_filename: Optional[str] = None,
-    base_upload_dir: Optional[str | Path] = None,
+    original_filename: str | None = None,
+    base_upload_dir: str | Path | None = None,
 ) -> StreamingResponse:
     """
     경로 검증 후 64KB 청크 스트리밍과 다운로드 보안 헤더(`Content-Disposition: attachment`,
@@ -505,10 +509,10 @@ def open_download_stream(
 
 def _scan_and_clean_disk_orphans(
     upload_root: Path,
-    active_rel_paths: Set[str],
+    active_rel_paths: set[str],
     max_age_seconds: int = 3600,
     dry_run: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     now_ts = datetime.now().timestamp()
     scanned_count = 0
     orphan_count = 0
@@ -581,10 +585,10 @@ def _scan_and_clean_disk_orphans(
 
 async def find_and_clean_orphan_files(
     conn: Any,
-    base_upload_dir: Optional[str | Path] = None,
+    base_upload_dir: str | Path | None = None,
     max_age_seconds: int = 3600,
     dry_run: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     `submissions`, `volunteer_plans`, `volunteer_records` 3개 테이블의 전체 참조 경로
     (소프트 삭제 2년 보관분 포함)를 조회한 뒤, 1시간(max_age_seconds) 이상 경과한
@@ -607,7 +611,7 @@ async def find_and_clean_orphan_files(
         "SELECT file_path FROM volunteer_records WHERE file_path IS NOT NULL AND file_path != ''",
     )
 
-    active_rel_paths: Set[str] = set()
+    active_rel_paths: set[str] = set()
     async with conn.cursor() as cur:
         for sql in queries:
             await cur.execute(sql)
@@ -630,7 +634,7 @@ async def find_and_clean_orphan_files(
     )
 
 
-def _unlink_paths_sync(file_paths: list[str], base_upload_dir: Optional[str | Path] = None) -> int:
+def _unlink_paths_sync(file_paths: list[str], base_upload_dir: str | Path | None = None) -> int:
     deleted = 0
     for fp in file_paths:
         if not fp or not isinstance(fp, str):
@@ -648,7 +652,7 @@ def _unlink_paths_sync(file_paths: list[str], base_upload_dir: Optional[str | Pa
 async def delete_upload_files_safely(
     file_paths: list[str],
     *,
-    base_upload_dir: Optional[str | Path] = None,
+    base_upload_dir: str | Path | None = None,
 ) -> int:
     """파기(purge) 완료 후 연관 물리 증빙 파일을 저장소 경계 검증 하에 안전하게 삭제합니다."""
     if not file_paths:

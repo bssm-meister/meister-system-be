@@ -129,8 +129,7 @@ async def issue_upload_ticket(
     await authorize_file_ownership(actor, req.file_path, conn, request=request)
 
     clean_rel = req.file_path.strip().replace("\\", "/").lstrip("/")
-    if clean_rel.startswith("uploads/"):
-        clean_rel = clean_rel[8:]
+    clean_rel = clean_rel.removeprefix("uploads/")
 
     ticket = await create_download_ticket(
         redis,

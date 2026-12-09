@@ -4,8 +4,10 @@ tests/test_part_a_routes.py - Part A 20개 API(+ /health) 통합 엔드포인트
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from datetime import UTC
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict
+from typing import Any
 
 import httpx
 import pytest
@@ -88,6 +90,7 @@ async def test_auth_login_refresh_rtr_logout_me(api_client: httpx.AsyncClient) -
     r_ref = await api_client.post("/api/v2/auth/refresh", json={"refresh_token": refresh})
     assert r_ref.status_code == 200
     new_access = r_ref.json()["data"]["access_token"]
+    assert new_access
     assert r_ref.json()["data"]["refresh_token"] != refresh
 
     # 5. Reusing old refresh -> 401 TOKEN_REVOKED + invalidates new_access too
@@ -307,7 +310,7 @@ async def test_register_single_transaction_and_bug9_rollback(
     assert (created_rec["grade"], created_rec["class"], created_rec["number"]) == (0, 0, 0)
 
     # 4. target_year=None invitation succeeds without 500 crash
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     db_state.invitations.append(
         {
@@ -318,7 +321,7 @@ async def test_register_single_transaction_and_bug9_rollback(
             "max_uses": 1,
             "used_count": 0,
             "is_used": False,
-            "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            "expires_at": datetime.now(UTC) + timedelta(days=7),
             "revoked_at": None,
         }
     )

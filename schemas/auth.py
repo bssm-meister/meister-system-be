@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -25,7 +25,7 @@ class RefreshRequest(StrictBaseModel):
 class LogoutRequest(StrictBaseModel):
     """[AUTH-03] 선택적 리프레시 토큰 포함 로그아웃 요청."""
 
-    refresh_token: Optional[str] = Field(default=None, description="함께 폐기할 리프레시 토큰 (선택)")
+    refresh_token: str | None = Field(default=None, description="함께 폐기할 리프레시 토큰 (선택)")
 
 
 class SendOtpRequest(StrictBaseModel):
@@ -64,7 +64,7 @@ class RegisterRequest(StrictBaseModel):
     name: str = Field(..., min_length=1, max_length=20, description="실명")
     email: str = Field(..., min_length=5, max_length=255, description="이메일 주소")
     register_token: str = Field(..., min_length=1, description="OTP(purpose=register) 검증으로 발급된 1회성 가입 토큰")
-    admin_registration_code: Optional[str] = Field(
+    admin_registration_code: str | None = Field(
         default=None, max_length=128, description="관리자(role=2) 초대코드 가입 시 필수 2차 인증 코드"
     )
 
@@ -101,7 +101,7 @@ class StorageGcRequest(StrictBaseModel):
     """[STOR-GC] 스토리지 고아 파일 정리 요청."""
 
     max_age_seconds: int = Field(default=3600, ge=60, le=31536000, description="미참조 경과 기준(초, 기본 1시간)")
-    grace_period_hours: Optional[int] = Field(
+    grace_period_hours: int | None = Field(
         default=None, ge=1, le=8760, description="미참조 경과 기준(시간, 지정 시 max_age_seconds보다 우선)"
     )
     dry_run: bool = Field(default=True, description="시뮬레이션 모드 여부 (기본 True — 안전 기본값)")

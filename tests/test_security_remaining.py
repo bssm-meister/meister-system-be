@@ -7,21 +7,22 @@ tests/test_security_remaining.py - security_fucked.md 남은 전 항목 회귀 �
 from __future__ import annotations
 
 import io
-from pathlib import Path
-from typing import Any, AsyncGenerator
 import zipfile
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any, Self
 
 import httpx
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
 from starlette.requests import Request
 
-from core.audit import AuditAction, CRITICAL_AUDIT_ACTIONS
+from core.audit import CRITICAL_AUDIT_ACTIONS, AuditAction
 from core.config import get_settings, load_settings
 from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
 from core.pagination import PaginationParams
-from main import app
 from core.security import (
     TokenPurpose,
     create_purpose_token,
@@ -38,6 +39,7 @@ from core.security_utils import (
     validate_zip_bomb,
 )
 from core.storage import save_upload_file
+from main import app
 from schemas.auth import StorageGcRequest, SystemPurgeRequest
 
 _BE_ROOT = Path(__file__).resolve().parents[1]
@@ -242,7 +244,7 @@ async def test_perf03_redis_set_based_refresh_revocation(raw_redis: Any, redis_w
 
 @pytest.mark.security
 def test_perf01_perf02_data03_schema_and_pagination_bounds() -> None:
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         PaginationParams(page=10001)
     assert PaginationParams(page=10000).page == 10000
 
@@ -408,6 +410,7 @@ async def test_sec06_sec04_data03_sec11e_routes(
 @pytest.mark.security
 def test_sec10_sast_detects_app_exception_and_multi_resource_idor() -> None:
     import ast
+
     from scripts.sast_domain_check import check_endpoint_auth_and_idor, check_exception_exposure
 
     bad_err_code = """
@@ -440,9 +443,11 @@ async def test_review_regressions_sni_type_mysql_init_sse_revocation_optimistic_
     raw_redis: Any,
     redis_wrapper: Any,
 ) -> None:
-    import openpyxl
     from decimal import Decimal
+
+    import openpyxl
     from anyio._core._sockets import idna2008_resolve
+
     from core.authorization import get_current_user_with_query_token
     from core.optimistic_lock import assert_optimistic_lock
     from core.security_utils import safe_http_request
@@ -455,10 +460,10 @@ async def test_review_regressions_sni_type_mysql_init_sse_revocation_optimistic_
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             captured["client_follow_redirects"] = kwargs.get("follow_redirects")
 
-        async def __aenter__(self) -> "_FakeAsyncClient":
+        async def __aenter__(self) -> Self:
             return self
 
-        async def __aexit__(self, *args: Any) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
         async def request(self, method: str, url: str, **kwargs: Any) -> str:
@@ -519,6 +524,6 @@ async def test_review_regressions_sni_type_mysql_init_sse_revocation_optimistic_
     assert stats["max_rows"] == 1
 
     # 6) _match_range_condition handles 초과 with tilde
-    assert _match_range_condition(Decimal("75"), "70초과~89미만") is True
-    assert _match_range_condition(Decimal("70"), "70초과~89미만") is False
-    assert _match_range_condition(Decimal("95"), "70초과~89미만") is False
+    assert _match_range_condition(Decimal(75), "70초과~89미만") is True
+    assert _match_range_condition(Decimal(70), "70초과~89미만") is False
+    assert _match_range_condition(Decimal(95), "70초과~89미만") is False

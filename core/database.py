@@ -4,8 +4,10 @@ core/database.py - asyncmy MySQL 8.0 커넥션 풀 및 Fail-Closed Redis 풀 관
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from typing import Any, AsyncGenerator, Optional
+from collections.abc import AsyncGenerator
+from typing import Any
 from urllib.parse import urlparse
 
 try:
@@ -23,9 +25,9 @@ from core.exceptions import AppException, ErrorCode, RedisUnavailableError
 
 logger = logging.getLogger("meister.database")
 
-pool: Optional[Any] = None
-redis_pool: Optional[aioredis.ConnectionPool] = None
-redis_client: Optional[aioredis.Redis] = None
+pool: Any | None = None
+redis_pool: aioredis.ConnectionPool | None = None
+redis_client: aioredis.Redis | None = None
 
 
 async def init_db_pool() -> Any:
@@ -122,19 +124,14 @@ async def get_db() -> AsyncGenerator[Any, None]:
             get_ac = getattr(conn, "get_autocommit", None)
             needs_reset = (not callable(get_ac)) or (not bool(get_ac()))
             if needs_reset:
-                try:
+                with contextlib.suppress(Exception):
                     await conn.rollback()
-                except Exception:
-                    pass
-                try:
+                with contextlib.suppress(Exception):
                     await conn.autocommit(True)
-                except Exception:
-                    pass
 
 
 async def get_redis() -> AsyncGenerator[StrictRedisWrapper, None]:
     """요청 단위 Fail-Closed StrictRedisWrapper 의존성."""
-    global redis_client
     if redis_client is None:
         try:
             await init_redis_pool()

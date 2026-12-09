@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Any, Dict
+from typing import Any
 
 from fastapi import Depends, FastAPI
 
@@ -52,7 +52,7 @@ logging.getLogger("meister").addFilter(RequestIdLogFilter())
 
 
 @app.get("/health", tags=["Platform"])
-async def health_check() -> Dict[str, Any]:
+async def health_check() -> dict[str, Any]:
     """컨테이너 Liveness 헬스체크 엔드포인트."""
     return SrFormat.ok(
         data={"status": "UP", "version": "2.0.0"},
@@ -65,7 +65,7 @@ async def health_check() -> Dict[str, Any]:
 async def readiness_check(
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """MySQL 및 Redis 연결을 실제 점검하는 Readiness Probe 엔드포인트."""
     try:
         async with conn.cursor() as cur:

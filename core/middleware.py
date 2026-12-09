@@ -14,10 +14,10 @@ core/middleware.py - 보안 응답 헤더 미들웨어, CORS 설정 및 전역 �
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 import logging
 import re
 import uuid
+from contextvars import ContextVar
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -197,7 +197,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         request.method,
         request.url.path,
         type(exc).__name__,
-        exc_info=True,
+        exc_info=exc,
     )
     resp = error_json_response(
         status_code=500,

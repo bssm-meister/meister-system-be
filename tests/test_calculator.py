@@ -5,6 +5,7 @@ tests/test_calculator.py - DATA-01 배점·졸업 인증 엔진(services/calcula
 from __future__ import annotations
 
 from decimal import Decimal
+
 import pytest
 
 from core.exceptions import AppException, ErrorCode
@@ -27,11 +28,11 @@ from services.calculator import (
 
 
 def test_to_decimal_safe_against_none_nan_and_invalid_default() -> None:
-    assert to_decimal(None, "None") == Decimal("0")
-    assert to_decimal("", "invalid") == Decimal("0")
-    assert to_decimal("NaN", "5") == Decimal("5")
-    assert to_decimal("Infinity", "5") == Decimal("5")
-    assert to_decimal(True, "3") == Decimal("3")
+    assert to_decimal(None, "None") == Decimal(0)
+    assert to_decimal("", "invalid") == Decimal(0)
+    assert to_decimal("NaN", "5") == Decimal(5)
+    assert to_decimal("Infinity", "5") == Decimal(5)
+    assert to_decimal(True, "3") == Decimal(3)
     assert to_decimal("12.34") == Decimal("12.34")
 
 
@@ -43,18 +44,18 @@ def test_parse_grade_and_numeric_score_no_false_positives() -> None:
     assert parse_grade("S") == "S"
 
     # 날짜 및 학년/반/번 제거 후 점수 정확 추출
-    assert parse_numeric_score("2026-03-01 2학년 1반 95점") == Decimal("95")
+    assert parse_numeric_score("2026-03-01 2학년 1반 95점") == Decimal(95)
     assert parse_numeric_score("3차 대회 87.5점 획득") == Decimal("87.5")
 
 
 def test_match_range_condition_compound_bounds() -> None:
-    assert _match_range_condition(Decimal("80"), "70이상~89이하") is True
-    assert _match_range_condition(Decimal("95"), "70이상~89이하") is False
-    assert _match_range_condition(Decimal("65"), "70이상~89이하") is False
-    assert _match_range_condition(Decimal("75"), "70<=x<=89") is True
-    assert _match_range_condition(Decimal("90"), "70<=x<=89") is False
-    assert _match_range_condition(Decimal("89"), "70이상90미만") is True
-    assert _match_range_condition(Decimal("90"), "70이상90미만") is False
+    assert _match_range_condition(Decimal(80), "70이상~89이하") is True
+    assert _match_range_condition(Decimal(95), "70이상~89이하") is False
+    assert _match_range_condition(Decimal(65), "70이상~89이하") is False
+    assert _match_range_condition(Decimal(75), "70<=x<=89") is True
+    assert _match_range_condition(Decimal(90), "70<=x<=89") is False
+    assert _match_range_condition(Decimal(89), "70이상90미만") is True
+    assert _match_range_condition(Decimal(90), "70이상90미만") is False
 
 
 def test_tiered_decay_no_double_decay_and_lookup_table_sorting() -> None:
