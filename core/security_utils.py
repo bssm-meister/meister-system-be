@@ -447,13 +447,26 @@ def _validate_url_basics(
     if not raw_url or not isinstance(raw_url, str):
         raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 외부 URL입니다.")
 
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw_url) or "\\" in raw_url:
+        raise AppException(
+            ErrorCode.VALIDATION_ERROR,
+            "URL에 허용되지 않은 제어 문자 또는 백슬래시가 포함되어 있습니다.",
+        )
+
     url = raw_url.strip()
+    if not url:
+        raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 외부 URL입니다.")
+    if any(ch.isspace() for ch in url):
+        raise AppException(
+            ErrorCode.VALIDATION_ERROR,
+            "URL 내부에 허용되지 않은 공백 문자가 포함되어 있습니다.",
+        )
     parsed = urlparse(url)
     allowed_schemes = ("https", "http") if allow_http else ("https",)
     if parsed.scheme.lower() not in allowed_schemes:
         raise AppException(ErrorCode.VALIDATION_ERROR, "허용되지 않은 URL 프로토콜입니다.")
 
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise AppException(ErrorCode.VALIDATION_ERROR, "URL에 인증 정보를 포함할 수 없습니다.")
 
     try:
