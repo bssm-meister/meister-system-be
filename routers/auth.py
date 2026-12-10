@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import secrets
 import time
 import uuid
@@ -33,7 +34,7 @@ from core.circuit_breaker import StrictRedisWrapper
 from core.config import get_settings
 from core.database import get_db, get_redis
 from core.email import mask_email, send_otp_email, validate_email_format
-from core.exceptions import AppException, ErrorCode
+from core.exceptions import AppException, ErrorCode, RedisUnavailableError
 from core.security import (
     TokenPurpose,
     blacklist_token,
@@ -48,8 +49,10 @@ from core.security import (
     ensure_password_complexity,
     get_client_ip,
     hash_password,
+    increment_counter_with_ttl,
     revoke_all_user_tokens,
     revoke_single_refresh_token,
+    sha256_hex,
     store_refresh_token,
     verify_and_track_otp_attempt,
     verify_dummy_password,
@@ -70,6 +73,7 @@ from schemas.auth import (
 from schemas.common import SrFormat, now_kst_iso
 
 auth_router = APIRouter(prefix="/auth", tags=["Part A - Platform & Auth"])
+logger = logging.getLogger("meister.auth")
 _optional_bearer = HTTPBearer(auto_error=False)
 
 
@@ -209,7 +213,24 @@ async def login(
         u_row = await cur.fetchone()
 
     if not u_row or bool(u_row.get("is_deleted")):
+        # 미존재/삭제 계정에도 동일 5회 잠금(429) 정책을 적용해 429/401 기반 계정 열거 오라클을 제거합니다.
+        ident_hash = sha256_hex(identifier.lower())
+        ghost_lockout_key = f"login_lockout:unknown:{ident_hash}"
+        ghost_fail_key = f"login_fail:unknown:{ident_hash}"
+        if await redis.get(ghost_lockout_key):
+            await verify_dummy_password(req.password)
+            raise AppException(
+                ErrorCode.RATE_LIMIT_EXCEEDED,
+                "로그인 실패 횟수를 초과하여 계정이 일시 잠금되었습니다. 15분 후 다시 시도해주세요.",
+            )
         await verify_dummy_password(req.password)
+        ghost_fail_count = await increment_counter_with_ttl(redis, ghost_fail_key, 900)
+        if ghost_fail_count >= 5:
+            await redis.setex(ghost_lockout_key, 900, "1")
+            raise AppException(
+                ErrorCode.RATE_LIMIT_EXCEEDED,
+                "로그인 실패 횟수를 초과하여 계정이 일시 잠금되었습니다. 15분 후 다시 시도해주세요.",
+            )
         raise AppException(ErrorCode.UNAUTHORIZED, "아이디 또는 비밀번호가 일치하지 않습니다.")
 
     lockout_key = f"login_lockout:{u_row['uuid']}"
@@ -223,9 +244,7 @@ async def login(
 
     valid = await verify_password(req.password, u_row.get("password"))
     if not valid:
-        fail_count = int(await redis.incr(fail_count_key))
-        if fail_count == 1:
-            await redis.expire(fail_count_key, 900)
+        fail_count = await increment_counter_with_ttl(redis, fail_count_key, 900)
         if fail_count >= 5:
             await redis.setex(lockout_key, 900, "1")
         await record_audit_log(
@@ -449,8 +468,6 @@ async def send_otp(
     if not validate_email_format(email):
         raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
 
-    await check_rate_limit(redis, f"otp_daily:{email}", limit=20, window_seconds=86400)
-
     user_name = "사용자"
     should_dispatch = True
     email_change_actor: Actor | None = None
@@ -484,6 +501,14 @@ async def send_otp(
     acquired = await redis.set(cooldown_key, "1", nx=True, ex=60)
     if not acquired:
         raise AppException(ErrorCode.EMAIL_COOLDOWN_ACTIVE)
+
+    # 인증 및 쿨다운 선점 성공 이후에만 목적·행위자 격리 일일 쿼터를 차감하며 초과 시 선점 쿨다운 해제
+    try:
+        await check_rate_limit(redis, f"otp_daily:{key_scope}", limit=20, window_seconds=86400)
+    except Exception:
+        with contextlib.suppress(Exception):
+            await redis.delete(cooldown_key)
+        raise
 
     if should_dispatch:
         otp_code = f"{secrets.randbelow(1_000_000):06d}"
@@ -646,6 +671,15 @@ async def forgot_password(
     finally:
         with contextlib.suppress(Exception):
             await conn.autocommit(True)
+
+    try:
+        await redis.delete(f"login_lockout:{user_uuid}", f"login_fail:{user_uuid}")
+    except (RedisUnavailableError, OSError, TimeoutError, RuntimeError) as exc:
+        logger.warning(
+            "비밀번호 재설정 후 로그인 잠금 해제 실패 (user_uuid=%s, exc=%s)",
+            user_uuid,
+            type(exc).__name__,
+        )
 
     return SrFormat.ok(
         data=None,
@@ -916,8 +950,8 @@ async def force_change_password(
             target_name=actor.name,
             ip_address=client_ip,
         )
-        # VULN-13: 기존 세션 전역 무효화 이후 신규 Access/Refresh 발급(iat > user_token_revoked_at 보장)
-        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti, exempt_jti=new_access_jti)
+        # VULN-13: 기존 세션 전역 무효화 이후 신규 Access/Refresh 발급(iat > user_token_revoked_at 보장, token_exempt 미부여)
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
         await asyncio.sleep(0.001)
         new_access = create_access_token(actor.uuid, login_id=actor.id, role=actor.role, jti=new_access_jti)
         new_refresh = create_refresh_token(actor.uuid, jti=new_refresh_jti)

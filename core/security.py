@@ -322,7 +322,7 @@ return 'PATH_MISMATCH'
 
 _LUA_RATE_LIMIT = """
 local current = redis.call('INCR', KEYS[1])
-if current == 1 then
+if current == 1 or redis.call('TTL', KEYS[1]) < 0 then
     redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
 end
 return current
@@ -331,18 +331,46 @@ return current
 _LUA_OTP_ATTEMPT = """
 local otp = redis.call('GET', KEYS[1])
 if not otp then
-    return {'MISSING', 0, ''}
+    return {'MISSING', 0}
 end
+local max_attempts = tonumber(ARGV[1]) or 5
+local submitted = tostring(ARGV[2] or '')
+otp = string.match(otp, '^%s*(.-)%s*$') or ''
+
 local attempts = redis.call('INCR', KEYS[2])
 local otp_ttl = redis.call('TTL', KEYS[1])
-if attempts == 1 and otp_ttl > 0 then
+if otp_ttl > 0 and (attempts == 1 or redis.call('TTL', KEYS[2]) < 0) then
     redis.call('EXPIRE', KEYS[2], otp_ttl)
 end
-if attempts > tonumber(ARGV[1]) then
+if attempts > max_attempts then
     redis.call('DEL', KEYS[1], KEYS[2])
-    return {'MAX_ATTEMPTS', attempts, ''}
+    return {'MAX_ATTEMPTS', attempts}
 end
-return {'OK', attempts, otp}
+
+local len_a = #otp
+local len_b = #submitted
+local len_diff = len_a - len_b
+local diff = len_diff * len_diff
+local cmp_len = len_a
+if len_b > cmp_len then
+    cmp_len = len_b
+end
+for i = 1, cmp_len do
+    local ba = string.byte(otp, i) or 0
+    local bb = string.byte(submitted, i) or 0
+    local d = ba - bb
+    diff = diff + d * d
+end
+
+if diff == 0 and len_a > 0 then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return {'MATCH', attempts}
+end
+if attempts >= max_attempts then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return {'MAX_ATTEMPTS', attempts}
+end
+return {'MISMATCH', attempts}
 """
 
 _LUA_CONSUME_ONCE = """
@@ -500,6 +528,15 @@ async def consume_download_ticket(
     }
 
 
+async def increment_counter_with_ttl(
+    redis: Any,
+    key: str,
+    ttl_seconds: int,
+) -> int:
+    """원자적 Lua `INCR` + `EXPIRE`로 카운터를 증가시키고 현재 값을 반환합니다."""
+    return int(await redis.eval(_LUA_RATE_LIMIT, 1, key, str(int(ttl_seconds))))
+
+
 async def check_rate_limit(
     redis: Any,
     key: str,
@@ -510,7 +547,7 @@ async def check_rate_limit(
     원자적 Lua `INCR` + `EXPIRE` 기반 Rate Limit 검사.
     초과 시 `429 RATE_LIMIT_EXCEEDED`를 발생시킵니다.
     """
-    current = int(await redis.eval(_LUA_RATE_LIMIT, 1, key, str(window_seconds)))
+    current = await increment_counter_with_ttl(redis, key, window_seconds)
     if current > limit:
         raise AppException(ErrorCode.RATE_LIMIT_EXCEEDED)
     return current
@@ -524,30 +561,27 @@ async def verify_and_track_otp_attempt(
     max_attempts: int = 5,
 ) -> None:
     """
-    원자적 Lua 스크립트로 OTP 조회 및 시도 횟수를 추적하고 `hmac.compare_digest`로 상수시간 검증합니다.
-    5회 초과 또는 5회차 오답 시 OTP 및 시도 키를 즉시 삭제하고 `400 OTP_MAX_ATTEMPTS_EXCEEDED`를 반환합니다.
+    원자적 Lua 스크립트 내부에서 OTP 상수시간 비교, 시도 횟수 추적 및 즉시 삭제를 단일 왕복으로 수행합니다.
+    일치 또는 5회차 오답/초과 시 OTP 및 시도 키를 Lua 내부에서 원자적으로 삭제합니다.
     """
-    raw_result = await redis.eval(_LUA_OTP_ATTEMPT, 2, otp_key, attempts_key, str(max_attempts))
-    if not isinstance(raw_result, (list, tuple)) or len(raw_result) < 3:
+    submitted = "" if submitted_code is None else str(submitted_code).strip()
+    raw_result = await redis.eval(
+        _LUA_OTP_ATTEMPT,
+        2,
+        otp_key,
+        attempts_key,
+        str(int(max_attempts)),
+        submitted,
+    )
+    if not isinstance(raw_result, (list, tuple)) or len(raw_result) < 2:
         raise AppException(ErrorCode.INVALID_OTP_CODE)
 
     status = raw_result[0].decode("utf-8") if isinstance(raw_result[0], bytes) else str(raw_result[0])
-    attempts = int(raw_result[1])
-    stored_otp = raw_result[2].decode("utf-8") if isinstance(raw_result[2], bytes) else str(raw_result[2])
 
-    if status == "MISSING":
-        raise AppException(ErrorCode.INVALID_OTP_CODE)
+    if status == "MATCH":
+        return
     if status == "MAX_ATTEMPTS":
         raise AppException(ErrorCode.OTP_MAX_ATTEMPTS_EXCEEDED)
-
-    if constant_time_equals(stored_otp.strip(), str(submitted_code).strip()):
-        await redis.delete(otp_key, attempts_key)
-        return
-
-    if attempts >= max_attempts:
-        await redis.delete(otp_key, attempts_key)
-        raise AppException(ErrorCode.OTP_MAX_ATTEMPTS_EXCEEDED)
-
     raise AppException(ErrorCode.INVALID_OTP_CODE)
 
 
@@ -583,7 +617,7 @@ async def revoke_all_user_tokens(
     if current_jti:
         await redis.setex(f"blacklist:{current_jti}", access_ttl, "1")
     if exempt_jti:
-        await redis.setex(f"token_exempt:{exempt_jti}", access_ttl, "1")
+        await redis.setex(f"token_exempt:{exempt_jti}", access_ttl, now_ts)
 
 
 # ==============================================================================
@@ -624,19 +658,35 @@ def _is_cloudflare_ip(ip_str: str | None) -> bool:
         ip_obj = ipaddress.ip_address(ip_str.strip())
     except ValueError:
         return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
     return any(ip_obj in net for net in _CLOUDFLARE_NETWORKS)
 
 
 def is_trusted_proxy(ip_str: str | None) -> bool:
-    """직접 연결 IP가 설정된 TRUSTED_PROXIES 목록/대역에 속하는지 엄격히 판별합니다."""
+    """직접 연결 IP가 설정된 TRUSTED_PROXIES 목록/대역에 속하는지 IP 정규화 기반으로 엄격히 판별합니다."""
     if not ip_str:
         return False
     ip_clean = ip_str.strip()
+    if not ip_clean:
+        return False
     cfg = get_settings()
 
     # 운영 환경에서는 Starlette TestClient 식별자를 절대 신뢰하지 않습니다.
     if cfg.is_production and ip_clean.lower() == "testclient":
         return False
+
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        ip_obj = ipaddress.ip_address(ip_clean)
+    except ValueError:
+        ip_obj = None
+
+    ip_v4_mapped = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else None
+    )
 
     for raw_entry in cfg.TRUSTED_PROXIES:
         net_str = raw_entry.strip()
@@ -644,11 +694,27 @@ def is_trusted_proxy(ip_str: str | None) -> bool:
             continue
         if cfg.is_production and net_str.lower() == "testclient":
             continue
-        if ip_clean == net_str:
-            return True
+        if ip_obj is None:
+            if ip_clean.lower() == net_str.lower():
+                return True
+            continue
         if "/" in net_str:
             try:
-                if ipaddress.ip_address(ip_clean) in ipaddress.ip_network(net_str, strict=False):
+                network = ipaddress.ip_network(net_str, strict=False)
+                if ip_obj in network or (ip_v4_mapped is not None and ip_v4_mapped in network):
+                    return True
+            except ValueError:
+                pass
+        else:
+            try:
+                entry_ip = ipaddress.ip_address(net_str)
+                if ip_obj == entry_ip or (ip_v4_mapped is not None and ip_v4_mapped == entry_ip):
+                    return True
+                if (
+                    isinstance(entry_ip, ipaddress.IPv6Address)
+                    and entry_ip.ipv4_mapped is not None
+                    and ip_obj == entry_ip.ipv4_mapped
+                ):
                     return True
             except ValueError:
                 pass
@@ -669,8 +735,15 @@ def _parse_valid_ip(raw_ip: str | None) -> str | None:
         return None
 
 
+def _get_header_list(headers: Any, name: str) -> list[str]:
+    if hasattr(headers, "getlist"):
+        return list(headers.getlist(name))
+    val = headers.get(name)
+    return [val] if val else []
+
+
 def get_client_ip(request: Request | None) -> str:
-    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 우측->좌측 XFF 파싱 및 CF 대역 검증을 강제합니다."""
+    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 다중 XFF 결합 우측->좌측 파싱 및 CF 대역 검증을 강제합니다."""
     if request is None or request.client is None or not request.client.host:
         return "unknown"
 
@@ -678,33 +751,37 @@ def get_client_ip(request: Request | None) -> str:
     if not is_trusted_proxy(direct_ip):
         return _parse_valid_ip(direct_ip) or direct_ip
 
-    forwarded = request.headers.get("X-Forwarded-For")
-    valid_xff: list[str] = []
+    xff_values = _get_header_list(request.headers, "X-Forwarded-For")
+    forwarded = ",".join(xff_values) if xff_values else ""
+    trusted_xff_reversed: list[str] = []
     xff_client_ip: str | None = None
     if forwarded:
-        valid_xff = [
-            parsed
-            for part in forwarded.split(",")
-            if (parsed := _parse_valid_ip(part)) is not None
-        ]
-        for candidate in reversed(valid_xff):
-            if not is_trusted_proxy(candidate):
-                xff_client_ip = candidate
+        raw_xff_tokens = [part.strip() for part in forwarded.split(",") if part.strip()]
+        for token in reversed(raw_xff_tokens):
+            parsed = _parse_valid_ip(token)
+            if parsed is None:
+                # 우측 홉이 유효한 IP가 아니면 좌측(스푸핑 가능) 홉을 신뢰하지 않고 즉시 중단
+                break
+            trusted_xff_reversed.append(parsed)
+            if not is_trusted_proxy(parsed):
+                xff_client_ip = parsed
                 break
 
     cfg = get_settings()
     if cfg.TRUST_CLOUDFLARE_HEADERS:
-        cf_ip = _parse_valid_ip(request.headers.get("CF-Connecting-IP"))
+        cf_values = _get_header_list(request.headers, "CF-Connecting-IP")
+        cf_ip = _parse_valid_ip(cf_values[-1]) if cf_values else None
         if cf_ip and (_is_cloudflare_ip(direct_ip) or _is_cloudflare_ip(xff_client_ip)):
             return cf_ip
 
     # X-Forwarded-For 우측->좌측 비신뢰 홉을 X-Real-IP보다 우선하여 헤더 스푸핑을 방어합니다.
     if xff_client_ip:
         return xff_client_ip
-    if valid_xff:
-        return valid_xff[0]
+    if trusted_xff_reversed:
+        return trusted_xff_reversed[-1]
 
-    real_ip = _parse_valid_ip(request.headers.get("X-Real-IP"))
+    real_ip_values = _get_header_list(request.headers, "X-Real-IP")
+    real_ip = _parse_valid_ip(real_ip_values[-1]) if real_ip_values else None
     if real_ip:
         return real_ip
 

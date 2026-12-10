@@ -6,6 +6,7 @@ routers/system.py - Part A 관리자 운영, 코드북, 감사 로그, 스토리
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 import string
 import time
@@ -22,7 +23,7 @@ from core.audit import AuditAction, record_audit_log
 from core.authorization import Actor, get_current_user, require_roles
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
-from core.exceptions import AppException, ErrorCode
+from core.exceptions import AppException, ErrorCode, RedisUnavailableError
 from core.pagination import build_page_metadata
 from core.security import check_rate_limit, get_client_ip, hash_password, revoke_all_user_tokens
 from core.storage import delete_upload_files_safely, find_and_clean_orphan_files
@@ -30,6 +31,7 @@ from schemas.auth import StorageGcRequest, SystemPurgeRequest
 from schemas.common import SrFormat
 
 system_router = APIRouter(tags=["Part A - Platform & Auth"])
+logger = logging.getLogger("meister.system")
 
 _AUDIT_SORT_MAP: dict[tuple[str, str], str] = {
     ("created_at", "desc"): "created_at DESC, log_id DESC",
@@ -118,6 +120,15 @@ async def admin_reset_password(
     finally:
         with contextlib.suppress(Exception):
             await conn.autocommit(True)
+
+    try:
+        await redis.delete(f"login_lockout:{user_uuid}", f"login_fail:{user_uuid}")
+    except (RedisUnavailableError, OSError, TimeoutError, RuntimeError) as exc:
+        logger.warning(
+            "관리자 비밀번호 초기화 후 로그인 잠금 해제 실패 (user_uuid=%s, exc=%s)",
+            user_uuid,
+            type(exc).__name__,
+        )
 
     return SrFormat.ok(
         data={
@@ -506,6 +517,22 @@ async def purge_soft_deleted_records(
                         if suuid:
                             purged_uuids.append(str(suuid))
 
+            # SEC-07 Fail-Closed: Critical 감사 로그를 트랜잭션 내부(commit 직전)에 기록하여 실패 시 파기 롤백 보장
+            audit_counts = {k: v for k, v in results.items() if k != "deleted_files"}
+            await record_audit_log(
+                conn,
+                actor=actor,
+                action_type=AuditAction.SYSTEM_PURGE,
+                target_type="system",
+                ip_address=get_client_ip(request),
+                details={
+                    "dry_run": False,
+                    "target": req.target,
+                    "retention_days": req.retention_days,
+                    **audit_counts,
+                    "planned_files": len(files_to_unlink),
+                },
+            )
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -518,14 +545,6 @@ async def purge_soft_deleted_records(
             await revoke_all_user_tokens(redis, suuid)
 
         results["deleted_files"] = await delete_upload_files_safely(files_to_unlink)
-        await record_audit_log(
-            conn,
-            actor=actor,
-            action_type=AuditAction.SYSTEM_PURGE,
-            target_type="system",
-            ip_address=get_client_ip(request),
-            details={"dry_run": False, "target": req.target, "retention_days": req.retention_days, **results},
-        )
 
     return SrFormat.ok(
         data={"dry_run": req.dry_run, **results},
@@ -577,6 +596,20 @@ async def purge_expired_graduates(
                     await _purge_expired_student_in_tx(cur, sid, suuid, files_to_unlink)
                     if suuid:
                         purged_uuids.append(str(suuid))
+
+            # SEC-07 Fail-Closed: Critical 감사 로그를 트랜잭션 내부(commit 직전)에 기록하여 실패 시 파기 롤백 보장
+            await record_audit_log(
+                conn,
+                actor=actor,
+                action_type=AuditAction.PII_PURGE,
+                target_type="students",
+                ip_address=get_client_ip(request),
+                details={
+                    "dry_run": False,
+                    "purged_students": purged_count,
+                    "planned_files": len(files_to_unlink),
+                },
+            )
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -589,14 +622,6 @@ async def purge_expired_graduates(
             await revoke_all_user_tokens(redis, suuid)
 
         deleted_files = await delete_upload_files_safely(files_to_unlink)
-        await record_audit_log(
-            conn,
-            actor=actor,
-            action_type=AuditAction.PII_PURGE,
-            target_type="students",
-            ip_address=get_client_ip(request),
-            details={"dry_run": False, "purged_students": purged_count, "deleted_files": deleted_files},
-        )
 
     return SrFormat.ok(
         data={"dry_run": req.dry_run, "expired_students": purged_count, "deleted_files": deleted_files},

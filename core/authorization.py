@@ -11,6 +11,7 @@ core/authorization.py - Meister V2 실시간 RBAC, Bug 8 학급 격리 및 Part 
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -277,7 +278,7 @@ async def authenticate_bearer_token(
     exp = int(float(payload["exp"]))
 
     # Fail-Closed Redis 단일 MGET 왕복 확인 (장애 시 StrictRedisWrapper가 RedisUnavailableError(503) 즉시 raise)
-    blacklisted, revoked_raw, is_exempt = await redis.mget(
+    blacklisted, revoked_raw, exempt_raw = await redis.mget(
         f"blacklist:{jti}",
         f"user_token_revoked_at:{user_uuid}",
         f"token_exempt:{jti}",
@@ -286,9 +287,29 @@ async def authenticate_bearer_token(
         raise AppException(ErrorCode.UNAUTHORIZED, "로그아웃되었거나 폐기된 토큰입니다.")
 
     if revoked_raw is not None:
-        revoked_at = float(revoked_raw.decode("utf-8") if isinstance(revoked_raw, bytes) else str(revoked_raw))
-        if iat <= revoked_at and not is_exempt:
+        revoked_str = (
+            revoked_raw.decode("utf-8") if isinstance(revoked_raw, bytes) else str(revoked_raw)
+        ).strip()
+        try:
+            revoked_at = float(revoked_str)
+        except ValueError as exc:
+            raise AppException(ErrorCode.TOKEN_REVOKED) from exc
+        if not math.isfinite(revoked_at):
             raise AppException(ErrorCode.TOKEN_REVOKED)
+        if iat <= revoked_at:
+            exempt_valid = False
+            if exempt_raw is not None:
+                exempt_str = (
+                    exempt_raw.decode("utf-8") if isinstance(exempt_raw, bytes) else str(exempt_raw)
+                ).strip()
+                if exempt_str and exempt_str != "1":
+                    try:
+                        exempt_ts = float(exempt_str)
+                        exempt_valid = math.isfinite(exempt_ts) and revoked_at <= exempt_ts
+                    except ValueError:
+                        exempt_valid = False
+            if not exempt_valid:
+                raise AppException(ErrorCode.TOKEN_REVOKED)
 
     actor = await _load_actor_from_db(conn, user_uuid, jti=jti, iat=iat, exp=exp, token=token)
 
