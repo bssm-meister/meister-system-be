@@ -916,8 +916,8 @@ async def force_change_password(
             target_name=actor.name,
             ip_address=client_ip,
         )
-        # VULN-13: 기존 세션 전역 무효화 이후 신규 Access/Refresh 발급(iat > user_token_revoked_at 보장)
-        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti, exempt_jti=new_access_jti)
+        # VULN-13: 기존 세션 전역 무효화 이후 신규 Access/Refresh 발급(iat > user_token_revoked_at 보장, token_exempt 미부여)
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
         await asyncio.sleep(0.001)
         new_access = create_access_token(actor.uuid, login_id=actor.id, role=actor.role, jti=new_access_jti)
         new_refresh = create_refresh_token(actor.uuid, jti=new_refresh_jti)

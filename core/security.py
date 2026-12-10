@@ -583,7 +583,7 @@ async def revoke_all_user_tokens(
     if current_jti:
         await redis.setex(f"blacklist:{current_jti}", access_ttl, "1")
     if exempt_jti:
-        await redis.setex(f"token_exempt:{exempt_jti}", access_ttl, "1")
+        await redis.setex(f"token_exempt:{exempt_jti}", access_ttl, now_ts)
 
 
 # ==============================================================================
