@@ -69,6 +69,17 @@ def apply_security_headers(headers: Any, request_id: str, is_https: bool = False
         headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
 
+def _extract_last_forwarded_proto(header_values: list[str]) -> str:
+    """모든 X-Forwarded-Proto 헤더를 결합한 뒤 신뢰 프록시가 기록한 우측 끝([-1]) 프로토콜을 반환합니다."""
+    tokens: list[str] = []
+    for raw in header_values:
+        for part in raw.split(","):
+            cleaned = part.strip().lower()
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens[-1] if tokens else ""
+
+
 class SecurityHeadersMiddleware:
     """모든 HTTP 응답(예외 응답 포함)에 보안 헤더 및 X-Request-ID를 주입하는 순수 ASGI 미들웨어."""
 
@@ -80,19 +91,25 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
-        raw_headers = dict(scope.get("headers") or [])
-        incoming_rid = raw_headers.get(b"x-request-id", b"").decode("latin-1", errors="ignore")
+        incoming_rid = ""
+        proto_values: list[str] = []
+        for h_key, h_val in scope.get("headers") or []:
+            key_lower = h_key.lower()
+            if key_lower == b"x-request-id" and not incoming_rid:
+                incoming_rid = h_val.decode("latin-1", errors="ignore")
+            elif key_lower == b"x-forwarded-proto":
+                proto_values.append(h_val.decode("latin-1", errors="ignore"))
+
         request_id = _resolve_request_id(incoming_rid)
         scope.setdefault("state", {})
         if isinstance(scope["state"], dict):
             scope["state"]["request_id"] = request_id
 
-        proto_raw = raw_headers.get(b"x-forwarded-proto", b"").decode("latin-1", errors="ignore")
-        proto_first = proto_raw.split(",")[0].strip().lower() if proto_raw else ""
+        proto_last = _extract_last_forwarded_proto(proto_values)
         client = scope.get("client")
         client_host = client[0] if isinstance(client, (tuple, list)) and client else None
         is_https = scope.get("scheme") == "https" or (
-            proto_first == "https" and is_trusted_proxy(client_host)
+            proto_last == "https" and is_trusted_proxy(client_host)
         )
 
         async def send_with_security_headers(message: dict[str, Any]) -> None:
@@ -123,9 +140,12 @@ def _is_https_request(request: Request) -> bool:
     client_host = request.client.host if request.client else None
     if not is_trusted_proxy(client_host):
         return False
-    proto_raw = request.headers.get("X-Forwarded-Proto", "")
-    proto_first = proto_raw.split(",")[0].strip().lower() if proto_raw else ""
-    return proto_first == "https"
+    proto_values = (
+        list(request.headers.getlist("X-Forwarded-Proto"))
+        if hasattr(request.headers, "getlist")
+        else ([v] if (v := request.headers.get("X-Forwarded-Proto")) else [])
+    )
+    return _extract_last_forwarded_proto(proto_values) == "https"
 
 
 def _with_security_headers(request: Request, response: JSONResponse) -> JSONResponse:

@@ -658,19 +658,35 @@ def _is_cloudflare_ip(ip_str: str | None) -> bool:
         ip_obj = ipaddress.ip_address(ip_str.strip())
     except ValueError:
         return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
     return any(ip_obj in net for net in _CLOUDFLARE_NETWORKS)
 
 
 def is_trusted_proxy(ip_str: str | None) -> bool:
-    """직접 연결 IP가 설정된 TRUSTED_PROXIES 목록/대역에 속하는지 엄격히 판별합니다."""
+    """직접 연결 IP가 설정된 TRUSTED_PROXIES 목록/대역에 속하는지 IP 정규화 기반으로 엄격히 판별합니다."""
     if not ip_str:
         return False
     ip_clean = ip_str.strip()
+    if not ip_clean:
+        return False
     cfg = get_settings()
 
     # 운영 환경에서는 Starlette TestClient 식별자를 절대 신뢰하지 않습니다.
     if cfg.is_production and ip_clean.lower() == "testclient":
         return False
+
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        ip_obj = ipaddress.ip_address(ip_clean)
+    except ValueError:
+        ip_obj = None
+
+    ip_v4_mapped = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else None
+    )
 
     for raw_entry in cfg.TRUSTED_PROXIES:
         net_str = raw_entry.strip()
@@ -678,11 +694,27 @@ def is_trusted_proxy(ip_str: str | None) -> bool:
             continue
         if cfg.is_production and net_str.lower() == "testclient":
             continue
-        if ip_clean == net_str:
-            return True
+        if ip_obj is None:
+            if ip_clean.lower() == net_str.lower():
+                return True
+            continue
         if "/" in net_str:
             try:
-                if ipaddress.ip_address(ip_clean) in ipaddress.ip_network(net_str, strict=False):
+                network = ipaddress.ip_network(net_str, strict=False)
+                if ip_obj in network or (ip_v4_mapped is not None and ip_v4_mapped in network):
+                    return True
+            except ValueError:
+                pass
+        else:
+            try:
+                entry_ip = ipaddress.ip_address(net_str)
+                if ip_obj == entry_ip or (ip_v4_mapped is not None and ip_v4_mapped == entry_ip):
+                    return True
+                if (
+                    isinstance(entry_ip, ipaddress.IPv6Address)
+                    and entry_ip.ipv4_mapped is not None
+                    and ip_obj == entry_ip.ipv4_mapped
+                ):
                     return True
             except ValueError:
                 pass
@@ -703,8 +735,15 @@ def _parse_valid_ip(raw_ip: str | None) -> str | None:
         return None
 
 
+def _get_header_list(headers: Any, name: str) -> list[str]:
+    if hasattr(headers, "getlist"):
+        return list(headers.getlist(name))
+    val = headers.get(name)
+    return [val] if val else []
+
+
 def get_client_ip(request: Request | None) -> str:
-    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 우측->좌측 XFF 파싱 및 CF 대역 검증을 강제합니다."""
+    """신뢰된 리버스 프록시 뒤에서만 프록시 헤더를 신뢰하며 다중 XFF 결합 우측->좌측 파싱 및 CF 대역 검증을 강제합니다."""
     if request is None or request.client is None or not request.client.host:
         return "unknown"
 
@@ -712,33 +751,37 @@ def get_client_ip(request: Request | None) -> str:
     if not is_trusted_proxy(direct_ip):
         return _parse_valid_ip(direct_ip) or direct_ip
 
-    forwarded = request.headers.get("X-Forwarded-For")
-    valid_xff: list[str] = []
+    xff_values = _get_header_list(request.headers, "X-Forwarded-For")
+    forwarded = ",".join(xff_values) if xff_values else ""
+    trusted_xff_reversed: list[str] = []
     xff_client_ip: str | None = None
     if forwarded:
-        valid_xff = [
-            parsed
-            for part in forwarded.split(",")
-            if (parsed := _parse_valid_ip(part)) is not None
-        ]
-        for candidate in reversed(valid_xff):
-            if not is_trusted_proxy(candidate):
-                xff_client_ip = candidate
+        raw_xff_tokens = [part.strip() for part in forwarded.split(",") if part.strip()]
+        for token in reversed(raw_xff_tokens):
+            parsed = _parse_valid_ip(token)
+            if parsed is None:
+                # 우측 홉이 유효한 IP가 아니면 좌측(스푸핑 가능) 홉을 신뢰하지 않고 즉시 중단
+                break
+            trusted_xff_reversed.append(parsed)
+            if not is_trusted_proxy(parsed):
+                xff_client_ip = parsed
                 break
 
     cfg = get_settings()
     if cfg.TRUST_CLOUDFLARE_HEADERS:
-        cf_ip = _parse_valid_ip(request.headers.get("CF-Connecting-IP"))
+        cf_values = _get_header_list(request.headers, "CF-Connecting-IP")
+        cf_ip = _parse_valid_ip(cf_values[-1]) if cf_values else None
         if cf_ip and (_is_cloudflare_ip(direct_ip) or _is_cloudflare_ip(xff_client_ip)):
             return cf_ip
 
     # X-Forwarded-For 우측->좌측 비신뢰 홉을 X-Real-IP보다 우선하여 헤더 스푸핑을 방어합니다.
     if xff_client_ip:
         return xff_client_ip
-    if valid_xff:
-        return valid_xff[0]
+    if trusted_xff_reversed:
+        return trusted_xff_reversed[-1]
 
-    real_ip = _parse_valid_ip(request.headers.get("X-Real-IP"))
+    real_ip_values = _get_header_list(request.headers, "X-Real-IP")
+    real_ip = _parse_valid_ip(real_ip_values[-1]) if real_ip_values else None
     if real_ip:
         return real_ip
 
