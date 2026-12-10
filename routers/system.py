@@ -6,6 +6,7 @@ routers/system.py - Part A 관리자 운영, 코드북, 감사 로그, 스토리
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 import string
 import time
@@ -22,7 +23,7 @@ from core.audit import AuditAction, record_audit_log
 from core.authorization import Actor, get_current_user, require_roles
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
-from core.exceptions import AppException, ErrorCode
+from core.exceptions import AppException, ErrorCode, RedisUnavailableError
 from core.pagination import build_page_metadata
 from core.security import check_rate_limit, get_client_ip, hash_password, revoke_all_user_tokens
 from core.storage import delete_upload_files_safely, find_and_clean_orphan_files
@@ -30,6 +31,7 @@ from schemas.auth import StorageGcRequest, SystemPurgeRequest
 from schemas.common import SrFormat
 
 system_router = APIRouter(tags=["Part A - Platform & Auth"])
+logger = logging.getLogger("meister.system")
 
 _AUDIT_SORT_MAP: dict[tuple[str, str], str] = {
     ("created_at", "desc"): "created_at DESC, log_id DESC",
@@ -118,6 +120,15 @@ async def admin_reset_password(
     finally:
         with contextlib.suppress(Exception):
             await conn.autocommit(True)
+
+    try:
+        await redis.delete(f"login_lockout:{user_uuid}", f"login_fail:{user_uuid}")
+    except (RedisUnavailableError, OSError, TimeoutError, RuntimeError) as exc:
+        logger.warning(
+            "관리자 비밀번호 초기화 후 로그인 잠금 해제 실패 (user_uuid=%s, exc=%s)",
+            user_uuid,
+            type(exc).__name__,
+        )
 
     return SrFormat.ok(
         data={

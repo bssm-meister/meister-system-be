@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import hmac
 import json
 import os
 import time
@@ -237,28 +238,36 @@ class InMemoryRawRedis:
             self._store[q_key] = (str(nxt_val), exp)
             return nxt_val
 
-        # 3) OTP attempt tracker script
+        # 3) OTP attempt tracker script (atomic compare + DEL inside Lua)
         if "MAX_ATTEMPTS" in script:
             otp_key, attempts_key = keys[0], keys[1]
             max_attempts = int(args[0])
+            submitted = args[1] if len(args) > 1 else ""
             otp = await self.get(otp_key)
             if not otp:
-                return ["MISSING", 0, ""]
+                return ["MISSING", 0]
+            otp_clean = otp.strip()
             attempts = await self.incr(attempts_key)
             otp_ttl = await self.ttl(otp_key)
-            if attempts == 1 and otp_ttl > 0:
+            if otp_ttl > 0 and (attempts == 1 or await self.ttl(attempts_key) < 0):
                 await self.expire(attempts_key, otp_ttl)
             if attempts > max_attempts:
                 await self.delete(otp_key, attempts_key)
-                return ["MAX_ATTEMPTS", attempts, ""]
-            return ["OK", attempts, otp]
+                return ["MAX_ATTEMPTS", attempts]
+            if otp_clean and hmac.compare_digest(otp_clean.encode("utf-8"), submitted.encode("utf-8")):
+                await self.delete(otp_key, attempts_key)
+                return ["MATCH", attempts]
+            if attempts >= max_attempts:
+                await self.delete(otp_key, attempts_key)
+                return ["MAX_ATTEMPTS", attempts]
+            return ["MISMATCH", attempts]
 
         # 4) Rate limit script
         if "INCR" in script and "EXPIRE" in script:
             rl_key = keys[0]
             win_sec = int(args[0])
             cur = await self.incr(rl_key)
-            if cur == 1:
+            if cur == 1 or await self.ttl(rl_key) < 0:
                 await self.expire(rl_key, win_sec)
             return cur
 

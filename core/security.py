@@ -322,7 +322,7 @@ return 'PATH_MISMATCH'
 
 _LUA_RATE_LIMIT = """
 local current = redis.call('INCR', KEYS[1])
-if current == 1 then
+if current == 1 or redis.call('TTL', KEYS[1]) < 0 then
     redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
 end
 return current
@@ -331,18 +331,46 @@ return current
 _LUA_OTP_ATTEMPT = """
 local otp = redis.call('GET', KEYS[1])
 if not otp then
-    return {'MISSING', 0, ''}
+    return {'MISSING', 0}
 end
+local max_attempts = tonumber(ARGV[1]) or 5
+local submitted = tostring(ARGV[2] or '')
+otp = string.match(otp, '^%s*(.-)%s*$') or ''
+
 local attempts = redis.call('INCR', KEYS[2])
 local otp_ttl = redis.call('TTL', KEYS[1])
-if attempts == 1 and otp_ttl > 0 then
+if otp_ttl > 0 and (attempts == 1 or redis.call('TTL', KEYS[2]) < 0) then
     redis.call('EXPIRE', KEYS[2], otp_ttl)
 end
-if attempts > tonumber(ARGV[1]) then
+if attempts > max_attempts then
     redis.call('DEL', KEYS[1], KEYS[2])
-    return {'MAX_ATTEMPTS', attempts, ''}
+    return {'MAX_ATTEMPTS', attempts}
 end
-return {'OK', attempts, otp}
+
+local len_a = #otp
+local len_b = #submitted
+local len_diff = len_a - len_b
+local diff = len_diff * len_diff
+local cmp_len = len_a
+if len_b > cmp_len then
+    cmp_len = len_b
+end
+for i = 1, cmp_len do
+    local ba = string.byte(otp, i) or 0
+    local bb = string.byte(submitted, i) or 0
+    local d = ba - bb
+    diff = diff + d * d
+end
+
+if diff == 0 and len_a > 0 then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return {'MATCH', attempts}
+end
+if attempts >= max_attempts then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return {'MAX_ATTEMPTS', attempts}
+end
+return {'MISMATCH', attempts}
 """
 
 _LUA_CONSUME_ONCE = """
@@ -500,6 +528,15 @@ async def consume_download_ticket(
     }
 
 
+async def increment_counter_with_ttl(
+    redis: Any,
+    key: str,
+    ttl_seconds: int,
+) -> int:
+    """원자적 Lua `INCR` + `EXPIRE`로 카운터를 증가시키고 현재 값을 반환합니다."""
+    return int(await redis.eval(_LUA_RATE_LIMIT, 1, key, str(int(ttl_seconds))))
+
+
 async def check_rate_limit(
     redis: Any,
     key: str,
@@ -510,7 +547,7 @@ async def check_rate_limit(
     원자적 Lua `INCR` + `EXPIRE` 기반 Rate Limit 검사.
     초과 시 `429 RATE_LIMIT_EXCEEDED`를 발생시킵니다.
     """
-    current = int(await redis.eval(_LUA_RATE_LIMIT, 1, key, str(window_seconds)))
+    current = await increment_counter_with_ttl(redis, key, window_seconds)
     if current > limit:
         raise AppException(ErrorCode.RATE_LIMIT_EXCEEDED)
     return current
@@ -524,30 +561,27 @@ async def verify_and_track_otp_attempt(
     max_attempts: int = 5,
 ) -> None:
     """
-    원자적 Lua 스크립트로 OTP 조회 및 시도 횟수를 추적하고 `hmac.compare_digest`로 상수시간 검증합니다.
-    5회 초과 또는 5회차 오답 시 OTP 및 시도 키를 즉시 삭제하고 `400 OTP_MAX_ATTEMPTS_EXCEEDED`를 반환합니다.
+    원자적 Lua 스크립트 내부에서 OTP 상수시간 비교, 시도 횟수 추적 및 즉시 삭제를 단일 왕복으로 수행합니다.
+    일치 또는 5회차 오답/초과 시 OTP 및 시도 키를 Lua 내부에서 원자적으로 삭제합니다.
     """
-    raw_result = await redis.eval(_LUA_OTP_ATTEMPT, 2, otp_key, attempts_key, str(max_attempts))
-    if not isinstance(raw_result, (list, tuple)) or len(raw_result) < 3:
+    submitted = "" if submitted_code is None else str(submitted_code).strip()
+    raw_result = await redis.eval(
+        _LUA_OTP_ATTEMPT,
+        2,
+        otp_key,
+        attempts_key,
+        str(int(max_attempts)),
+        submitted,
+    )
+    if not isinstance(raw_result, (list, tuple)) or len(raw_result) < 2:
         raise AppException(ErrorCode.INVALID_OTP_CODE)
 
     status = raw_result[0].decode("utf-8") if isinstance(raw_result[0], bytes) else str(raw_result[0])
-    attempts = int(raw_result[1])
-    stored_otp = raw_result[2].decode("utf-8") if isinstance(raw_result[2], bytes) else str(raw_result[2])
 
-    if status == "MISSING":
-        raise AppException(ErrorCode.INVALID_OTP_CODE)
+    if status == "MATCH":
+        return
     if status == "MAX_ATTEMPTS":
         raise AppException(ErrorCode.OTP_MAX_ATTEMPTS_EXCEEDED)
-
-    if constant_time_equals(stored_otp.strip(), str(submitted_code).strip()):
-        await redis.delete(otp_key, attempts_key)
-        return
-
-    if attempts >= max_attempts:
-        await redis.delete(otp_key, attempts_key)
-        raise AppException(ErrorCode.OTP_MAX_ATTEMPTS_EXCEEDED)
-
     raise AppException(ErrorCode.INVALID_OTP_CODE)
 
 
