@@ -13,6 +13,8 @@ import io
 import ipaddress
 import re
 import socket
+import stat
+import struct
 import time
 import zipfile
 import zlib
@@ -67,11 +69,15 @@ def sanitize_excel_row(row: Sequence[Any]) -> list[Any]:
 DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES: int = 52_428_800  # 50MB
 DEFAULT_MAX_ZIP_RATIO: float = 100.0
 DEFAULT_MAX_ZIP_ENTRIES: int = 1000
+DEFAULT_MAX_XLSX_UNCOMPRESSED_BYTES: int = 20_971_520  # 20MB (OOXML DOM 메모리 팽창 방어)
+DEFAULT_MAX_XLSX_XML_ENTRY_BYTES: int = 10_485_760  # 10MB (sharedStrings/styles 등 단일 XML 상한)
 DEFAULT_MAX_XLSX_SHEETS: int = 20
 DEFAULT_MAX_XLSX_ROWS: int = 10_000
 DEFAULT_MAX_XLSX_COLS: int = 100
 DEFAULT_MAX_XLSX_TOTAL_CELLS: int = 200_000
 DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS: float = 10.0
+
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:")
 
 
 def _measure_archive_size(source: bytes | bytearray | io.BytesIO | str | Path) -> int:
@@ -89,16 +95,59 @@ def _measure_archive_size(source: bytes | bytearray | io.BytesIO | str | Path) -
     return 0
 
 
+def _assert_no_raw_nul_in_zip_filenames(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> None:
+    """
+    Python stdlib `zipfile.ZipInfo`는 파일명의 NUL(`\x00`) 이후를 자동 절단하므로,
+    Local File Header 및 Central Directory의 원시 파일명 바이트에서 `\x00` 포함 여부를 직접 검증합니다.
+    """
+    fp = getattr(zf, "fp", None)
+    if fp is None or not hasattr(fp, "seek") or not hasattr(fp, "read"):
+        return
+    saved_pos = fp.tell()
+    try:
+        for info in infos:
+            fp.seek(info.header_offset)
+            lfh = fp.read(30)
+            if len(lfh) == 30 and lfh[:4] == b"PK\x03\x04":
+                (fname_len,) = struct.unpack("<H", lfh[26:28])
+                raw_lfh_name = fp.read(fname_len)
+                if b"\x00" in raw_lfh_name:
+                    raise AppException(
+                        ErrorCode.INVALID_FILE_TYPE,
+                        "압축 파일 내부에 허용되지 않은 제어 문자(NUL)가 포함되어 있습니다.",
+                    )
+
+        start_dir = getattr(zf, "start_dir", None)
+        if isinstance(start_dir, int) and start_dir >= 0:
+            fp.seek(start_dir)
+            for _ in range(len(infos)):
+                cd = fp.read(46)
+                if len(cd) < 46 or cd[:4] != b"PK\x01\x02":
+                    break
+                fn_len, ex_len, cm_len = struct.unpack("<HHH", cd[28:34])
+                raw_cd_name = fp.read(fn_len)
+                if b"\x00" in raw_cd_name:
+                    raise AppException(
+                        ErrorCode.INVALID_FILE_TYPE,
+                        "압축 파일 내부에 허용되지 않은 제어 문자(NUL)가 포함되어 있습니다.",
+                    )
+                if ex_len or cm_len:
+                    fp.seek(ex_len + cm_len, io.SEEK_CUR)
+    finally:
+        fp.seek(saved_pos)
+
+
 def validate_zip_bomb(
     source: bytes | bytearray | io.BytesIO | str | Path,
     *,
     max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
     max_ratio: float = DEFAULT_MAX_ZIP_RATIO,
     max_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
+    max_entry_uncompressed_bytes: int | None = None,
 ) -> dict[str, Any]:
     """
-    `.zip`/`.xlsx` 아카이브의 엔트리 수, 압축 해제 총 크기, 압축률(Zip Bomb),
-    엔트리 경로 순회(`../`)를 사전 검증합니다.
+    `.zip`/`.xlsx` 아카이브의 엔트리 수, 압축 해제 총 크기, 단일 엔트리 크기, 압축률(Zip Bomb),
+    엔트리 경로 순회(`../`·Windows 드라이브·NUL) 및 Unix 심볼릭 링크를 사전 검증합니다.
     """
     actual_archive_size = _measure_archive_size(source)
     file_obj: Any = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
@@ -111,20 +160,45 @@ def validate_zip_bomb(
                     f"압축 파일 내 항목 수가 허용 한도({max_entries}개)를 초과했습니다.",
                 )
 
+            _assert_no_raw_nul_in_zip_filenames(zf, infos)
+
             total_uncompressed = 0
             total_compressed = 0
             chunk_size = 65536
             for info in infos:
-                norm_name = info.filename.replace("\\", "/")
-                if norm_name.startswith("/") or ".." in norm_name.split("/"):
+                raw_name = info.filename
+                if "\x00" in raw_name:
+                    raise AppException(
+                        ErrorCode.INVALID_FILE_TYPE,
+                        "압축 파일 내부에 허용되지 않은 제어 문자(NUL)가 포함되어 있습니다.",
+                    )
+                unix_mode = info.external_attr >> 16
+                if (
+                    stat.S_ISLNK(unix_mode)
+                    or stat.S_ISFIFO(unix_mode)
+                    or stat.S_ISBLK(unix_mode)
+                    or stat.S_ISCHR(unix_mode)
+                    or stat.S_ISSOCK(unix_mode)
+                ):
+                    raise AppException(
+                        ErrorCode.INVALID_FILE_TYPE,
+                        "압축 파일 내부에 허용되지 않은 심볼릭 링크 또는 특수 파일이 포함되어 있습니다.",
+                    )
+                norm_name = raw_name.replace("\\", "/")
+                path_parts = norm_name.split("/")
+                non_dot_parts = [part for part in path_parts if part not in ("", ".")]
+                if (
+                    norm_name.startswith("/")
+                    or _WIN_DRIVE_PATH_RE.match(norm_name)
+                    or (non_dot_parts and _WIN_DRIVE_PATH_RE.match(non_dot_parts[0]))
+                    or ".." in path_parts
+                ):
                     raise AppException(
                         ErrorCode.INVALID_FILE_TYPE,
                         "압축 파일 내부에 허용되지 않은 경로 탐색 문자가 포함되어 있습니다.",
                     )
                 total_compressed += max(0, int(info.compress_size))
-                # Central Directory 헤더(info.file_size)는 위조 가능하므로 실제 스트리밍 압축 해제로 바이트 수를 측정합니다.
-                if info.is_dir():
-                    continue
+                # Central Directory 헤더(info.file_size) 및 디렉터리 표기('/')는 위조 가능하므로 모든 엔트리를 스트리밍 검증합니다.
                 entry_actual = 0
                 with zf.open(info, "r") as member_fp:
                     while True:
@@ -132,17 +206,29 @@ def validate_zip_bomb(
                         if not chunk:
                             break
                         entry_actual += len(chunk)
+                        if max_entry_uncompressed_bytes is not None and entry_actual > max_entry_uncompressed_bytes:
+                            raise AppException(
+                                ErrorCode.FILE_TOO_LARGE,
+                                "압축 파일 내 단일 항목의 압축 해제 용량이 허용 한도를 초과했습니다.",
+                            )
                         total_uncompressed += len(chunk)
                         if total_uncompressed > max_uncompressed_bytes:
                             raise AppException(
                                 ErrorCode.FILE_TOO_LARGE,
-                                "압축 해제 용량이 최대 허용 한도(50MB)를 초과했습니다.",
+                                "압축 해제 용량이 최대 허용 한도를 초과했습니다.",
                             )
+                if info.is_dir() and (entry_actual > 0 or int(info.file_size) > 0):
+                    raise AppException(
+                        ErrorCode.INVALID_FILE_TYPE,
+                        "압축 파일 내부에 비정상적인 디렉터리 항목 데이터가 포함되어 있습니다.",
+                    )
                 # 헤더가 실제보다 더 큰 값을 선언한 경우도 방어적으로 상한 확인
-                if int(info.file_size) > max_uncompressed_bytes:
+                if int(info.file_size) > max_uncompressed_bytes or (
+                    max_entry_uncompressed_bytes is not None and int(info.file_size) > max_entry_uncompressed_bytes
+                ):
                     raise AppException(
                         ErrorCode.FILE_TOO_LARGE,
-                        "압축 해제 용량이 최대 허용 한도(50MB)를 초과했습니다.",
+                        "압축 해제 용량이 최대 허용 한도를 초과했습니다.",
                     )
 
             if actual_archive_size > 0 and total_compressed > 0:
@@ -185,12 +271,13 @@ def validate_xlsx_workbook_limits(
     max_cols: int = DEFAULT_MAX_XLSX_COLS,
     max_total_cells: int = DEFAULT_MAX_XLSX_TOTAL_CELLS,
     timeout_seconds: float = DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS,
-    max_uncompressed_bytes: int = DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES,
+    max_uncompressed_bytes: int = DEFAULT_MAX_XLSX_UNCOMPRESSED_BYTES,
+    max_xml_entry_bytes: int = DEFAULT_MAX_XLSX_XML_ENTRY_BYTES,
     max_ratio: float = DEFAULT_MAX_ZIP_RATIO,
 ) -> dict[str, Any]:
     """
-    `.xlsx` 파일에 대해 Zip Bomb 검증 후 `openpyxl(..., read_only=True, data_only=True)`로
-    최대 시트 수·행 수·열 수 상한을 검증합니다.
+    `.xlsx` 파일에 대해 강화된 XML 압축 해제 메모리 상한으로 Zip Bomb 검증 후
+    `openpyxl(..., read_only=True, data_only=True)`로 최대 시트 수·행 수·열 수·총 셀 수 상한을 검증합니다.
     """
     import openpyxl
 
@@ -198,6 +285,7 @@ def validate_xlsx_workbook_limits(
         source,
         max_uncompressed_bytes=max_uncompressed_bytes,
         max_ratio=max_ratio,
+        max_entry_uncompressed_bytes=max_xml_entry_bytes,
     )
     if isinstance(source, (bytes, bytearray)):
         file_obj: Any = io.BytesIO(source)
