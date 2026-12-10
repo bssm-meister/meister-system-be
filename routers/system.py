@@ -517,6 +517,22 @@ async def purge_soft_deleted_records(
                         if suuid:
                             purged_uuids.append(str(suuid))
 
+            # SEC-07 Fail-Closed: Critical 감사 로그를 트랜잭션 내부(commit 직전)에 기록하여 실패 시 파기 롤백 보장
+            audit_counts = {k: v for k, v in results.items() if k != "deleted_files"}
+            await record_audit_log(
+                conn,
+                actor=actor,
+                action_type=AuditAction.SYSTEM_PURGE,
+                target_type="system",
+                ip_address=get_client_ip(request),
+                details={
+                    "dry_run": False,
+                    "target": req.target,
+                    "retention_days": req.retention_days,
+                    **audit_counts,
+                    "planned_files": len(files_to_unlink),
+                },
+            )
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -529,14 +545,6 @@ async def purge_soft_deleted_records(
             await revoke_all_user_tokens(redis, suuid)
 
         results["deleted_files"] = await delete_upload_files_safely(files_to_unlink)
-        await record_audit_log(
-            conn,
-            actor=actor,
-            action_type=AuditAction.SYSTEM_PURGE,
-            target_type="system",
-            ip_address=get_client_ip(request),
-            details={"dry_run": False, "target": req.target, "retention_days": req.retention_days, **results},
-        )
 
     return SrFormat.ok(
         data={"dry_run": req.dry_run, **results},
@@ -588,6 +596,20 @@ async def purge_expired_graduates(
                     await _purge_expired_student_in_tx(cur, sid, suuid, files_to_unlink)
                     if suuid:
                         purged_uuids.append(str(suuid))
+
+            # SEC-07 Fail-Closed: Critical 감사 로그를 트랜잭션 내부(commit 직전)에 기록하여 실패 시 파기 롤백 보장
+            await record_audit_log(
+                conn,
+                actor=actor,
+                action_type=AuditAction.PII_PURGE,
+                target_type="students",
+                ip_address=get_client_ip(request),
+                details={
+                    "dry_run": False,
+                    "purged_students": purged_count,
+                    "planned_files": len(files_to_unlink),
+                },
+            )
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -600,14 +622,6 @@ async def purge_expired_graduates(
             await revoke_all_user_tokens(redis, suuid)
 
         deleted_files = await delete_upload_files_safely(files_to_unlink)
-        await record_audit_log(
-            conn,
-            actor=actor,
-            action_type=AuditAction.PII_PURGE,
-            target_type="students",
-            ip_address=get_client_ip(request),
-            details={"dry_run": False, "purged_students": purged_count, "deleted_files": deleted_files},
-        )
 
     return SrFormat.ok(
         data={"dry_run": req.dry_run, "expired_students": purged_count, "deleted_files": deleted_files},
