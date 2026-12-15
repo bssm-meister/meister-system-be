@@ -7285,7 +7285,7 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: 반편성 Excel (.xlsx)
+                  description: 반편성 Excel (.xlsx) 단일 시트, 최대 5000명. student_uid, grade, class_no, number 필수, department 선택.
                 target_year:
                   type: integer
                   example: 2027
@@ -7405,7 +7405,7 @@ paths:
       tags:
       - Part D - Admin Ops & AI
       summary: '진급 Step 4-1: 교사 담임/위임 권한 재배정'
-      description: 새 학년도에 맞춰 교사의 담당 학년/반, 직책(정담임/부담임/일반교사) 및 관리자 위임 권한을 일괄 재배정합니다.
+      description: 현재 관리자의 미리보기 명단에 교사 배정안을 저장합니다. 학급과 위임 권한은 진급 확정 시 반영합니다.
       requestBody:
         required: true
         content:

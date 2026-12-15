@@ -4196,11 +4196,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
  기준 복제 (Step 1)          Dry-Run 시뮬레이션           관리자 수동 예외 보정             교사 담임/위임 권한 갱신
 ```
 
-1. **Step 1: 대상연도 준비 (`POST /api/v2/admin/promotion/prepare`)**:
+1. **Step 1: 대상연도 준비 (`POST /api/v2/admin/promotions/prepare`)**:
    - 신규 학년도 레코드 생성, 직전 학년도 기준 자동 복제(Bug 7 방지), 이전 학적 스냅샷 동결.
-2. **Step 2: 새 학년도 반편성 Excel 업로드 (`POST /api/v2/admin/promotion/upload-roster`)**:
+2. **Step 2: 새 학년도 반편성 Excel 업로드 (`POST /api/v2/admin/promotions/assignments/upload`)**:
    - 교육청/학교 표준 반편성 엑셀 파일을 업로드하여 파싱 및 임시 버퍼 적재.
-3. **Step 3: 진급 시뮬레이션 미리보기 및 학적 변동자 검수 (`GET /preview`, `PATCH /status`)**:
+3. **Step 3: 진급 시뮬레이션 미리보기 및 학적 변동자 검수 (`POST /preview`, `PATCH /students/{student_id}/status`)**:
    - **Dry-Run 엔진 동작**: 불변 고유키를 기준으로 전교생을 다음 6개 그룹으로 자동 분류:
      * `normal_promoted`: 정상 진급자 (1학년 → 2학년, 2학년 → 3학년)
      * `graduated`: 3학년 졸업 처리 대상자 (`retention_until` 2년 자동 부여)
@@ -4209,7 +4209,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
      * `repeater`: 유급자 (동일 학년 잔류)
      * `leave_or_dropout`: 휴학생 및 자퇴생
    - 관리자는 모달 화면에서 변동자의 학적 상태(`enrollment_status`)를 검수 및 최종 보정.
-4. **Step 4: 교사 권한 재배정 및 진급 최종 확정 (`PATCH /teachers-mapping`, `POST /confirm`)**:
+4. **Step 4: 교사 권한 재배정 및 진급 최종 확정 (`POST /teachers/reassign`, `POST /confirm`)**:
    - 새 학년도 담임/부담임 학급 및 일반교사·관리자 위임 권한을 일괄 매핑한 후 단일 트랜잭션으로 진급을 영구 확정.
 
 ---
@@ -4217,7 +4217,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ## 2. 졸업생 2년 보관 규정 (`retention_until`) 및 아카이빙/GC
 
 개인정보 보호법 및 학교 규정에 따라 졸업생 데이터의 수명 주기를 엄격히 제어합니다:
-- **2년 보관 기한**: 3학년 졸업 시점(`enrollment_status = 'GRADUATED'`)에 `retention_until = 졸업일자 + 2년(730일)`을 자동 산정하여 기록.
+- **2년 보관 기한**: 3학년 졸업 시점(`enrollment_status = 'GRADUATED'`)에 `retention_until = 졸업일자 + 2년`을 자동 산정하여 기록.
 - **2년 내 조회**: 취업 추천, 졸업증명 및 역량인증 확인을 위해 2년간 읽기 전용으로 안전하게 보관 조회(`GET /api/v2/admin/graduates`).
 - **만료 데이터 영구 정리 GC (`POST /api/v2/admin/graduates/purge`)**:
   - `retention_until < NOW()`인 졸업생의 주민번호, 연락처 등 민감 개인정보를 영구 익명화/삭제하고, 연결된 증빙 첨부파일을 스토리지에서 영구 제거.
@@ -4288,6 +4288,14 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ---
 
 ## 9. 파트 D 엔드포인트 상세 명세
+
+진급 요청은 관리자별로 관리하며, 이전 학년도는 ACTIVE, 대상은 바로 다음 학년도여야 합니다. 준비 시 이전 학적을 보관하고 대상 학년도를 GRACE_PERIOD로 생성합니다.
+
+- 한 시트에 최대 5,000명을 입력합니다. 첫 행은 `student_uid, grade, class_no, number` 및 선택 열 `department`입니다. 한글 열 이름은 학생고유번호, 학년, 반, 번호, 학과입니다. 앞자리가 0인 고유번호는 텍스트로 저장합니다.
+- 저장된 학생과 고유번호로 매칭합니다. 미등록 학생은 먼저 명단에 등록한 뒤 다시 업로드합니다. 같은 관리자가 동일 학년도에 재업로드하면 이전 토큰은 무효화됩니다. 유효기간은 24시간입니다.
+- 미리보기의 `needs_review`가 참인 학생은 상태를 지정합니다. 유급과 전입을 승인할 때는 ENROLLED를 사용합니다. 미매칭, 미검수, 원본 학적 변경 시 확정을 차단합니다.
+- 교사 배정안은 해당 관리자가 마지막으로 미리보기한 유효 명단에 저장합니다. 기존 위임 보유자를 포함하고 권한을 해제할 때는 빈 배열을 전달합니다. 최종 확정 시에만 학적, 교사 배정, 위임 권한을 반영하고 이전 연도를 CLOSED, 대상 연도를 ACTIVE로 전환합니다.
+- 졸업·전출·자퇴일은 확정일(한국 시간), 보존 만료일은 그로부터 달력상 2년 후입니다. 졸업 시 확정된 최종 인증 스냅샷은 보존합니다.
 
 ### [PROM-01] 진급 Step 1: 대상연도 준비 및 기준 복제
 - **Method & Path**: `POST /api/v2/admin/promotions/prepare`
@@ -4501,7 +4509,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
             "position": { "type": "string", "enum": ["정담임", "부담임", "일반교사"] },
             "delegated_permissions": {
               "type": "array",
-              "items": { "type": "string", "enum": ["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE"] }
+              "items": { "type": "string", "enum": ["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE", "DEMERIT_ALERT_RECEIVER"] }
             }
           },
           "required": ["teacher_id", "position"]
@@ -4531,7 +4539,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "status": 200,
     "code": "SUCCESS",
-    "message": "교사 권한 및 배정이 성공적으로 갱신되었습니다.",
+    "message": "확정 시 반영할 교사 배정을 저장했습니다.",
     "data": {
       "target_year": 2027,
       "reassigned_count": 1
