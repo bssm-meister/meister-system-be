@@ -130,7 +130,12 @@ class SecurityHeadersMiddleware:
 
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 UPLOAD_MAX_BODY_BYTES = 51 * 1024 * 1024
-_UPLOAD_BODY_PATHS = frozenset({"/api/v2/uploads", "/api/v2/volunteer/plans", "/api/v2/volunteer/records"})
+_UPLOAD_BODY_PATHS = frozenset({
+    "/api/v2/uploads",
+    "/api/v2/volunteer/plans",
+    "/api/v2/volunteer/records",
+    "/api/v2/admin/promotions/assignments/upload",
+})
 
 
 class _BodyTooLargeError(Exception):

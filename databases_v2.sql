@@ -1,3 +1,5 @@
+SET NAMES utf8mb4;
+
 -- ============================================================================
 -- 마이스터 역량인증제 데이터베이스 스키마 v2.0 (MySQL 8.0+)
 -- V2 계약서(5대 영역·동적 급간·봉사시간 통합·상벌점·교사 위임 권한·일회용 임시 항목·낙관적 락·비동기 배치) 동기화
@@ -265,6 +267,10 @@ CREATE TABLE promotion_batches
   source_year_id    INT          NOT NULL COMMENT '이전 학년도 ID',
   target_year_id    INT          NOT NULL COMMENT '신규 학년도 ID',
   status            ENUM('PREVIEW', 'CONFIRMED', 'CANCELLED') NOT NULL DEFAULT 'PREVIEW' COMMENT '미리보기/확정/취소 상태',
+  roster_hash       BINARY(32)   NULL UNIQUE,
+  source_hash       BINARY(32)   NULL,
+  previewed_at      DATETIME     NULL,
+  teacher_mappings  JSON         NULL,
   uploaded_filename VARCHAR(255) NULL     COMMENT '업로드한 반편성 파일명',
   created_by        VARCHAR(36)  NULL     COMMENT '배치 생성 관리자 UUID',
   confirmed_by      VARCHAR(36)  NULL     COMMENT '최종 진급 확정 관리자 UUID',

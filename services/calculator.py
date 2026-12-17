@@ -19,6 +19,7 @@ from typing import Any
 from core.audit import record_audit_log
 from core.database import safe_close_connection
 from core.exceptions import AppException, ErrorCode
+from services.promotion_roster import freeze_promotion_source
 
 try:
     from asyncmy.cursors import DictCursor
@@ -1034,6 +1035,7 @@ async def copy_criteria_from_year(
     *,
     actor: Any | None = None,
     ip_address: str | None = None,
+    prepare_promotion: bool = False,
 ) -> dict[str, Any]:
     """
     V2 단일 트랜잭션 기준표 복제 (Bug 7 해결):
@@ -1055,6 +1057,11 @@ async def copy_criteria_from_year(
                         "SELECT year_id, status FROM academic_years WHERE year = %s LIMIT 1 FOR SHARE", (year,)
                     )
                 else:
+                    if prepare_promotion:
+                        await cur.execute(
+                            "INSERT INTO academic_years(year,status,is_activated) VALUES (%s,'GRACE_PERIOD',FALSE)",
+                            (target_year,),
+                        )
                     await cur.execute(
                         "SELECT year_id, status FROM academic_years WHERE year = %s LIMIT 1 FOR UPDATE", (year,)
                     )
@@ -1062,6 +1069,8 @@ async def copy_criteria_from_year(
                 if not row:
                     raise AppException(ErrorCode.NOT_FOUND, f"학년도({year})를 찾을 수 없습니다.")
                 locked[year] = row
+            if prepare_promotion and locked[source_year]["status"] != "ACTIVE":
+                raise AppException(ErrorCode.INACTIVE_YEAR)
             src_year_id = int(locked[source_year]["year_id"])
             tgt_row = locked[target_year]
             if tgt_row["status"] == "CLOSED":
@@ -1094,6 +1103,9 @@ async def copy_criteria_from_year(
             src_areas = await cur.fetchall() or []
             if not src_areas:
                 raise AppException(ErrorCode.NOT_FOUND, f"원본 학년도({source_year})에 복제할 기준이 없습니다.")
+
+            if prepare_promotion:
+                await freeze_promotion_source(cur, src_year_id, tgt_year_id, actor_uuid)
 
             # 1. certification_policies 복제
             await cur.execute(
@@ -1333,7 +1345,8 @@ async def copy_criteria_from_year(
 
         audit_actor = actor if actor is not None else ({"uuid": actor_uuid, "role": "system"} if actor_uuid else None)
         await record_audit_log(
-            conn, actor=audit_actor, action_type="COPY_CRITERIA", target_type="academic_years",
+            conn, actor=audit_actor, action_type="PROMOTION_PREPARE" if prepare_promotion else "COPY_CRITERIA",
+            target_type="academic_years",
             target_id=target_year, ip_address=ip_address,
             details={"source_year": source_year, "target_year": target_year}, raise_on_error=True,
         )
