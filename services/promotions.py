@@ -10,9 +10,10 @@ from core.exceptions import AppException, ErrorCode
 from schemas.common import KST, now_kst_iso
 from schemas.promotions import Confirmed, Prepared, Preview, Reassign, Reassigned, Reviewed, StudentView, Uploaded
 from services.calculator import copy_criteria_from_year
+from services.promotion_db import transaction
 from services.promotion_roster import classify
 from services.promotion_snapshot import save_graduation
-from services.years import transaction
+from services.years import ensure_ready
 
 STATES = {
     "PROMOTE": ("NORMAL_PROMOTED", "PROMOTED", "ENROLLED"),
@@ -38,7 +39,7 @@ async def prepare(conn, actor, body, ip):
             prepare_promotion=True,
         )
     except IntegrityError as exc:
-        if exc.args[0] == 1062:
+        if exc.args[:1] == (1062,):
             raise AppException(ErrorCode.CONFLICT) from exc
         raise
     return Prepared(target_year=body.target_year, copied_items_count=counts["copied_items_count"])
@@ -104,7 +105,7 @@ async def upload(conn, actor, year, roster, ip):
         keys = set(roster) | {k for k, v in people.items() if v["record_id"]}
         await cur.execute(
             """UPDATE promotion_batches SET status='CANCELLED',teacher_mappings=NULL
-            WHERE target_year_id=%s AND created_by=%s AND status='PREVIEW'""",
+            WHERE target_year_id=%s AND created_by=%s AND status='PREVIEW' AND roster_hash IS NOT NULL""",
             (target, actor.uuid),
         )
         await cur.execute(
@@ -301,7 +302,14 @@ async def apply_teachers(cur, actor, target, body):
     granted = {row["teacher_id"] for row in await cur.fetchall()}
     if granted - {m.teacher_id for m in body.mappings}:
         raise AppException(ErrorCode.VALIDATION_ERROR, "기존 위임 권한 보유자의 배정을 확인하세요.")
+    # 대상 연도에서 교체되는 담임 직책만 비활성화합니다. 이전 연도 유예 심사 권한은 유지합니다.
     for m in body.mappings:
+        if m.grade is not None:
+            await cur.execute(
+                """UPDATE teacher_yearly_assignments SET is_active=FALSE
+                WHERE year_id=%s AND grade=%s AND `class`=%s AND position=%s AND teacher_id<>%s AND is_active=TRUE""",
+                (target, m.grade, m.class_num, m.position, m.teacher_id),
+            )
         await cur.execute(
             """INSERT INTO teacher_yearly_assignments(teacher_id,year_id,position,grade,`class`)
             VALUES (%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE position=%s,grade=%s,`class`=%s,is_active=TRUE""",
@@ -332,6 +340,7 @@ async def confirm(conn, actor, body, ip):
         keys = {i["student_uid"].casefold() for i in items} | {k for k, v in people.items() if v["record_id"]}
         if fingerprint(people, keys) != batch["source_hash"]:
             raise AppException(ErrorCode.CONFLICT, "학적이 변경되었습니다. 명단을 다시 업로드하세요.")
+        await ensure_ready(cur, target)
         await apply_teachers(cur, actor, target, Reassign.model_validate_json(batch["teacher_mappings"]))
         day = datetime.now(KST).date()
         created = 0
@@ -374,11 +383,11 @@ async def confirm(conn, actor, body, ip):
         )
         await cur.execute(
             """UPDATE promotion_batches SET status='CANCELLED',teacher_mappings=NULL
-            WHERE target_year_id=%s AND status='PREVIEW'""",
+            WHERE target_year_id=%s AND status='PREVIEW' AND roster_hash IS NOT NULL""",
             (target,),
         )
         await cur.execute(
-            "UPDATE academic_years SET status='CLOSED',is_activated=FALSE,archived_at=UTC_TIMESTAMP() WHERE year_id=%s",
+            "UPDATE academic_years SET status='GRACE_PERIOD',is_activated=FALSE,archived_at=NULL WHERE year_id=%s",
             (source,),
         )
         await cur.execute("UPDATE academic_years SET status='ACTIVE',is_activated=TRUE WHERE year_id=%s", (target,))

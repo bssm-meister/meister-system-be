@@ -1,9 +1,16 @@
-"""Freeze the admission cohort's cumulative result before closing the academic year."""
+"""Freeze the admission cohort's cumulative result at graduation."""
 
 import json
 
 from core.exceptions import AppException, ErrorCode
 from services.calculator import calculate_cumulative_certification
+
+
+def certification_grade(result):
+    if not result["graduationCertEligible"]:
+        return "미달성"
+    grades = {area["grade"] for area in result["areas"]}
+    return next(grade for grade in ("미달성", "B", "A", "S") if grade in grades)
 
 
 async def save_graduation(cur, student_id, actor_uuid, target_year):
@@ -45,7 +52,8 @@ async def save_graduation(cur, student_id, actor_uuid, target_year):
     groups = {g["group_id"]: g for g in await cur.fetchall()}
     bounds = (student_id, policy["year"], target_year)
     await cur.execute(
-        """SELECT s.item_id,s.activity_year_id,s.status_code,s.granted_score,i.name AS item_name,
+        """SELECT s.item_id,COALESCE(s.activity_year_id, a.year_id) AS activity_year_id,
+        s.status_code,s.granted_score,i.name AS item_name,
         i.max_score AS item_max_score,i.max_score_per_grade,i.max_count_per_year,i.rule_config,i.scoring_type,
         i.group_id,g.name AS group_name,a.area_id,a.name AS area_name
         FROM submissions s JOIN evaluation_items i ON i.item_id=s.item_id
@@ -70,20 +78,24 @@ async def save_graduation(cur, student_id, actor_uuid, target_year):
         AND v.is_counted_as_volunteer AND NOT v.is_disciplinary AND NOT v.is_deleted FOR SHARE""",
         bounds,
     )
+    volunteer_records = await cur.fetchall()
     result = calculate_cumulative_certification(
         areas,
         submissions,
         merits,
-        await cur.fetchall(),
+        volunteer_records,
         thresholds_by_area={a["area_id"]: a for a in areas},
         policy=policy,
         item_groups=groups,
         strict_thresholds=True,
     )
+    if result["pendingCount"] > 0 or any(row["status"] == "SUBMITTED" for row in volunteer_records):
+        raise AppException(ErrorCode.CONFLICT, "졸업 대상자의 증빙 및 봉사 실적 심사를 완료하세요.")
     values = (
         year_id,
         result["totalScore"],
         result["graduationCertEligible"],
+        certification_grade(result),
         json.dumps(result, ensure_ascii=False, default=str),
         actor_uuid,
         student_id,
@@ -91,14 +103,14 @@ async def save_graduation(cur, student_id, actor_uuid, target_year):
     if existing:
         await cur.execute(
             """UPDATE student_certification_snapshots SET policy_year_id=%s,total_score=%s,
-            is_certified=%s,area_scores_json=%s,finalized_by=%s,finalized_at=UTC_TIMESTAMP(),calculated_at=UTC_TIMESTAMP()
+            is_certified=%s,cert_grade=%s,area_scores_json=%s,finalized_by=%s,finalized_at=UTC_TIMESTAMP(),calculated_at=UTC_TIMESTAMP()
             WHERE student_id=%s AND snapshot_type='GRADUATION_FINAL'""",
             values,
         )
     else:
         await cur.execute(
             """INSERT INTO student_certification_snapshots
-            (policy_year_id,total_score,is_certified,area_scores_json,finalized_by,student_id,snapshot_type,finalized_at)
-            VALUES (%s,%s,%s,%s,%s,%s,'GRADUATION_FINAL',UTC_TIMESTAMP())""",
+            (policy_year_id,total_score,is_certified,cert_grade,area_scores_json,finalized_by,student_id,snapshot_type,finalized_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'GRADUATION_FINAL',UTC_TIMESTAMP())""",
             values,
         )

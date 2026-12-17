@@ -7313,7 +7313,7 @@ paths:
       tags:
       - Part D - Admin Ops & AI
       summary: '진급 Step 2: 반편성 엑셀 업로드'
-      description: 새 학년도 반편성 명렬 엑셀 파일을 업로드하여 불변 고유키 매칭 버퍼에 적재하고 roster_token을 발급받습니다.
+      description: 관리자 인증 후 최대 51 MiB의 요청 본문에서 명단을 읽고, 학생 고유번호로 매칭하여 roster_token을 발급합니다.
       requestBody:
         required: true
         content:
@@ -7324,9 +7324,11 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: 반편성 Excel (.xlsx) 단일 시트, 최대 5000명. student_uid, grade, class_no, number 필수, department 선택.
+                  description: 반편성 Excel (.xlsx) 최대 50 MiB, 단일 시트, 최대 5000명. student_uid, grade, class_no, number 필수, department 선택.
                 target_year:
                   type: integer
+                  minimum: 1000
+                  maximum: 9998
                   example: 2027
                   description: 대상 학년도
               required:
@@ -7345,6 +7347,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          description: 요청 본문 51 MiB 초과
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
   /admin/promotions/preview:
@@ -7396,7 +7400,13 @@ paths:
       summary: '진급 Step 3-1: 학적 변동자 상태 수동 지정'
       description: 진급 시뮬레이션 중 전입/전출/유급/휴학/자퇴 등 학적 변동자의 상태를 수동으로 지정하고 사유를 기록합니다.
       parameters:
-      - $ref: '#/components/parameters/StudentIdPath'
+      - name: student_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
       requestBody:
         required: true
         content:
@@ -7513,8 +7523,8 @@ paths:
       tags:
       - Part D - Admin Ops & AI
       summary: '진급 Step 4-2: 새 학년도 진급 최종 확정 처리'
-      description: 검수가 완료된 진급 시뮬레이션 데이터를 최종 확정하여 새 학년도 학적 레코드를 원자적으로 생성하고 학년/반/번호를
-        갱신합니다.
+      description: 대상 연도 인증 기준과 명단 검수를 검증하고 졸업 인증에 반영할 심사가 남아 있으면 확정을 차단합니다.
+        학적과 교사 배정을 함께 확정하고 이전 연도를 GRACE_PERIOD, 대상 연도를 ACTIVE로 전환합니다.
       requestBody:
         required: true
         content:

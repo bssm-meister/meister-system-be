@@ -1,10 +1,15 @@
 from io import BytesIO
+from time import monotonic
 
 from openpyxl import load_workbook
 from pydantic import ValidationError
 
 from core.exceptions import AppException, ErrorCode
-from core.security_utils import contains_excel_formula, validate_xlsx_workbook_limits
+from core.security_utils import (
+    DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS,
+    contains_excel_formula,
+    validate_xlsx_workbook_limits,
+)
 from schemas.promotions import RosterRow
 
 HEADERS = {"학생고유번호": "student_uid", "학년": "grade", "반": "class_no", "번호": "number", "학과": "department"}
@@ -15,8 +20,15 @@ def parse_roster(data: bytes) -> dict[str, RosterRow]:
         raise AppException(ErrorCode.INVALID_FILE_TYPE)
     try:
         validate_xlsx_workbook_limits(data, max_sheets=1, max_cols=5, max_rows=5001)
+        deadline = monotonic() + DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS
+
+        def check_timeout():
+            if monotonic() > deadline:
+                raise AppException(ErrorCode.VALIDATION_ERROR, "Excel 파일 파싱 제한 시간을 초과했습니다.")
+
         book = load_workbook(BytesIO(data), read_only=True, data_only=False, keep_links=False)
         try:
+            check_timeout()
             sheet = book.worksheets[0]
             sheet.reset_dimensions()
             rows = sheet.iter_rows()
@@ -27,6 +39,7 @@ def parse_roster(data: bytes) -> dict[str, RosterRow]:
             roster = {}
             seats = set()
             for index, cells in enumerate(rows, 2):
+                check_timeout()
                 if all(c.value is None for c in cells):
                     continue
                 if len(cells) > len(headers) or any(
@@ -37,6 +50,10 @@ def parse_roster(data: bytes) -> dict[str, RosterRow]:
                     k: c.value.strip() if isinstance(c.value, str) else c.value
                     for k, c in zip(headers, cells, strict=False)
                 }
+                for field in ("student_uid", "grade", "class_no", "number"):
+                    value = values.get(field)
+                    if isinstance(value, float) and value.is_integer():
+                        values[field] = int(value)
                 if type(values.get("student_uid")) is int:
                     values["student_uid"] = str(values["student_uid"])
                 try:
@@ -51,6 +68,7 @@ def parse_roster(data: bytes) -> dict[str, RosterRow]:
                     raise AppException(ErrorCode.VALIDATION_ERROR, f"{index}행의 학생 또는 자리가 중복됩니다.")
                 roster[key] = entry
                 seats.add(seat)
+            check_timeout()
             if not roster:
                 raise AppException(ErrorCode.VALIDATION_ERROR, "명단이 비어 있습니다.")
             return roster
