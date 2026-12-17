@@ -203,6 +203,9 @@ async def test_mysql_plan_lifecycle_scope_concurrency_and_audit_rollback(redis_w
                 first, transition_teacher, PaginationParams(), student_id=None, status=None, year=None
             )
         ).total == 101
+        await assert_grace_access_with_new_active(
+            first, teacher, many.items[1].plan_id, teacher_id, year_id, students[0], redis_wrapper
+        )
         await assert_review_revocation(first, second, teacher, many.items[0].plan_id, teacher_id, monkeypatch)
         redis_file = os.environ.get("PARTC_REDIS_CONFIG")
         if redis_file:
@@ -356,3 +359,43 @@ async def assert_upload_lifetime(first, cfg, student, payload, year_id, redis_fi
         pool.close()
         await pool.wait_closed()
         await raw.aclose()
+
+
+async def assert_grace_access_with_new_active(conn, teacher, plan_id, teacher_id, old_year, student_id, redis):
+    from services import volunteer_records as records
+
+    new_year = None
+    record_id = None
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT @@session.time_zone")
+            assert (await cur.fetchone())[0] == "+00:00"
+            await cur.execute("INSERT INTO academic_years (year,status,is_activated) VALUES (2027,'ACTIVE',TRUE)")
+            new_year = cur.lastrowid
+            await cur.execute(
+                """INSERT INTO teacher_yearly_assignments (teacher_id,year_id,position,grade,`class`)
+                   VALUES (%s,%s,'일반교사',NULL,NULL)""",
+                (teacher_id, new_year),
+            )
+            await cur.execute(
+                """INSERT INTO volunteer_records
+                   (student_id,year_id,semester,title,location_type,category,organization,activity_date,applied_hours)
+                   VALUES (%s,%s,2,'Test Record','OUTSCHOOL','GENERAL','Test Org','2026-12-14',1)""",
+                (student_id, old_year),
+            )
+            record_id = cur.lastrowid
+        fresh = await authenticate_bearer_token(token=create_access_token(teacher.uuid), conn=conn, redis=redis)
+        assert fresh.position == "일반교사" and fresh.year_id == new_year
+        assert (await service.get_plan(conn, fresh, plan_id)).plan_id == plan_id
+        assert (await records.get_record(conn, fresh, record_id)).volunteer_id == record_id
+        reviewed = await service.mutate_plan(
+            conn, fresh, plan_id, version=1, review=PlanReview(version=1, status="APPROVED")
+        )
+        assert reviewed.status == "APPROVED" and reviewed.version == 2
+    finally:
+        async with conn.cursor() as cur:
+            if record_id is not None:
+                await cur.execute("DELETE FROM volunteer_records WHERE volunteer_id=%s", (record_id,))
+            if new_year is not None:
+                await cur.execute("DELETE FROM teacher_yearly_assignments WHERE year_id=%s", (new_year,))
+                await cur.execute("DELETE FROM academic_years WHERE year_id=%s", (new_year,))

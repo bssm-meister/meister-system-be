@@ -607,7 +607,12 @@ def _extract_pass_grades(policy: dict[str, Any] | None) -> tuple[str, ...]:
         except json.JSONDecodeError:
             raw = None
     if isinstance(raw, (list, tuple)) and raw:
-        return tuple(str(g).strip().upper() for g in raw if str(g).strip())
+        declared = tuple(str(g).strip().upper() for g in raw if str(g).strip())
+        minimum = str(policy.get("required_min_area_grade") or "B").strip().upper()
+        allowed = {"S": ("S",), "A": ("S", "A"), "B": ("S", "A", "B")}.get(minimum)
+        if allowed is None or any(g not in ("S", "A", "B") for g in declared):
+            raise AppException(ErrorCode.CONFLICT, "인증 정책의 등급이 올바르지 않습니다.")
+        return tuple(g for g in allowed if g in declared)
     min_grade = str(policy.get("required_min_area_grade") or "B").strip().upper()
     if min_grade == "S":
         return ("S",)
@@ -754,11 +759,10 @@ def calculate_student_certification(
     min_total_score = (
         to_decimal(policy["min_total_score"]) if policy and policy.get("min_total_score") is not None else None
     )
-    min_achieved_area_count = (
-        int(policy["min_achieved_area_count"])
-        if policy and policy.get("min_achieved_area_count") is not None
-        else len(areas)
-    )
+    configured_count = policy.get("min_achieved_area_count") if policy else None
+    if configured_count is not None and (isinstance(configured_count, bool) or configured_count != 5):
+        raise AppException(ErrorCode.CONFLICT, "인증 정책은 전 영역 달성 기준(NULL 또는 5)만 허용합니다.")
+    min_achieved_area_count = 5
 
     area_results: list[dict[str, Any]] = []
     total_score = _ZERO

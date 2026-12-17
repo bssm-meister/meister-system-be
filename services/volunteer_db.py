@@ -5,7 +5,7 @@ from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanage
 from dataclasses import dataclass
 from typing import Any
 
-from core.database import get_db
+from core.database import get_db, safe_close_connection
 
 PlanDatabase = Callable[[], AbstractAsyncContextManager[Any]]
 
@@ -28,16 +28,30 @@ class PlanTransactionOutcome:
 
 @asynccontextmanager
 async def plan_transaction(conn: Any, outcome: PlanTransactionOutcome | None = None):
-    await conn.autocommit(False)
+    try:
+        await conn.autocommit(False)
+    except BaseException:
+        safe_close_connection(conn)
+        raise
     commit_started = False
+    failed = False
     try:
         yield
         commit_started = True
         await conn.commit()
     except BaseException:
-        await conn.rollback()
-        if outcome is not None and not commit_started:
-            outcome.rollback_confirmed = True
+        failed = True
+        try:
+            await conn.rollback()
+            if outcome is not None and not commit_started:
+                outcome.rollback_confirmed = True
+        except BaseException:  # noqa: BLE001 -- 정리 예외가 원본 예외/취소를 덮어쓰면 안 됩니다.
+            safe_close_connection(conn)
         raise
     finally:
-        await conn.autocommit(True)
+        try:
+            await conn.autocommit(True)
+        except BaseException:
+            safe_close_connection(conn)
+            if not failed:
+                raise

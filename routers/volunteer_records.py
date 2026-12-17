@@ -4,13 +4,14 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Form, Query, Request
 
-from core.authorization import Actor, require_roles
+from core.authorization import Actor
 from core.pagination import PaginationParams, build_page_metadata
 from routers.volunteer_guard import PlanGuardRoute
 from routers.volunteer_plans import Db, PlanId, Redis, require_plan_submitter
 from schemas.common import SrFormat
 from schemas.volunteer_records import RecordCreate, RecordDeleted, RecordList, RecordSource, RecordUpdate, RecordView
 from services import volunteer_records as service
+from services.volunteer_auth import require_roles
 from services.volunteer_db import PlanDatabase, get_plan_database
 
 volunteer_records_router = APIRouter(

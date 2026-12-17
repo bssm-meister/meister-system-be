@@ -12,7 +12,14 @@ from core.exceptions import AppException, ErrorCode
 PlanAuthorizer = Callable[[int, int], Awaitable[int]]
 
 
-async def precheck_reader(conn: Any, actor: Actor, *, year: int | None = None, request: Request | None = None) -> None:
+async def precheck_reader(
+    conn: Any,
+    actor: Actor,
+    *,
+    year: int | None = None,
+    for_resource: bool = False,
+    request: Request | None = None,
+) -> None:
     if actor.role == "admin":
         return
     if actor.role == "student":
@@ -21,22 +28,36 @@ async def precheck_reader(conn: Any, actor: Actor, *, year: int | None = None, r
         return
     if actor.role != "teacher" or actor.teachers_id is None:
         raise AppException(ErrorCode.FORBIDDEN)
-    # ACTIVE가 잠깐 0건이어도 최신 GRACE_PERIOD/학년도 배정을 실제 DB에서 복원합니다.
-    # ACTIVE의 일반교사가 과거 담임 이력만으로 현재 목록을 우회하지 못하게 연도를 먼저 고릅니다.
     async with conn.cursor(cursor=DictCursor) as cur:
-        await cur.execute(
-            """SELECT tya.year_id, tya.position, tya.grade, tya.`class` AS class_no
-               FROM teacher_yearly_assignments tya
-               JOIN academic_years ay ON ay.year_id = tya.year_id
-               JOIN teachers t ON t.teachers_id = tya.teacher_id
-               WHERE tya.teacher_id = %s AND tya.is_active = TRUE
-               AND COALESCE(t.is_deleted, FALSE) = FALSE
-               AND ay.year = COALESCE(%s, (
-                   SELECT year FROM academic_years
-                   ORDER BY (status = 'ACTIVE') DESC, (status = 'GRACE_PERIOD') DESC, year DESC LIMIT 1))
-               LIMIT 1""",
-            (actor.teachers_id, year),
-        )
+        if for_resource:
+            # 단건의 실제 연도/학급은 뒤의 범위 SQL과 코어 행 인가가 검사합니다.
+            # 현재 ACTIVE에서 일반교사여도 GRACE_PERIOD 담임이면 선행 가드를 통과합니다.
+            await cur.execute(
+                """SELECT tya.year_id, tya.position, tya.grade, tya.`class` AS class_no
+                   FROM teacher_yearly_assignments tya
+                   JOIN academic_years ay ON ay.year_id = tya.year_id
+                   JOIN teachers t ON t.teachers_id = tya.teacher_id
+                   WHERE tya.teacher_id = %s AND tya.is_active = TRUE
+                   AND COALESCE(t.is_deleted, FALSE) = FALSE
+                   AND ay.status IN ('ACTIVE', 'GRACE_PERIOD')
+                   AND tya.position IN ('정담임', '부담임')
+                   ORDER BY (ay.status = 'ACTIVE') DESC, ay.year DESC LIMIT 1""",
+                (actor.teachers_id,),
+            )
+        else:
+            await cur.execute(
+                """SELECT tya.year_id, tya.position, tya.grade, tya.`class` AS class_no
+                   FROM teacher_yearly_assignments tya
+                   JOIN academic_years ay ON ay.year_id = tya.year_id
+                   JOIN teachers t ON t.teachers_id = tya.teacher_id
+                   WHERE tya.teacher_id = %s AND tya.is_active = TRUE
+                   AND COALESCE(t.is_deleted, FALSE) = FALSE
+                   AND ay.year = COALESCE(%s, (
+                       SELECT year FROM academic_years
+                       ORDER BY (status = 'ACTIVE') DESC, (status = 'GRACE_PERIOD') DESC, year DESC LIMIT 1))
+                   LIMIT 1""",
+                (actor.teachers_id, year),
+            )
         assignment = await cur.fetchone()
     effective = actor.model_copy(update=assignment or {"position": "일반교사", "grade": None, "class_no": None})
     await resolve_teacher_scope(effective, conn, request=request)

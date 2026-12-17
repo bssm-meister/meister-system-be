@@ -187,7 +187,7 @@ async def list_records(
 
 
 async def get_record(conn: Any, actor: Actor, record_id: int, *, request: Request | None = None) -> RecordView:
-    await precheck_reader(conn, actor, request=request)
+    await precheck_reader(conn, actor, for_resource=True, request=request)
     async with plan_transaction(conn):
         row = await fetch_visible_record(conn, actor, record_id)
         await authorize_visible_plan(conn, actor, row, request=request)
@@ -207,7 +207,7 @@ async def mutate_record(
 ) -> RecordView | RecordDeleted:
     if actor.role != "student" and not (delete and actor.role == "admin"):
         raise AppException(ErrorCode.FORBIDDEN)
-    await precheck_reader(conn, actor, request=request)
+    await precheck_reader(conn, actor, for_resource=True, request=request)
     visible = await fetch_visible_record(conn, actor, record_id)
     async with plan_transaction(conn):
         # 연도 -> 행위자 -> 학생 독점 -> 학적 -> 실적. 공유 잠금 승격 교착을 피합니다.

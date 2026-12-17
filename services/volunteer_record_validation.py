@@ -6,6 +6,7 @@ from typing import Any
 
 from asyncmy.cursors import DictCursor
 
+from core.authorization import Actor, require_roles
 from core.exceptions import AppException, ErrorCode
 from services.volunteer_validation import validate_plan_hours
 
@@ -76,3 +77,31 @@ async def validate_linked_plan(conn: Any, row: dict) -> None:
         or plan["category"] != row["category"]
     ):
         raise AppException(ErrorCode.INVALID_PLAN_STATE)
+
+
+async def validate_reviewed_record_budget(
+    conn: Any,
+    actor: Actor,
+    row: dict,
+    *,
+    approved_hours: Decimal,
+    verified_is_holiday: bool = False,
+    verified_has_no_classes: bool = False,
+    verified_special_reason: str | None = None,
+) -> None:
+    """VOL-13~17 연동점: 학생 플래그 대신 담당 교사가 확인한 사유로 인정 시간을 재검사.
+
+    역할/행 인가·학생 FOR UPDATE 아래 호출해야 합니다. 이 함수는 승인/점수 쓰기를
+    수행하지 않으며, 미구현 심사 엔드포인트가 연결되었다고 간주하면 안 됩니다.
+    """
+    await require_roles("teacher", "admin")(actor=actor)
+    if row.get("is_disciplinary") or not row.get("is_counted_as_volunteer", True):
+        raise AppException(ErrorCode.VALIDATION_ERROR)
+    reviewed = {
+        **row,
+        "applied_hours": approved_hours,
+        "is_holiday": verified_is_holiday,
+        "has_no_classes": verified_has_no_classes,
+        "special_reason": verified_special_reason,
+    }
+    await validate_record_budget(conn, reviewed, exclude_id=int(row.get("volunteer_id") or 0))

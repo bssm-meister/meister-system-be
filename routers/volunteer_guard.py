@@ -6,7 +6,7 @@ from fastapi import Request
 from fastapi.routing import APIRoute
 from starlette.formparsers import MultiPartException
 
-from core.authorization import get_current_user, http_bearer
+from core.authorization import _require_access_credentials, get_current_user, http_bearer
 from core.database import get_redis
 from core.exceptions import AppException, ErrorCode
 from core.security import check_rate_limit
@@ -21,6 +21,7 @@ class PlanGuardRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def guarded(request: Request):
+            credentials = await _require_access_credentials(credentials=await http_bearer(request))
             # get_db 수명과 독립된 짧은 인증 세션. 테스트에서는 표준 override를 존중합니다.
             overrides = request.app.dependency_overrides
             redis_dependency = overrides.get(get_redis, get_redis)
@@ -28,9 +29,8 @@ class PlanGuardRoute(APIRoute):
             async with aclosing(redis_dependency()) as stream:
                 redis = await anext(stream)
                 async with database_dependency()() as conn:
-                    actor = await get_current_user(
-                        request=request, credentials=await http_bearer(request), conn=conn, redis=redis
-                    )
+                    actor = await get_current_user(request=request, credentials=credentials, conn=conn, redis=redis)
+                request.state.volunteer_actor = actor
                 await check_rate_limit(redis, f"rl:volunteer:requests:{actor.uuid}", limit=60, window_seconds=60)
                 if request.method in {"POST", "PATCH", "DELETE"}:
                     await check_rate_limit(redis, f"rl:volunteer:writes:{actor.uuid}", limit=20, window_seconds=60)

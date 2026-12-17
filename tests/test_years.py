@@ -95,6 +95,7 @@ async def test_change_audit_captures_previous_and_new_status(monkeypatch, previo
     conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
     audit = AsyncMock()
     monkeypatch.setattr(years, "record_audit_log", audit)
+    monkeypatch.setattr(years, "ensure_ready", AsyncMock())
     await years.change_year(
         conn, SimpleNamespace(uuid="user", role="admin"), 2027, ChangeYear(status="ACTIVE"), "127.0.0.1"
     )

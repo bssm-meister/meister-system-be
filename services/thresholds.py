@@ -60,7 +60,7 @@ async def load_thresholds(conn, year, grade):
             FROM academic_years y JOIN certification_areas a ON a.year_id=y.year_id
             JOIN area_grade_thresholds t ON t.year_id=y.year_id AND t.area_id=a.area_id
             WHERE ((%s IS NULL AND y.status='ACTIVE') OR y.year=%s)
-            AND ((%s IS NULL AND t.grade BETWEEN 1 AND 3) OR t.grade=%s)
+            AND ((%s IS NULL AND t.grade BETWEEN 0 AND 3) OR t.grade=%s)
             ORDER BY t.grade,a.display_order,a.area_id""",
             (year, year, grade, grade),
         )

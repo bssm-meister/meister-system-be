@@ -1167,6 +1167,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 
 ### [YRC-02] 신규 학년도 생성
+- CLOSED 직접 생성은 보관용으로 허용하며 이후 재개방은 지원하지 않는다. 신규 운영 준비는 GRACE_PERIOD를 사용한다.
 - **Method & Path**: `POST /api/v2/years`
 - **인가(RBAC)**: 관리자 전용 (`role == "admin"`)
 - **Request Body Example**:
@@ -1203,7 +1204,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "type": "object",
     "properties": {
-      "status": { "type": "string", "enum": ["PREPARING", "ACTIVE", "GRACE_PERIOD", "CLOSED"], "description": "학년도 운영 상태" },
+      "status": { "type": "string", "enum": ["ACTIVE", "GRACE_PERIOD", "CLOSED"], "description": "학년도 운영 상태" },
       "is_activated": { "type": "boolean", "description": "당해 활성 연도 여부" }
     },
     "required": ["status"]
@@ -2907,6 +2908,14 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - 변경은 연도→행위자/학생 학적/교사 배정→계획서 순으로 잠그고 코어 인가를 트랜잭션 안에서 다시 검증합니다. 첨부 처리 후에는 JWT·실시간 계정/역할·활성 연도를 재검증합니다.
 - 감사 로그는 IP·요청 ID·메서드·학생/학년도 PK·상태/버전 및 변경 전후를 남기고 이름·학번·본문·원본 파일명은 저장하지 않습니다. 순수 관리자 심사는 교사 FK인 `reviewer_id`에 UUID를 넣지 않고, 같은 트랜잭션의 `system_audit_logs.actor_uuid`와 `details.reviewer_uuid`·대상 계획서 ID·판정·버전으로 DB 추적합니다. 별도 스키마/마이그레이션 변경은 없습니다.
 - 조회와 변경 모두 감사 로그를 기록하며 변경과 동일 트랜잭션으로 묶습니다. 감사 기록 실패는 `500 INTERNAL_SERVER_ERROR`로 중단·롤백합니다. Redis 장애는 기존 인증 코어가 `503`으로 차단합니다.
+
+### 통합 감사 후속 규약 (Part C / issue #35)
+
+- `PlanGuardRoute`는 코어 `_require_access_credentials`로 DB/Redis 팩토리 획득 전에 Bearer/JWT 서명·만료를 검사합니다. 실시간 DB/Redis 검증으로 얻은 Actor는 `request.state`에 요청 단위로 보관하며 역할 검사는 코어에 위임합니다. 요청 간 인증 캐시는 사용하지 않습니다. 일반 조회/수정 및 파일 없는 계획 제출은 Actor DB 조회 1회이며 파일 업로드는 처리 후 세션 폐기 검증을 추가합니다.
+- 단건 계획/실적 조회와 계획 심사는 ACTIVE 또는 GRACE_PERIOD의 유효한 담임 배정을 선행 확인한 뒤, 실제 리소스의 학년도·학급을 범위 SQL과 코어 행 인가로 검사합니다. 현재 ACTIVE에서는 일반교사여도 이전 GRACE_PERIOD 담당 학급은 접근 가능합니다. 기본 목록은 기존 현재 연도 규칙을 유지하고 과거 목록은 명시적 `year` 필터를 사용합니다.
+- 트랜잭션 시작/rollback/autocommit 복구 실패 시 코어 연결 폐기 프리미티브를 사용합니다. 정리 오류가 원본 업무 예외 또는 취소를 덮어쓰지 않도록 하며 커밋 결과 불확실 시 첨부를 보존하는 규약은 유지합니다.
+- 학생 `is_holiday/has_no_classes/special_reason`은 미승인 신청의 주장입니다. 미구현 VOL-13~17에서는 행 인가와 학생 FOR UPDATE 후 `validate_reviewed_record_budget`에 **교사가 확인한** `verified_*` 값과 인정 시간을 전달해야 합니다. 학생 저장 플래그를 자동 승인 근거로 넘기면 안 됩니다. 해당 함수의 기본 검증 값은 False/None이며 승인 상태/점수 쓰기를 수행하지 않습니다. 현 단계에 심사 API 연결이 완료된 것으로 간주하지 않습니다.
+- 통합 테스트 DB 세션은 `+00:00`(UTC)로 통일하고 외부 응답 DTO의 KST 변환을 유지합니다.
 
 ### [VOL-01] 비포털 개인 봉사활동 사전 계획서 제출
 - **Method & Path**: `POST /api/v2/volunteer/plans`

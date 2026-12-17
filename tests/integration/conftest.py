@@ -50,7 +50,7 @@ async def mysql_conn() -> AsyncGenerator[Any, None]:
     )
     try:
         async with conn.cursor() as cur:
-            await cur.execute("SET time_zone = '+09:00'")
+            await cur.execute("SET time_zone = '+00:00'")
             await cur.execute("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
         yield conn
     finally:

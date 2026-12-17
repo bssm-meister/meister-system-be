@@ -882,6 +882,8 @@ components:
           example: 직업기초능력
         grade:
           type: integer
+          minimum: 0
+          maximum: 3
           example: 2
         s_threshold_pct:
           type: number
@@ -907,6 +909,36 @@ components:
       required:
       - area_id
       - area_name
+      - grade
+      - s_threshold_pct
+      - a_threshold_pct
+      - b_threshold_pct
+    GradeThresholdInput:
+      type: object
+      description: 학년·영역별 동적 등급 급간 기준 (비율 필수 + 선택적 절대점수 하한 AND 동시 검증, 3년 누적 판정 시 grade=0 공통 급간 우선 적용)
+      properties:
+        area_id:
+          type: integer
+          example: 1
+        area_name:
+          type: string
+          example: 직업기초능력
+        grade:
+          type: integer
+          minimum: 0
+          maximum: 3
+          example: 2
+        s_threshold_pct:
+          type: number
+          example: 90.0
+        a_threshold_pct:
+          type: number
+          example: 80.0
+        b_threshold_pct:
+          type: number
+          example: 70.0
+      required:
+      - area_id
       - grade
       - s_threshold_pct
       - a_threshold_pct
@@ -4342,7 +4374,7 @@ paths:
     post:
       tags: *id005
       summary: 신규 학년도 등록
-      description: 관리자가 새 학년도를 시스템에 등록합니다.
+      description: 관리자가 새 학년도를 등록합니다. CLOSED는 보관용으로 생성할 수 있고 재개방은 지원하지 않습니다. 운영 준비에는 GRACE_PERIOD를 사용합니다.
       requestBody:
         required: true
         content:
@@ -4710,7 +4742,14 @@ paths:
       description: 하드코딩을 제거하고 데이터베이스 기반으로 관리되는 학년별/영역별 S, A, B 커트라인 비율 및 점수 기준을 조회합니다.
       parameters:
       - $ref: '#/components/parameters/YearParam'
-      - $ref: '#/components/parameters/GradeParam'
+      - name: grade
+        in: query
+        required: false
+        description: 학년 (0은 누적 공통)
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 3
       responses:
         '200':
           description: 급간 기준 조회 성공
@@ -4739,7 +4778,7 @@ paths:
                   example: 2026
                 grade:
                   type: integer
-                  minimum: 1
+                  minimum: 0
                   maximum: 3
                   description: 등급별 입력에는 필수
                 thresholds:
@@ -4749,7 +4788,7 @@ paths:
                   description: 한 요청에는 같은 형식만 사용합니다. 등급별 입력은 영역마다 S/A/B 세 건이 필요합니다.
                   items:
                     oneOf:
-                    - $ref: '#/components/schemas/GradeThreshold'
+                    - $ref: '#/components/schemas/GradeThresholdInput'
                     - type: object
                       required: [area_id, grade_level, min_score]
                       properties:

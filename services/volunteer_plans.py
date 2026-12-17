@@ -138,7 +138,7 @@ async def create_plan(
         async with database() as conn:
             # 긴 파일 처리 중 세션이 폐기되거나 역할이 바뀌었을 수 있습니다.
             # Redis 및 인증 DB 재조회도 쓰기 트랜잭션 시작 전에 끝냅니다.
-            if actor.token:
+            if actor.token and saved is not None:
                 actor = await authenticate_bearer_token(token=actor.token, conn=conn, redis=redis)
             if actor.role != "student" or actor.student_id is None:
                 raise AppException(ErrorCode.FORBIDDEN)
@@ -194,7 +194,7 @@ async def get_plan(
     authorizer: PlanAuthorizer | None = None,
     request: Request | None = None,
 ) -> PlanView:
-    await precheck_reader(conn, actor, request=request)
+    await precheck_reader(conn, actor, for_resource=True, request=request)
     async with _transaction(conn):
         row = await fetch_visible_plan(conn, actor, plan_id)
         await authorize_visible_plan(conn, actor, row, authorizer, request=request)
@@ -257,7 +257,7 @@ async def mutate_plan(
             raise AppException(ErrorCode.FORBIDDEN)
     elif actor.role != "student" and not (delete and actor.role == "admin"):
         raise AppException(ErrorCode.FORBIDDEN)
-    await precheck_reader(conn, actor, request=request)
+    await precheck_reader(conn, actor, for_resource=True, request=request)
     visible = await fetch_visible_plan(conn, actor, plan_id)
     async with _transaction(conn):
         await lock_mutation_scope(conn, actor, visible, review=review is not None, delete=delete)

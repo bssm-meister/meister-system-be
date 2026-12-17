@@ -6,11 +6,11 @@ from pydantic import Field, field_serializer, model_validator
 from schemas.common import StrictBaseModel
 
 Year = Annotated[int, Field(ge=1000, le=9998)]
-Grade = Annotated[int, Field(ge=1, le=3)]
+Grade = Annotated[int, Field(ge=0, le=3)]
 Percent = Annotated[Decimal, Field(ge=0, le=100, decimal_places=2)]
 
 
-class Threshold(StrictBaseModel):
+class ThresholdInput(StrictBaseModel):
     area_id: int = Field(gt=0)
     grade: Grade
     area_name: str | None = Field(default=None, max_length=60)
@@ -18,9 +18,17 @@ class Threshold(StrictBaseModel):
     a_threshold_pct: Percent
     b_threshold_pct: Percent
 
-    @field_serializer("s_threshold_pct", "a_threshold_pct", "b_threshold_pct", when_used="json")
-    def percent_number(self, value: Decimal) -> float:
-        return float(value)
+
+
+class Threshold(ThresholdInput):
+    s_min_score: Decimal | None = None
+    a_min_score: Decimal | None = None
+    b_min_score: Decimal | None = None
+
+    @field_serializer("s_threshold_pct", "a_threshold_pct", "b_threshold_pct",
+                      "s_min_score", "a_min_score", "b_min_score", when_used="json")
+    def percent_number(self, value: Decimal | None) -> float | None:
+        return float(value) if value is not None else None
 
 
 class Level(StrictBaseModel):
@@ -46,12 +54,12 @@ class ThresholdDeleteResult(StrictBaseModel):
 class ThresholdBatch(StrictBaseModel):
     year: Year
     grade: Grade | None = None
-    thresholds: list[Threshold] | list[Level] = Field(min_length=1, max_length=150)
+    thresholds: list[ThresholdInput] | list[Level] = Field(min_length=1, max_length=150)
 
     def grouped(self):
         result = {}
         for row in self.thresholds:
-            if isinstance(row, Threshold):
+            if isinstance(row, ThresholdInput):
                 if self.grade is not None and self.grade != row.grade:
                     raise ValueError("학년 불일치")
                 key = (row.area_id, row.grade)

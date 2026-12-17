@@ -126,6 +126,22 @@ class PlanCursor(FakeCursor):
             )
             self.rowcount = 1
         elif "FROM TEACHER_YEARLY_ASSIGNMENTS TYA" in norm and "COALESCE" in norm:
+            if len(params) == 1:
+                self._results = [
+                    a.copy()
+                    for a in state.teacher_yearly_assignments
+                    if a["teacher_id"] == params[0]
+                    and a["is_active"]
+                    and a["position"] in {"정담임", "부담임"}
+                    and any(
+                        y["year_id"] == a["year_id"] and y["status"] in {"ACTIVE", "GRACE_PERIOD"}
+                        for y in state.academic_years
+                    )
+                    and any(t["teachers_id"] == a["teacher_id"] and not t["is_deleted"] for t in state.teachers)
+                ]
+                for a in self._results:
+                    a["class_no"] = a.get("class")
+                return
             teacher_id, requested_year = params
             chosen = max(
                 state.academic_years,

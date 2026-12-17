@@ -3,14 +3,10 @@
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Form, Path, Query, Request
-from fastapi.security import HTTPAuthorizationCredentials
 
 from core.authorization import (
     Actor,
     authorize_student_access,
-    get_current_user,
-    http_bearer,
-    require_roles,
     require_student,
 )
 from core.circuit_breaker import StrictRedisWrapper
@@ -28,6 +24,7 @@ from schemas.volunteer_plans import (
     PlanView,
 )
 from services import volunteer_plans as service
+from services.volunteer_auth import get_plan_actor, require_roles
 from services.volunteer_db import PlanDatabase, get_plan_database
 
 volunteer_plans_router = APIRouter(
@@ -38,15 +35,8 @@ Redis = Annotated[StrictRedisWrapper, Depends(get_redis)]
 PlanId = Annotated[int, Path(ge=1, le=2147483647)]
 
 
-async def require_plan_submitter(
-    request: Request,
-    redis: Redis,
-    database: Annotated[PlanDatabase, Depends(get_plan_database)],
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(http_bearer)],
-) -> Actor:
-    async with database() as conn:
-        actor = await get_current_user(request=request, credentials=credentials, conn=conn, redis=redis)
-        return await require_student(actor=actor)
+async def require_plan_submitter(actor: Annotated[Actor, Depends(get_plan_actor)]) -> Actor:
+    return await require_student(actor=actor)
 
 
 def _authorizer(conn: Any, actor: Actor, request: Request):

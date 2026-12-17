@@ -27,7 +27,7 @@ CREATE TABLE certification_policies
   year_id                 INT          NOT NULL COMMENT '대상 학년도(기수) ID',
   min_total_score         DECIMAL(6,2) NULL     COMMENT '졸업 인증 최소 총점 (NULL이면 총점 하한 미적용)',
   required_min_area_grade VARCHAR(10)  NOT NULL DEFAULT 'B' COMMENT '전 영역 최소 요구 등급 (예: B, A)',
-  min_achieved_area_count TINYINT      NULL     COMMENT '최소 달성 영역 수 (NULL이면 전 영역 필수)',
+  min_achieved_area_count TINYINT      NULL     COMMENT '전 영역 달성 기준 (NULL 또는 5만 허용, 계산기 검증)',
   pass_grades_json        JSON         NULL     COMMENT '인정 통과 등급 목록 (예: ["S","A","B"])',
   rule_description        TEXT         NULL     COMMENT '관리자용 판정 기준 설명 메모',
   updated_at              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
