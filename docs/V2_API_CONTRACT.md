@@ -3197,6 +3197,16 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ---
 
+### 봉사 심사·부여 / 알림 센터 구현 보충 (issue #37, 1차)
+
+- VOL-12/13/14/15/21과 NOTI-01/03/04를 구현합니다. NOTI-02는 기존 Part A `/notifications/unread-count`를 재사용합니다. 공개 명세의 실제 DTO는 openapi_v2.yaml PartC 스키마를 따릅니다.
+- 심사는 SUBMITTED 본인 학급 기록에 대해 ACTIVE/GRACE_PERIOD에서만 가능합니다. APPROVED는 인정 시간과 교사 확인 `verified_is_holiday/verified_has_no_classes/verified_special_reason`을 받아 상한을 다시 검사하고 확인 값을 저장합니다. 학생이 신청한 예외 플래그만으로 8시간을 인정하지 않습니다. REJECTED는 인정 시간 없이 의견이 필수이며 학생 신청 값은 보완/재제출을 위해 보존합니다. status/시간/version 변경과 수신 알림/감사를 같은 트랜잭션으로 처리합니다. 응답은 RecordReviewView(기존 RecordView + student_cumulative_hours)입니다.
+- 직접 부여는 교사/관리자가 교내 활동을 확인하고 등록하는 API입니다. GENERAL/ASSISTANT만 허용하고 도우미는 assistant_type 필수입니다. 학생 ID와 인정 시간은 교사 DTO의 의도된 입력이며 role/source/status/reviewer/징계 플래그 등은 서버가 결정합니다. 학생은 해당 역할 가드를 통과하지 못합니다. 교사 확인 예외의 입력 이름은 위 verified_*입니다.
+- batch-grant는 고유 학생 ID 최대 100명, ID 오름차순 잠금, **전체 원자 반영**입니다. 한 학생의 인가/상한/감사라도 실패하면 전부 롤백합니다. 실패 건을 성공 응답으로 건너뛰지 않습니다. 성공 응답 BatchGrantView에 전체 건수/성공 건수와 records를 반환합니다.
+- 징계 봉사는 담당 담임/부담임 또는 관리자만 등록합니다. source=TEACHER, APPROVED, is_disciplinary=TRUE, is_counted_as_volunteer=FALSE를 서버에서 강제합니다. 85시간/인증 점수와 일반 봉사 시간 상한에 섞지 않습니다. 시간은 0.5 단위, 1일 8시간 이하입니다.
+- CLOSED는 배정된 교사의 명시적 연도 목록/단건 읽기를 일관되게 허용하고 심사·직접 부여·학생 수정은 계속 차단합니다. 집계의 special_reason은 strip 후 유효성을 판단합니다.
+- 알림 목록과 읽음 처리는 관리자도 recipient_uuid=현재 Actor.uuid 범위만 사용합니다. 다른 수신자/미존재 알림은 같은 404이며 단건 읽음은 멱등적입니다. 활동 본문/사유를 알림에 복사하지 않고 대상 PK와 일반 안내 메시지만 기록합니다. 허용 목록/읽음은 감사하며 감사 실패 시 읽음 변경도 롤백합니다. 미확인 수의 공통 Part A API는 기존 정책을 유지합니다.
+
 ### [VOL-12] 봉사 증빙 확인서 다운로드 티켓 발급
 - **Method & Path**: `POST /api/v2/volunteer/records/{record_id}/download-ticket`
 - **인가(RBAC)**: 학생 본인, 담당 교사, 관리자
@@ -4156,42 +4166,46 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ## 7. 파트 C 해야 할 일 목록 (TODO / 구현 체크리스트)
 
-- [ ] **C-1. 신규 봉사시간 데이터베이스 스키마 생성 및 마이그레이션**:
-  - [ ] `volunteer_plans` (비포털 사전 계획서) 테이블 DDL 실행 및 인덱스 설정
-  - [ ] `volunteer_records` (봉사 실적 원장) 테이블 DDL 실행 및 인덱스 설정
+- [x] **C-1. 신규 봉사시간 데이터베이스 스키마 생성 및 마이그레이션**:
+  - [x] `volunteer_plans` (비포털 사전 계획서) 테이블 DDL 실행 및 인덱스 설정
+  - [x] `volunteer_records` (봉사 실적 원장) 테이블 DDL 실행 및 인덱스 설정
 - [x] **C-2. 비포털 사전 계획서 라이프사이클 엔진 구현**:
   - [x] 계획서 제출(`POST /plans`), 대기·반려 건 수정/취소(`PATCH`, `DELETE`) 구현
   - [x] 교사 계획서 심사(`PATCH /plans/{id}/review`) 및 낙관적 락 가드 구현
-- [ ] **C-3. 비즈니스 상한 검증 엔진 (`VolunteerValidator`) 구축**:
-  - [ ] 평일 기본 2시간 초과 시 `special_reason` 또는 `has_no_classes=true` 필수 검증
-  - [ ] 휴일 8시간 초과 차단 검증
-  - [ ] 교내 도우미 봉사 학기당 20시간 상한 검증
-- [ ] **C-4. 봉사 사후 확인서 심사 및 교사 직접/단체 부여 모듈 구현**:
-  - [ ] 사후 확인서 제출(`POST /records`) 및 사전 승인된 계획서 바인딩 검증
-  - [ ] 교사 확인서 시간 조정 및 승인(`review`) 라우터 구현
-  - [ ] 교사 직접 부여(`grant`) 및 다중 일괄 부여(`batch-grant`) API 구현
-- [ ] **C-5. 1365 및 NEIS Excel 일괄 파싱 및 검증 엔진 개발**:
-  - [ ] 엑셀 파일 파서 및 행별 학번/상한 검증 미리보기(`upload-excel`) 구현
-  - [ ] 검증된 대용량 데이터 일괄 INSERT(`upload-excel/confirm`) 트랜잭션 구현
-- [ ] **C-6. 학생 3년 누적 85시간 게이지 및 통계 쿼리 구현**:
-  - [ ] `GET /api/v2/volunteer/stats/me` 3년 합산 및 달성률 산출 쿼리 최적화
-  - [ ] 교사용 요약표 및 85시간 미달 필터링 API 개발
+- [x] **C-3. 비즈니스 상한 검증 엔진 (`VolunteerValidator`) 구축**:
+  - [x] 평일 기본 2시간 초과 시 `special_reason` 또는 `has_no_classes=true` 필수 검증
+  - [x] 휴일 8시간 초과 차단 검증
+  - [x] 교내 도우미 봉사 학기당 20시간 상한 검증
+- [x] **C-4. 봉사 사후 확인서 심사 및 교사 직접/단체 부여 모듈 구현**:
+  - [x] 사후 확인서 제출(`POST /records`) 및 사전 승인된 계획서 바인딩 검증
+  - [x] 교사 확인서 시간 조정 및 승인(`review`) 라우터 구현
+  - [x] 교사 직접 부여(`grant`) 및 다중 일괄 부여(`batch-grant`) API 구현
+- [x] **C-5. 1365 및 NEIS Excel 일괄 파싱 및 검증 엔진 개발**:
+  - [x] 표준 교환 템플릿의 불변 UID/상한 검증 미리보기 구현 (공급자 원시 파일 임의 추측 매핑 제외)
+  - [x] 검증된 대용량 데이터 일괄 INSERT(`upload-excel/confirm`) 트랜잭션 구현
+- [x] **C-6. 학생 3년 누적 85시간 게이지 및 통계 쿼리 구현**:
+  - [x] `GET /api/v2/volunteer/stats/me` 3년 합산 및 달성률 산출 쿼리 최적화
+  - [x] 교사용 요약표 및 85시간 미달 필터링 API 개발
 - [ ] **C-7. 징계(선도) 봉사의 영구 격리 로직 적용**:
-  - [ ] 징계(선도) 봉사 등록 시 `is_counted_as_volunteer=FALSE` 강제 적용 (`PNT-06` 벌점 상쇄 기능 제거)
-  - [ ] 졸업 85시간 합산 쿼리 및 인증제 점수 산출 쿼리에서 원천 배제 검증 테스트 작성
-- [ ] **C-8. 학교 생활규정 상벌점 마스터 연동 및 자동 점수화**:
-  - [ ] `merit_rules` 마스터 CRUD 및 코드 기반 점수 자동 매핑 구현
-  - [ ] `occurred_at NOT NULL` 검증 및 부호 일치(`INVALID_POINT_SIGN`) 가드 구현
-  - [ ] 상벌점 등록 교사 전용(admin 제외), 수정/삭제 본인 전용 및 삭제 교사 건 admin 이관 로직 구현
+  - [x] 징계(선도) 봉사 등록 시 `is_counted_as_volunteer=FALSE` 강제 적용 (`PNT-06` 벌점 상쇄 기능 제거)
+  - [x] 졸업 85시간 합산 및 calculator 함수에서 징계 원천 배제 검증
+  - [ ] STU-01/02 종합 인증 HTTP 연동: Part B 공통 라우터 미등록으로 대기
+- [x] **C-8. 학교 생활규정 상벌점 마스터 연동 및 자동 점수화**:
+  - [x] `merit_rules` 마스터 CRUD 및 코드 기반 점수 자동 매핑 구현
+  - [x] `occurred_at NOT NULL` 검증 및 부호 일치(`INVALID_POINT_SIGN`) 가드 구현
+  - [x] 상벌점 등록 교사 전용(admin 제외), 수정/삭제 본인 전용 및 삭제 교사 건 admin 이관 로직 구현
 - [ ] **C-9. 벌점 10점/20점 단계별 임계치 알림 엔진 구축**:
-  - [ ] 벌점 등록 시 누적 벌점 재계산 및 10/20점 도달 판정 트리거
-  - [ ] 담당 정담임/부담임 전용 시스템 알림 생성 및 SSE 이벤트 발행 (`admin` 제외)
-  - [ ] `GET /api/v2/points/notifications/threshold` 전용 패널 API 구현
-- [ ] **C-10. 공통 알림 센터 (Notification Center) API 구현**:
-  - [ ] 알림 목록, 미확인 카운트, 읽음 처리, 전체 읽음 처리 API 구현
+  - [x] 벌점 등록 시 누적 벌점 재계산 및 10/20점 도달 판정 트리거
+  - [x] 담당 정담임/부담임 및 위임 교사 시스템 알림 DB 생성 (`admin` 제외)
+  - [ ] 실시간 SSE 전달: TASK-04 게이트웨이 미등록. Part D 공통 기능 연동 필요
+  - [x] `GET /api/v2/points/notifications/threshold` 전용 패널 API 구현
+- [x] **C-10. 공통 알림 센터 (Notification Center) API 구현**:
+  - [x] 알림 목록, 미확인 카운트, 읽음 처리, 전체 읽음 처리 API 구현
 
 
 ---
+
+> 이 체크리스트는 API 개수와 팀 공통 기능 연동을 구분한다. 실제 검증·미완료 인수 항목은 `docs/plans/part-c-acceptance-status.md`를 따른다.
 
 # 파트 D — 학적/진급 · NEIS · 비동기 배치 · 통계 · AI (Admin Ops & AI)
 
@@ -5769,3 +5783,38 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - [ ] 관리자 총괄 리포트 생성 및 5대 부정 의심 룰 기반 이상치 감사 엔진 구현
 - [ ] **D-9. 전역 코드북 드롭다운 캐시 API 구현**:
   - [ ] `/api/v2/codebook` 라우터 개발 (학년도, 직책, 위임권한, 규정 항목 통합 반환)
+
+## Part C 최종 구현 규약 (2026-12-17, #37)
+
+기존 예시와 충돌하는 구현 세부 규약은 이 절과 동기화된 OpenAPI의 `PartC*` DTO를 기준으로 한다. Part C 36개 API(기존 Part A unread-count 1개 재사용)의 경로를 모두 연결했다. Part A stream-ticket은 별도 범위다.
+
+- **VOL-18~20**: 승인 `approved_hours`만 합산한다. 삭제/미승인/징계/비산입을 누적에서 제외하고 `calculator` SSOT의 충족 판정을 사용한다. 학생/학생 상세는 공통 `VolunteerStats` DTO를 쓰며 `goal_hours`/`target_hours`, `achievement_percentage`/`fulfillment_rate`, `is_satisfied`/`is_85h_fulfilled`는 같은 값을 제공한다. 교사 상세/요약은 조회 학년도 담임 배정으로 학급을 격리한다. `year`를 생략하면 ACTIVE 기준으로 인가한다. 집계 자체는 학생의 재학 중 누적이다. `semester_assistant_hours`는 조회 연도의 현재 KST 월에 해당하는 학기(3~8월 1학기, 나머지 2학기)만 집계한다. 요약은 `{total,items}`이며 size 최대100, page 최대10000이다.
+- **VOL-22~23**: GET은 year 선택, 기본 ACTIVE. PUT은 ACTIVE 학년도 관리자로 제한한다. `volunteer_criteria`에 저장하며 미설정 연도는 공식 기본값을 쓴다. 졸업 기준85h는 불변, 평일 기본 최대2h·예외/휴일 최대8h·도우미 최대20h이며 0.5h 단위로 강화만 허용한다. 설정 변경 이후의 계획 작성/수정/승인과 실적 신청/승인/직접 부여/Excel 확정에 적용한다. 과거 승인 실적은 소급 감액하지 않는다. 계획 반려/취소는 상한 강화 때문에 차단하지 않는다. GET/PUT 응답은 `CriteriaView`의 동일 필드명을 사용한다.
+- **VOL-16~17**: 아래 표준 교환 템플릿 `.xlsx`를 지원한다. 공급자별 원시 다운로드 파일의 임의 열/이름을 추측하지 않으며 이 템플릿으로 정규화한다. source_type은 `1365`/`NEIS`, 1시트·헤더 제외 최대500행·9열이다. 수식/하이퍼링크/외부 링크/추가 시트는 거부하고 Zip Bomb/압축 해제/셀 상한을 코어로 검사한다. 오류 리포트에는 행 번호와 코드만 반환한다. 학생 이름·UID 원문은 오류/감사 로그에 남기지 않는다.
+- Excel 미리보기는 사용자·용도·ACTIVE 연도에 바인딩된 600초 토큰이다. `skip_errors=false`에서 오류가 있으면 거부한다. 확정 시도에 토큰을 한 번 소비하며 실패 후에도 새 미리보기가 필요하다. 확정 시 최신 역할/학적/연도/일일 예산을 재검증하고 유효 행 전체를 하나의 트랜잭션으로 반영한다. 미리보기 행끼리의 합산은 확정 시 직렬화 아래 최종 검증하므로 각 행이 유효해도 배치 합산 초과 시 전체 롤백된다. 서로 다른 토큰의 동시 확정도 UNIQUE 키로 중복을 차단한다. 원본 다인 Excel은 삭제하며 개인 첨부로 공유하지 않는다.
+- **PNT-01/A/B/C**: 카탈로그 code/name은 DB rule_code/title, description은 신규 TEXT 컬럼이다. 규칙 points는 MERIT 양수/DEMERIT 음수이며 0/NaN/무한대/소수 둘째 자리 초과를 거부한다. 활성/비활성 목록은 year(기본 ACTIVE), type, is_active 필터를 지원하고 한 응답 최대1000개다. PUT은 필드 부분 갱신을 허용하며 null은 description만 허용한다. DELETE는 비활성화다. 기부여 내역은 규칙 개정에 소급 변경되지 않는다.
+- **PNT-02~05**: 신규 점수/부여 교사/연도는 서버가 결정한다. `related_area`를 보낼 경우 선택한 마스터의 값과 동일해야 한다. DB points는 양의 magnitude와 type +/-로 저장하고 API는 signed points와 MERIT/DEMERIT를 반환한다. 신규 응답은 `point_id`와 호환 `merits_point_id`를 함께 제공한다. 목록/변경 DTO는 `PointView` 기준이다. PATCH는 부호 변경 없이 points/reason/occurred_at 부분 수정만 허용하고 null/빈 변경을 거부한다. 신규는 ACTIVE, 수정/삭제는 ACTIVE/GRACE_PERIOD만 허용한다. 날짜는 해당 학년도 3/1~다음해2월 말 안이어야 한다. 부여자는 코어 인가를 잠금 아래 재검증한다. 생성/수정/삭제와 `merits_log`/감사/알림은 같은 트랜잭션이다.
+- **PNT-07/10·20점 알림**: 순벌점은 calculator의 `calculate_merit_totals` Decimal 원액을 사용한다. 표시 반올림은 임계 판정에 쓰지 않는다. 당해 연도 학생 행 잠금 아래 기본 정담임/부담임+DEMERIT_ALERT_RECEIVER 교사에게 수신자별 한 번 발송한다. 관리자는 수신하지 않는다. 삭제/감액 후 재상승해도 같은 단계는 재발송하지 않는다. 신규 학년도에 기본10/20 임계 행을 최초 쓰기 때 초기화하며 기존 비활성 설정은 보존한다. 패널은 담임 전용이며 level10/20, year/grade/class_no 및 제한된 page/size를 지원한다.
+- 모든 신규 경로는 JWT 선검증·실시간 Actor·일반60회/분 및 쓰기20회/분(POST/PUT/PATCH/DELETE) 공통 예산, Strict DTO, SrFormat 8필드, PII 없는 감사 로그를 적용한다. Decimal 연산과 JSON 숫자 표시는 분리한다.
+
+### Excel 표준 교환 템플릿
+
+첫 행은 다음 영문 헤더를 순서대로 사용한다. 앞6개는 필수, 뒤3개는 선택이며 생략 시 False/False/None이다.
+
+| 열 | 값 |
+| --- | --- |
+| student_uid | 서버의 불변 학생 UID (이름/변동 학번 추측 금지) |
+| confirmation_number | 공급자 내에서 활동 행을 유일하게 식별하는 **불변 외부 ID**. 여러 활동이 담긴 확인서라면 확인서ID:활동ID처럼 행별 ID로 정규화 |
+| title | 활동명, 최대200자 |
+| organization | 기관명, 최대150자 |
+| activity_date | Excel 날짜 또는 YYYY-MM-DD |
+| approved_hours | 0.5~8h, 0.5h 단위 |
+| verified_is_holiday | 교사가 확인한 휴일 여부 |
+| verified_has_no_classes | 교사가 확인한 수업 없는 날 여부 |
+| verified_special_reason | 교사가 확인한 평일 예외 사유, 최대255자 |
+
+중복 키는 학생ID+공급자+불변 외부ID의 SHA-256이다. 제목/날짜/시간을 바꿔 재업로드해도 같은 ID는 재반영되지 않는다. 공급자 간 다른 외부ID가 같은 실세계 활동인지의 진위 판단은 담당 교사의 업무이며 자동 진위 검증을 제공하지 않는다. 학생 UID는 토큰의 서버측 미리보기 데이터에서만 사용하고 응답/감사에는 노출하지 않는다.
+
+### 배포·마이그레이션
+
+현재 DDL은 37테이블이며 신규 `volunteer_criteria`, `volunteer_import_entries`, `merit_rules.description`을 포함한다. 기존 DB는 최신 Part B `0002_years`에서 `alembic upgrade head`로 `0003_partc_criteria_imports`를 적용한다. 최신 databases_v2.sql로 신규 초기화했다면 `alembic stamp head`를 사용한다. 0003은 최신 DDL에 이미 존재하는 필드/테이블도 처리하며 실제 MySQL에서 upgrade/downgrade/upgrade를 검증한다. downgrade는 신규 설정/중복 이력을 삭제하므로 운영 롤백 전 별도 백업이 필요하다. core 변경은 모든 정상 XLSX가 `.tmp` 확장자 때문에 거부되던 공통 결함을 수정한 최소 스트림 전달 변경뿐이다.

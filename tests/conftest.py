@@ -524,6 +524,7 @@ class InMemoryDBState:
                 "volunteer_plans": self.volunteer_plans,
                 "volunteer_records": self.volunteer_records,
                 "merits": self.merits,
+                "notifications": self.notifications,
             }
         )
 
@@ -551,6 +552,9 @@ class FakeCursor:
         norm_upper = norm.upper()
         self.rowcount = 0
         self._results = []
+
+        if "FROM VOLUNTEER_CRITERIA" in norm_upper:
+            return
 
         # system_audit_logs INSERT
         if "INSERT INTO SYSTEM_AUDIT_LOGS" in norm_upper:
