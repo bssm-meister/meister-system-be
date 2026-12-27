@@ -5,7 +5,7 @@ core/exceptions.py - Part A~D 공식 33종 ErrorCode 및 표준 예외 계층.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Dict, Optional, Union
+from typing import Any
 
 from fastapi.responses import JSONResponse
 
@@ -67,7 +67,7 @@ class ErrorCode(StrEnum):
     HTTP_ERROR = "HTTP_ERROR"
 
 
-ERROR_STATUS_MAP: Dict[ErrorCode, int] = {
+ERROR_STATUS_MAP: dict[ErrorCode, int] = {
     ErrorCode.VALIDATION_ERROR: 400,
     ErrorCode.INVALID_SCORE: 400,
     ErrorCode.INVALID_POINT_SIGN: 400,
@@ -103,7 +103,7 @@ ERROR_STATUS_MAP: Dict[ErrorCode, int] = {
     ErrorCode.HTTP_ERROR: 500,
 }
 
-ERROR_DEFAULT_MESSAGES: Dict[ErrorCode, str] = {
+ERROR_DEFAULT_MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.VALIDATION_ERROR: "요청 데이터가 올바르지 않습니다.",
     ErrorCode.INVALID_SCORE: "유효한 배점 범위를 벗어났습니다.",
     ErrorCode.INVALID_POINT_SIGN: "상벌점 유형과 점수 부호가 일치하지 않습니다.",
@@ -145,10 +145,10 @@ class AppException(Exception):
 
     def __init__(
         self,
-        error_code: Union[ErrorCode, str],
-        message: Optional[str] = None,
-        status_code: Optional[int] = None,
-        details: Optional[Dict[str, Any]] = None,
+        error_code: ErrorCode | str,
+        message: str | None = None,
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         if isinstance(error_code, ErrorCode):
             resolved_code = error_code
@@ -165,7 +165,7 @@ class AppException(Exception):
         self.message: str = (
             message if message is not None else ERROR_DEFAULT_MESSAGES.get(resolved_code, "요청 처리 중 오류가 발생했습니다.")
         )
-        self.details: Optional[Dict[str, Any]] = details
+        self.details: dict[str, Any] | None = details
         super().__init__(self.message)
 
 
@@ -175,7 +175,7 @@ class RedisUnavailableError(AppException):
     def __init__(
         self,
         message: str = ERROR_DEFAULT_MESSAGES[ErrorCode.SERVICE_UNAVAILABLE],
-        details: Optional[Dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             error_code=ErrorCode.SERVICE_UNAVAILABLE,
@@ -187,7 +187,7 @@ class RedisUnavailableError(AppException):
 
 def error_json_response(
     status_code: int,
-    code: Union[ErrorCode, str],
+    code: ErrorCode | str,
     message: str,
     data: Any = None,
     metadata: Any = None,

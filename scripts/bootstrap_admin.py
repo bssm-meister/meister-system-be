@@ -11,20 +11,21 @@ scripts/bootstrap_admin.py - 최초 관리자 계정 1회성 안전 부트스트
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
 import uuid
+from pathlib import Path
+from typing import Any
 
 _BE_ROOT = Path(__file__).resolve().parents[1]
 if str(_BE_ROOT) not in sys.path:
     sys.path.insert(0, str(_BE_ROOT))
 
-from core.config import _BLOCKED_SECRET_PREFIXES  # noqa: E402
-from core.database import close_db_pool, init_db_pool  # noqa: E402
-from core.exceptions import AppException  # noqa: E402
-from core.security import ensure_password_complexity, hash_password_sync  # noqa: E402
+from core.config import _BLOCKED_SECRET_PREFIXES
+from core.database import close_db_pool, init_db_pool
+from core.exceptions import AppException
+from core.security import ensure_password_complexity, hash_password_sync
 
 try:
     from asyncmy.cursors import DictCursor
@@ -35,11 +36,16 @@ except (ImportError, ModuleNotFoundError):  # pragma: no cover
 _DISALLOWED_DEFAULT_PASSWORDS = frozenset({"admin123!", "admin123", "password", "password123!"})
 
 
-def _cursor_kwargs() -> Dict[str, Any]:
+def _cursor_kwargs() -> dict[str, Any]:
     return {"cursor": DictCursor} if DictCursor is not None else {}
 
 
-def _validate_admin_password(admin_password: str) -> None:
+def _validate_admin_password(
+    admin_password: str,
+    *,
+    username: str | None = None,
+    email: str | None = None,
+) -> None:
     pw = (admin_password or "").strip()
     if not pw:
         raise RuntimeError("[FATAL] INITIAL_ADMIN_PASSWORD 환경변수가 설정되지 않았습니다.")
@@ -47,21 +53,21 @@ def _validate_admin_password(admin_password: str) -> None:
     if lowered in _DISALLOWED_DEFAULT_PASSWORDS or lowered.startswith(_BLOCKED_SECRET_PREFIXES):
         raise RuntimeError("[FATAL] INITIAL_ADMIN_PASSWORD에 기본값 또는 플레이스홀더를 사용할 수 없습니다.")
     try:
-        ensure_password_complexity(pw)
+        ensure_password_complexity(pw, username=username, email=email)
     except AppException as exc:
         raise RuntimeError(
-            "[FATAL] INITIAL_ADMIN_PASSWORD는 8~72바이트 영문자·숫자·특수문자를 모두 포함해야 합니다."
+            "[FATAL] INITIAL_ADMIN_PASSWORD는 8~72바이트 복잡도 정책(ID/이메일 포함 금지 포함)을 충족해야 합니다."
         ) from exc
 
 
 async def bootstrap_admin(
     conn: Any,
     *,
-    admin_id: Optional[str] = None,
-    admin_email: Optional[str] = None,
-    admin_name: Optional[str] = None,
-    admin_password: Optional[str] = None,
-) -> Dict[str, Any]:
+    admin_id: str | None = None,
+    admin_email: str | None = None,
+    admin_name: str | None = None,
+    admin_password: str | None = None,
+) -> dict[str, Any]:
     """초기 관리자 계정이 없을 때만 단일 트랜잭션으로 안전하게 생성합니다."""
     resolved_pw = (
         admin_password if admin_password is not None else os.environ.get("INITIAL_ADMIN_PASSWORD", "")
@@ -81,6 +87,9 @@ async def bootstrap_admin(
         existing = await cur.fetchone()
     if existing:
         return {"created": False, "uuid": str(existing["uuid"])}
+
+    # 실제 관리자 계정 생성 직전에 로그인 ID/이메일 포함 여부까지 완전 검증
+    _validate_admin_password(resolved_pw, username=resolved_id, email=resolved_email)
 
     admin_uuid = str(uuid.uuid4())
     pw_hash = hash_password_sync(resolved_pw.strip())
@@ -107,10 +116,8 @@ async def bootstrap_admin(
         await conn.rollback()
         raise
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await conn.autocommit(True)
-        except Exception:
-            pass
 
     return {"created": True, "uuid": admin_uuid, "id": resolved_id, "email": resolved_email}
 

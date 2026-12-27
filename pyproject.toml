@@ -13,16 +13,17 @@ dependencies = [
     "asyncmy>=0.2.15,<1.0.0",
     "bcrypt>=5.0.0,<6.0.0",
     "cryptography>=50.0.1,<51.0.0",
+    "defusedxml>=0.7.1,<1.0.0",
     "fastapi>=0.141.1,<1.0.0",
     "httpx>=0.28.1,<1.0.0",
     "openpyxl>=3.1.5,<4.0.0",
     "pydantic>=2.13.5,<3.0.0",
     "pyjwt>=2.14.0,<3.0.0",
+    "pypdf>=7.4.2,<8.0.0",
     "python-dotenv>=1.2.3,<2.0.0",
     "python-multipart>=0.0.20,<1.0.0",
     "PyYAML>=6.0.3,<7.0.0",
     "redis>=8.1.0,<9.0.0",
-    "reportlab>=5.0.0,<6.0.0",
     "rich>=15.0.0,<16.0.0",
     "sqlalchemy[asyncio]>=2.0.36,<3.0.0",
     "uvicorn[standard]>=0.53.0,<1.0.0",
@@ -51,3 +52,15 @@ markers = [
 [tool.ruff]
 target-version = "py312"
 line-length = 120
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Body",
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Header",
+    "fastapi.Path",
+    "fastapi.Query",
+    "core.authorization.require_roles",
+]

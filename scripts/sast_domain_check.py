@@ -18,8 +18,7 @@ import sys
 import tokenize
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional
-
+from typing import Any, Literal
 
 Severity = Literal["ERROR", "WARNING"]
 
@@ -156,7 +155,7 @@ class Finding:
     line: int
     col: int
     message: str
-    symbol: Optional[str] = None
+    symbol: str | None = None
 
 
 @dataclass(frozen=True)
@@ -206,7 +205,7 @@ def is_suppressed(
     return False
 
 
-def get_call_name(node: ast.AST) -> Optional[str]:
+def get_call_name(node: ast.AST) -> str | None:
     """Return dotted or leaf name for a Name/Attribute AST node."""
     if isinstance(node, ast.Name):
         return node.id
@@ -216,7 +215,7 @@ def get_call_name(node: ast.AST) -> Optional[str]:
     return None
 
 
-def get_leaf_name(node: ast.AST) -> Optional[str]:
+def get_leaf_name(node: ast.AST) -> str | None:
     """Return rightmost identifier for Name, Attribute, or Call."""
     if isinstance(node, ast.Name):
         return node.id
@@ -227,14 +226,14 @@ def get_leaf_name(node: ast.AST) -> Optional[str]:
     return None
 
 
-def get_str_constant(node: Optional[ast.AST]) -> Optional[str]:
+def get_str_constant(node: ast.AST | None) -> str | None:
     """Return string literal value if node is a str Constant."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
 
 
-def get_kwarg(call: ast.Call, name: str) -> Optional[ast.AST]:
+def get_kwarg(call: ast.Call, name: str) -> ast.AST | None:
     """Return keyword argument value node by name."""
     for kw in call.keywords:
         if kw.arg == name:
@@ -242,17 +241,17 @@ def get_kwarg(call: ast.Call, name: str) -> Optional[ast.AST]:
     return None
 
 
-def is_false_constant(node: Optional[ast.AST]) -> bool:
+def is_false_constant(node: ast.AST | None) -> bool:
     """Return True if node is literal False."""
     return isinstance(node, ast.Constant) and node.value is False
 
 
-def is_true_constant(node: Optional[ast.AST]) -> bool:
+def is_true_constant(node: ast.AST | None) -> bool:
     """Return True if node is literal True."""
     return isinstance(node, ast.Constant) and node.value is True
 
 
-def is_auth_dependency_name(name: Optional[str]) -> bool:
+def is_auth_dependency_name(name: str | None) -> bool:
     """Return True if dependency callable matches recognized auth/RBAC symbols."""
     if not name:
         return False
@@ -309,8 +308,8 @@ def collect_routers(tree: ast.Module) -> dict[str, RouterInfo]:
     """Collect module-level APIRouter(...) assignments."""
     routers: dict[str, RouterInfo] = {}
     for stmt in tree.body:
-        target_name: Optional[str] = None
-        value: Optional[ast.AST] = None
+        target_name: str | None = None
+        value: ast.AST | None = None
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             target_name = stmt.targets[0].id
             value = stmt.value
@@ -425,7 +424,7 @@ def check_endpoint_auth_and_idor(
         fn_has_auth = False
         fn_admin_only = False
         all_args = [*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs]
-        all_defaults: list[Optional[ast.expr]] = [
+        all_defaults: list[ast.expr | None] = [
             *([None] * (len(stmt.args.posonlyargs) + len(stmt.args.args) - len(stmt.args.defaults))),
             *stmt.args.defaults,
             *stmt.args.kw_defaults,
@@ -461,9 +460,7 @@ def check_endpoint_auth_and_idor(
 
             if IDOR_PATH_RE.search(route_path) or IDOR_PATH_RE.search(combined_path):
                 is_admin_path = (
-                    combined_path.startswith("/api/admin")
-                    or combined_path.startswith("/admin")
-                    or "/roster/" in combined_path
+                    combined_path.startswith(("/api/admin", "/admin")) or "/roster/" in combined_path
                 )
                 if not is_admin_path:
                     student_paths.append((router_var, combined_path or route_path))
@@ -540,15 +537,12 @@ def is_pure_placeholder_join(expr: ast.AST) -> bool:
         for side in (arg.left, arg.right):
             if isinstance(side, ast.List) and len(side.elts) == 1 and get_str_constant(side.elts[0]) == "%s":
                 return True
-    if isinstance(arg, (ast.GeneratorExp, ast.ListComp)):
-        if get_str_constant(arg.elt) == "%s":
-            return True
-    return False
+    return bool(isinstance(arg, (ast.GeneratorExp, ast.ListComp)) and get_str_constant(arg.elt) == "%s")
 
 
 def is_safe_sql_expr(
     expr: ast.AST,
-    local_assigns: Optional[dict[str, list[tuple[int, ast.expr]]]] = None,
+    local_assigns: dict[str, list[tuple[int, ast.expr]]] | None = None,
     use_line: int = 0,
 ) -> bool:
     """Return True if an interpolated SQL fragment expression is in the safe allowlist."""
@@ -560,9 +554,7 @@ def is_safe_sql_expr(
             if resolved is not None and is_pure_placeholder_join(resolved):
                 return True
         return False
-    if is_pure_placeholder_join(expr):
-        return True
-    return False
+    return bool(is_pure_placeholder_join(expr))
 
 
 def flatten_add_operands(expr: ast.AST) -> list[ast.AST]:
@@ -575,9 +567,9 @@ def flatten_add_operands(expr: ast.AST) -> list[ast.AST]:
 def classify_sql_expr(
     expr: ast.AST,
     strict_sql: bool,
-    local_assigns: Optional[dict[str, list[tuple[int, ast.expr]]]] = None,
+    local_assigns: dict[str, list[tuple[int, ast.expr]]] | None = None,
     use_line: int = 0,
-) -> Optional[tuple[Severity, str]]:
+) -> tuple[Severity, str] | None:
     """
     Classify a SQL query AST expression.
     Returns (severity, reason) if suspicious, else None.
@@ -619,12 +611,12 @@ def resolve_local_expr(
     assigns: dict[str, list[tuple[int, ast.expr]]],
     var_name: str,
     before_line: int,
-) -> Optional[ast.expr]:
+) -> ast.expr | None:
     """Return the latest assigned AST expression for var_name at or before before_line."""
     history = assigns.get(var_name)
     if not history:
         return None
-    latest: Optional[ast.expr] = None
+    latest: ast.expr | None = None
     for line, expr in history:
         if line <= before_line:
             latest = expr
@@ -645,9 +637,12 @@ def collect_local_string_assigns(
         elif isinstance(node, ast.AnnAssign):
             if isinstance(node.target, ast.Name) and node.value is not None:
                 raw_events.append((node.lineno, node.target.id, "assign", node.value))
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name) and isinstance(node.op, ast.Add):
-                raw_events.append((node.lineno, node.target.id, "aug_add", node.value))
+        elif (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.op, ast.Add)
+        ):
+            raw_events.append((node.lineno, node.target.id, "aug_add", node.value))
 
     raw_events.sort(key=lambda item: item[0])
     assigns: dict[str, list[tuple[int, ast.expr]]] = {}
@@ -730,9 +725,13 @@ def expr_exposes_exception(expr: ast.AST, exc_name: str) -> bool:
     for node in ast.walk(expr):
         if isinstance(node, ast.Call):
             fn_name = get_call_name(node.func)
-            if fn_name in {"str", "repr"} and node.args:
-                if isinstance(node.args[0], ast.Name) and node.args[0].id == exc_name:
-                    return True
+            if (
+                fn_name in {"str", "repr"}
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == exc_name
+            ):
+                return True
             if fn_name == "traceback.format_exc":
                 return True
         elif isinstance(node, ast.FormattedValue):
@@ -753,9 +752,12 @@ def check_exception_exposure(
     suppressed_count = 0
 
     for stmt in ast.walk(tree):
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if file_name == "main.py" and stmt.name == "http_exception_handler":
-                continue
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and file_name == "main.py"
+            and stmt.name == "http_exception_handler"
+        ):
+            continue
 
         if not isinstance(stmt, ast.ExceptHandler) or not stmt.name:
             continue
@@ -813,8 +815,8 @@ def check_direct_router_file_io(
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        reason: Optional[str] = None
-        symbol: Optional[str] = None
+        reason: str | None = None
+        symbol: str | None = None
 
         if isinstance(node.func, ast.Name) and node.func.id == "open":
             reason = "Direct open() call in router; delegate file I/O to core/storage.py"
@@ -824,10 +826,7 @@ def check_direct_router_file_io(
             attr = node.func.attr
             if isinstance(node.func.value, ast.Name):
                 owner = node.func.value.id
-                if owner == "os" and attr in FORBIDDEN_OS_CALLS:
-                    reason = f"Direct {call_name}() call in router; delegate file operations to core/storage.py"
-                    symbol = call_name
-                elif owner == "shutil" and attr in FORBIDDEN_SHUTIL_CALLS:
+                if owner == "os" and attr in FORBIDDEN_OS_CALLS or owner == "shutil" and attr in FORBIDDEN_SHUTIL_CALLS:
                     reason = f"Direct {call_name}() call in router; delegate file operations to core/storage.py"
                     symbol = call_name
             if reason is None and attr in FORBIDDEN_PATHLIB_METHODS:
@@ -868,7 +867,7 @@ def check_tls_and_deserialization(
         if not isinstance(node, ast.Call):
             continue
 
-        reason: Optional[str] = None
+        reason: str | None = None
         cwe = "CWE-295"
         symbol = get_call_name(node.func) or get_leaf_name(node.func)
 
@@ -1134,7 +1133,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     args = build_parser().parse_args(argv)
     excludes = tuple(dict.fromkeys([*DEFAULT_EXCLUDES, *args.exclude]))

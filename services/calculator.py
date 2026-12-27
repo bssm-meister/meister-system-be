@@ -10,12 +10,16 @@ services/calculator.py - Meister V2 배점 엔진, 동적 급간, SSOT 집계 �
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any
 
+from core.audit import record_audit_log
+from core.database import safe_close_connection
 from core.exceptions import AppException, ErrorCode
+from services.promotion_roster import freeze_promotion_source
 
 try:
     from asyncmy.cursors import DictCursor
@@ -31,7 +35,7 @@ SCORING_TYPE_WEIGHTED_SUM = 6
 SCORING_TYPE_PERCENTILE_RANK = 7
 SCORING_TYPE_MANUAL_RUBRIC = 8
 
-SCORING_TYPE_NAMES: Dict[int, str] = {
+SCORING_TYPE_NAMES: dict[int, str] = {
     1: "FIXED",
     2: "TIERED_DECAY",
     3: "LOOKUP_TABLE",
@@ -42,7 +46,7 @@ SCORING_TYPE_NAMES: Dict[int, str] = {
     8: "MANUAL_RUBRIC",
 }
 
-_RULE_TYPE_ALIASES: Dict[str, str] = {
+_RULE_TYPE_ALIASES: dict[str, str] = {
     "FIXED": "FIXED",
     "고정점수형": "FIXED",
     "TIERED_DECAY": "TIERED_DECAY",
@@ -69,8 +73,8 @@ _RULE_TYPE_ALIASES: Dict[str, str] = {
     "최상위인정형": "BEST_ONLY",
 }
 
-_ZERO = Decimal("0")
-_HUNDRED = Decimal("100")
+_ZERO = Decimal(0)
+_HUNDRED = Decimal(100)
 
 
 def _safe_default_decimal(default: Any) -> Decimal:
@@ -104,16 +108,16 @@ def to_decimal(value: Any, default: Any = "0") -> Decimal:
 def round_decimal(value: Any, places: int = 1) -> float:
     """ROUND_HALF_UP 기반 반올림 후 float 반환 (API 직렬화 계약 호환)."""
     d = to_decimal(value)
-    quant = Decimal("10") ** (-places)
+    quant = Decimal(10) ** (-places)
     return float(d.quantize(quant, rounding=ROUND_HALF_UP))
 
 
 def round_decimal_raw(value: Decimal, places: int = 1) -> Decimal:
-    quant = Decimal("10") ** (-places)
+    quant = Decimal(10) ** (-places)
     return value.quantize(quant, rounding=ROUND_HALF_UP)
 
 
-def parse_rule_config(rule_config: Any) -> Dict[str, Any]:
+def parse_rule_config(rule_config: Any) -> dict[str, Any]:
     """
     Bug 6 방어적 파싱:
     DB JSON 컬럼이 `str`/`bytes`로 반환되더라도 안전하게 `dict`로 파싱합니다.
@@ -139,7 +143,7 @@ def parse_rule_config(rule_config: Any) -> Dict[str, Any]:
     return {}
 
 
-def parse_grade(text: str) -> Optional[str]:
+def parse_grade(text: str) -> str | None:
     if not text or not isinstance(text, str):
         return None
     stripped = text.strip()
@@ -168,7 +172,7 @@ def parse_grade(text: str) -> Optional[str]:
     return None
 
 
-def parse_numeric_score(text: str) -> Optional[Decimal]:
+def parse_numeric_score(text: str) -> Decimal | None:
     if not text or not isinstance(text, str):
         return None
     # 날짜·학년/반/번/차수·학기 등 비점수 숫자 제거
@@ -177,19 +181,19 @@ def parse_numeric_score(text: str) -> Optional[Decimal]:
     # 1) 단위(점/점수/회/건)가 명시된 수치 우선 추출
     unit_matches = re.findall(r"(\d+(?:\.\d+)?)\s*(?:점수|점|회|건)", clean)
     if unit_matches:
-        nums = [to_decimal(x) for x in unit_matches if to_decimal(x) <= Decimal("2000")]
+        nums = [to_decimal(x) for x in unit_matches if to_decimal(x) <= Decimal(2000)]
         if nums:
             return nums[-1]
     # 2) 폴백: 일반 수치 추출
     matches = re.findall(r"\b(\d+(?:\.\d+)?)\b", clean)
     if matches:
-        nums = [to_decimal(x) for x in matches if to_decimal(x) <= Decimal("2000")]
+        nums = [to_decimal(x) for x in matches if to_decimal(x) <= Decimal(2000)]
         if nums:
             return nums[-1]
     return None
 
 
-def parse_hours(text: str) -> Optional[Decimal]:
+def parse_hours(text: str) -> Decimal | None:
     if not text:
         return None
     m = re.search(r"(\d+(?:\.\d+)?)\s*(?:시간|hr|hours|h)\b", text, re.IGNORECASE)
@@ -251,14 +255,14 @@ def _match_range_condition(val: Decimal, condition: str) -> bool:
         return False
 
 
-def _clamp(value: Decimal, max_limit: Optional[Decimal]) -> Decimal:
+def _clamp(value: Decimal, max_limit: Decimal | None) -> Decimal:
     clamped = max(_ZERO, value)
     if max_limit is not None:
         clamped = min(clamped, max_limit)
     return clamped
 
 
-def _resolve_rule_type(config: Dict[str, Any], scoring_type: Optional[int]) -> str:
+def _resolve_rule_type(config: dict[str, Any], scoring_type: int | None) -> str:
     raw_type = str(config.get("type") or "").strip().upper()
     if raw_type in _RULE_TYPE_ALIASES:
         return _RULE_TYPE_ALIASES[raw_type]
@@ -270,15 +274,15 @@ def _resolve_rule_type(config: Dict[str, Any], scoring_type: Optional[int]) -> s
 
 
 def calculate_recommended_score(
-    scoring_type: Optional[int],
+    scoring_type: int | None,
     item_max_score: Any,
-    detail_text: Optional[str] = None,
-    scoring_rules: Optional[List[Dict[str, Any]]] = None,
+    detail_text: str | None = None,
+    scoring_rules: list[dict[str, Any]] | None = None,
     rule_config: Any = None,
     *,
     numeric_value: Any = None,
-    achieved_value: Optional[str] = None,
-    values_map: Optional[Dict[str, Any]] = None,
+    achieved_value: str | None = None,
+    values_map: dict[str, Any] | None = None,
     percentile: Any = None,
 ) -> float:
     """
@@ -292,15 +296,19 @@ def calculate_recommended_score(
 
     if rule_type == "FIXED":
         if "score" in config or "fixed_score" in config:
-            fixed_d = to_decimal(config.get("score", config.get("fixed_score")), str(max_score_d))
+            fixed_d = to_decimal(config.get("score", config.get("fixed_score")), "0")
             return round_decimal(_clamp(fixed_d, max_score_d), 1)
-        if rules and text_input:
-            clean = text_input.strip().lower()
-            for r in rules:
-                cond = str(r.get("condition_value") or "").strip().lower()
-                if cond and cond in clean:
-                    return round_decimal(_clamp(to_decimal(r.get("score"), str(max_score_d)), max_score_d), 1)
-        return round_decimal(_clamp(max_score_d, max_score_d), 1)
+        if rules:
+            if text_input:
+                clean = text_input.strip().lower()
+                for r in rules:
+                    cond = str(r.get("condition_value") or "").strip().lower()
+                    if cond and cond in clean:
+                        return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
+            return 0.0
+        if numeric_value is not None:
+            return round_decimal(_clamp(to_decimal(numeric_value, "0"), max_score_d), 1)
+        return 0.0
 
     if rule_type == "TIERED_DECAY":
         # DATA-01: 단일 제출 추천 점수는 원점수를 반환하고, 다건 감쇄율(rates)은 evaluate_composite_rule에서만 1회 적용(이중 감쇄 방지)
@@ -313,8 +321,10 @@ def calculate_recommended_score(
                 cond = str(r.get("condition_value") or r.get("grade_label") or "").strip().upper()
                 if cond == grade.upper():
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
-        base_score = to_decimal(config.get("base_score"), str(max_score_d))
-        return round_decimal(_clamp(base_score, max_score_d), 1)
+        if config.get("base_score") is not None:
+            base_score = to_decimal(config.get("base_score"), "0")
+            return round_decimal(_clamp(base_score, max_score_d), 1)
+        return 0.0
 
     if rule_type == "LOOKUP_TABLE":
         num_val = to_decimal(numeric_value) if numeric_value is not None else parse_numeric_score(text_input)
@@ -322,18 +332,27 @@ def calculate_recommended_score(
         if num_val is not None and isinstance(table, list) and table:
             sorted_rows = sorted(
                 table,
-                key=lambda row: to_decimal(row.get("min", row.get("min_value", 0))),
+                key=lambda row: (
+                    to_decimal(row.get("min", row.get("min_value")), "-999999"),
+                    to_decimal(row.get("score"), "0"),
+                ),
                 reverse=True,
             )
             for entry in sorted_rows:
-                min_v = to_decimal(entry.get("min", entry.get("min_value", 0)))
-                max_v = entry.get("max", entry.get("max_value"))
-                if num_val >= min_v and (max_v is None or num_val <= to_decimal(max_v)):
+                raw_min = entry.get("min", entry.get("min_value"))
+                raw_max = entry.get("max", entry.get("max_value"))
+                if raw_min is None and raw_max is None:
+                    continue
+                min_v = to_decimal(raw_min) if raw_min is not None else None
+                max_v = to_decimal(raw_max) if raw_max is not None else None
+                if min_v is not None and max_v is not None and min_v > max_v:
+                    continue
+                if (min_v is None or num_val >= min_v) and (max_v is None or num_val <= max_v):
                     return round_decimal(_clamp(to_decimal(entry.get("score"), "0"), max_score_d), 1)
             return 0.0
         if num_val is not None and rules:
             # DATA-01: 미정렬 rules의 상위 구간 오매칭 방지를 위해 하한/배점 내림차순 정렬
-            def _rule_sort_key(r: Dict[str, Any]) -> Tuple[Decimal, Decimal]:
+            def _rule_sort_key(r: dict[str, Any]) -> tuple[Decimal, Decimal]:
                 if r.get("min_value") is not None:
                     return (to_decimal(r.get("min_value"), "0"), to_decimal(r.get("score"), "0"))
                 cond_str = str(r.get("condition_value") or "")
@@ -344,19 +363,23 @@ def calculate_recommended_score(
             sorted_rules = sorted(rules, key=_rule_sort_key, reverse=True)
             for r in sorted_rules:
                 cond = str(r.get("condition_value") or "")
-                min_v = r.get("min_value")
-                max_v = r.get("max_value")
-                if min_v is not None and num_val >= to_decimal(min_v) and (max_v is None or num_val <= to_decimal(max_v)):
-                    return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
+                raw_min = r.get("min_value")
+                raw_max = r.get("max_value")
+                if raw_min is not None or raw_max is not None:
+                    min_v = to_decimal(raw_min) if raw_min is not None else None
+                    max_v = to_decimal(raw_max) if raw_max is not None else None
+                    if min_v is not None and max_v is not None and min_v > max_v:
+                        continue
+                    if (min_v is None or num_val >= min_v) and (max_v is None or num_val <= max_v):
+                        return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
                 if cond and _match_range_condition(num_val, cond):
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
             return 0.0
-        if num_val is not None:
-            return round_decimal(_clamp(num_val, max_score_d), 1)
         return 0.0
 
     if rule_type == "HOURLY_ACCUMULATED":
         hours = to_decimal(numeric_value) if numeric_value is not None else (parse_hours(text_input) or _ZERO)
+        hours = max(_ZERO, hours)
         unit_score = to_decimal(
             config.get("unit_score", config.get("unit_rate")),
             str(rules[0].get("score")) if rules else "1",
@@ -370,9 +393,11 @@ def calculate_recommended_score(
             count_val = to_decimal(numeric_value)
         else:
             parsed = parse_numeric_score(text_input)
-            count_val = parsed if parsed is not None else Decimal("1")
+            count_val = parsed if parsed is not None else Decimal(1)
+        # VULN-11: 음수 입력 시 감점이 가산으로 반전되는 버그 방어
+        count_val = max(_ZERO, count_val)
         if "penalty_per_unit" in config:
-            penalty = to_decimal(config["penalty_per_unit"], "2")
+            penalty = max(_ZERO, to_decimal(config["penalty_per_unit"], "2"))
             base = to_decimal(config.get("base_score"), str(max_score_d))
             return round_decimal(_clamp(base - (count_val * penalty), max_score_d), 1)
         unit_score = to_decimal(
@@ -438,31 +463,64 @@ def calculate_recommended_score(
         parsed = parse_numeric_score(text_input)
         if parsed is not None:
             return round_decimal(_clamp(parsed, max_score_d), 1)
-        return round_decimal(_clamp(max_score_d, max_score_d), 1)
+        return 0.0
 
-    return round_decimal(_clamp(max_score_d, max_score_d), 1)
+    # 미정의/미매칭 유형은 Fail-Closed(0.0) 처리
+    return 0.0
 
 
 def calculate_area_grade(
     score: Any,
     max_score: Any,
-    thresholds: Optional[Dict[str, Any]] = None,
+    thresholds: dict[str, Any] | None = None,
+    *,
+    strict_thresholds: bool = False,
 ) -> str:
     """
-    `area_grade_thresholds` 기반 동적 S/A/B 등급 판정 (미지정 시 90/80/70 기본값 폴백).
-    선택적 `s_min_score`/`a_min_score`/`b_min_score`가 존재하면 비율과 절대점수를 동시 검증합니다.
+    `area_grade_thresholds` 기반 동적 S/A/B 등급 판정.
+
+    - 판정 규칙: 백분율(`pct = (score / max_score) * 100 >= *_threshold_pct`, 필수)과
+      선택적 절대점수 하한(`*_min_score`가 NULL이 아니면 `score >= *_min_score`)을
+      **AND 조건으로 동시 충족**할 때 해당 등급을 부여하며 `S -> A -> B -> 미달성` 순으로 판정합니다.
+    - 호환성: `strict_thresholds=False`(기본값, Part D/기존 호출부 호환)에서는 미지정 급간에
+      `90/80/70` 기본값을 폴백하고, `strict_thresholds=True`에서는 누락 시 `409 CONFLICT`로 fail-closed 합니다.
     """
     score_d = to_decimal(score)
     max_d = to_decimal(max_score)
     if max_d <= _ZERO:
         return "미달성"
 
+    t = thresholds or {}
+    if t.get("s_min_score") is not None and t.get("a_min_score") is not None and t.get("b_min_score") is not None:
+        try:
+            s_min = Decimal(str(t["s_min_score"]))
+            a_min = Decimal(str(t["a_min_score"]))
+            b_min = Decimal(str(t["b_min_score"]))
+            if not all(x.is_finite() for x in (s_min, a_min, b_min)) or not (_ZERO <= b_min < a_min < s_min):
+                raise ValueError
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise AppException(ErrorCode.CONFLICT, "영역별 원점수 등급 급간 설정이 올바르지 않습니다.") from exc
+        if score_d >= s_min:
+            return "S"
+        if score_d >= a_min:
+            return "A"
+        if score_d >= b_min:
+            return "B"
+        return "미달성"
+
     pct = (score_d / max_d) * _HUNDRED
 
-    t = thresholds or {}
-    s_pct = to_decimal(t.get("s_threshold_pct"), "90")
-    a_pct = to_decimal(t.get("a_threshold_pct"), "80")
-    b_pct = to_decimal(t.get("b_threshold_pct"), "70")
+    if strict_thresholds and any(t.get(k) is None for k in ("s_threshold_pct", "a_threshold_pct", "b_threshold_pct")):
+        raise AppException(ErrorCode.CONFLICT, "영역별 등급 급간 설정이 누락되었습니다.")
+
+    try:
+        s_pct = Decimal(str(t["s_threshold_pct"])) if t.get("s_threshold_pct") is not None else Decimal(90)
+        a_pct = Decimal(str(t["a_threshold_pct"])) if t.get("a_threshold_pct") is not None else Decimal(80)
+        b_pct = Decimal(str(t["b_threshold_pct"])) if t.get("b_threshold_pct") is not None else Decimal(70)
+        if not all(x.is_finite() for x in (s_pct, a_pct, b_pct)) or not (_ZERO <= b_pct < a_pct < s_pct <= _HUNDRED):
+            raise ValueError
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise AppException(ErrorCode.CONFLICT, "영역별 등급 급간 설정이 올바르지 않습니다.") from exc
 
     s_min = to_decimal(t["s_min_score"]) if t.get("s_min_score") is not None else None
     a_min = to_decimal(t["a_min_score"]) if t.get("a_min_score") is not None else None
@@ -494,7 +552,7 @@ def evaluate_composite_rule(
     scores: Sequence[Any],
     rule_config: Any = None,
     item_max_limit: Any = None,
-    scoring_type: Optional[int] = None,
+    scoring_type: int | None = None,
 ) -> float:
     """
     항목 또는 통합 그룹의 다건 점수를 Decimal 정밀도로 집계합니다.
@@ -513,7 +571,7 @@ def evaluate_composite_rule(
 
     if not rule_type and scoring_type == SCORING_TYPE_MANUAL_RUBRIC:
         rule_type = "BEST_ONLY"
-    elif not rule_type and scoring_type == SCORING_TYPE_TIERED_DECAY and config:
+    elif not rule_type and scoring_type == SCORING_TYPE_TIERED_DECAY:
         rule_type = "TIERED_DECAY"
 
     if rule_type == "BEST_WITH_BONUS":
@@ -528,7 +586,7 @@ def evaluate_composite_rule(
         extra_bonus = min(extra_count * bonus_per_extra, bonus_cap)
         return round_decimal(_clamp(best + extra_bonus, max_limit_d), 1)
 
-    if rule_type == "TIERED_DECAY" and (config.get("rates") or config.get("decay_rates") or config):
+    if rule_type == "TIERED_DECAY":
         rates = config.get("rates") or config.get("decay_rates") or [1.0, 0.5, 0.25]
         total = _ZERO
         for idx, sc in enumerate(dec_scores):
@@ -556,83 +614,167 @@ def evaluate_composite_rule(
     return round_decimal(_clamp(total_sum, max_limit_d), 1)
 
 
-def _extract_pass_grades(policy: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
+def _extract_pass_grades(policy: dict[str, Any] | None) -> tuple[str, ...]:
     if not policy:
         return ("S", "A", "B")
+    minimum = str(policy.get("required_min_area_grade") or "B").strip().upper()
+    allowed = {"S": ("S",), "A": ("S", "A"), "B": ("S", "A", "B")}.get(minimum)
+    if allowed is None:
+        raise AppException(ErrorCode.CONFLICT, "인증 정책의 등급이 올바르지 않습니다.")
     raw = policy.get("pass_grades_json")
+    if raw is None:
+        return allowed
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
-        except json.JSONDecodeError:
-            raw = None
-    if isinstance(raw, (list, tuple)) and raw:
-        return tuple(str(g).strip().upper() for g in raw if str(g).strip())
-    min_grade = str(policy.get("required_min_area_grade") or "B").strip().upper()
-    if min_grade == "S":
-        return ("S",)
-    if min_grade == "A":
-        return ("S", "A")
-    return ("S", "A", "B")
+        except json.JSONDecodeError as exc:
+            raise AppException(ErrorCode.CONFLICT, "인증 정책의 통과 등급 목록이 손상되었습니다.") from exc
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise AppException(ErrorCode.CONFLICT, "인증 정책의 통과 등급 목록이 비어 있거나 올바르지 않습니다.")
+    declared = tuple(str(g).strip().upper() for g in raw)
+    if any(g not in ("S", "A", "B") for g in declared):
+        raise AppException(ErrorCode.CONFLICT, "인증 정책의 등급이 올바르지 않습니다.")
+    result = tuple(g for g in allowed if g in declared)
+    if not result:
+        raise AppException(ErrorCode.CONFLICT, "인증 정책의 최소 등급과 통과 등급이 충돌합니다.")
+    return result
 
 
 def calculate_student_certification(
-    areas: List[Dict[str, Any]],
-    submissions: List[Dict[str, Any]],
-    merits: List[Dict[str, Any]],
+    areas: list[dict[str, Any]],
+    submissions: list[dict[str, Any]],
+    merits: list[dict[str, Any]],
     *,
-    thresholds_by_area: Optional[Dict[int, Dict[str, Any]]] = None,
-    policy: Optional[Dict[str, Any]] = None,
-    item_groups: Optional[Dict[int, Dict[str, Any]]] = None,
-    student_grade: Optional[int] = None,
-) -> Dict[str, Any]:
+    thresholds_by_area: dict[int, dict[str, Any]] | None = None,
+    policy: dict[str, Any] | None = None,
+    item_groups: dict[int, dict[str, Any]] | None = None,
+    student_grade: int | None = None,
+    is_cumulative: bool = False,
+    strict_thresholds: bool = False,
+) -> dict[str, Any]:
     """
     학생 인증 영역, 제출물, 상벌점, 동적 급간, 정책을 단일 진실 공급원(SSOT)으로 집계합니다.
+    `is_cumulative=True`일 때는 학년도별로 다른 `area_id`/`item_id`/`group_id`를
+    기준 학년도의 영역명(`area_name`), 그룹명(`group_name`), 항목 키(`canonical_item_key`/`item_name`)로 정규화합니다.
     """
-    area_item_scores: Dict[int, Dict[int, List[Decimal]]] = {}
-    area_item_meta: Dict[int, Dict[str, Any]] = {}
-    area_pending_counts: Dict[int, int] = {}
+    valid_area_ids = {int(a["area_id"]) for a in areas if a.get("area_id") is not None}
+    area_id_by_name = {
+        str(a["name"]).strip(): int(a["area_id"])
+        for a in areas
+        if a.get("area_id") is not None and a.get("name")
+    }
+    group_id_by_name = {
+        str(g["name"]).strip(): int(gid)
+        for gid, g in (item_groups or {}).items()
+        if g and g.get("name")
+    }
+
+    area_item_scores: dict[int, dict[Any, list[tuple[Any, Decimal]]]] = {}
+    area_item_meta: dict[Any, dict[str, Any]] = {}
+    area_pending_counts: dict[int, int] = {}
     total_pending_count = 0
 
     for sub in submissions:
         if sub.get("is_deleted"):
             continue
-        aid = sub.get("area_id")
+        raw_aid = sub.get("area_id")
+        aid = int(raw_aid) if raw_aid is not None else None
+        if is_cumulative and (aid is None or aid not in valid_area_ids):
+            area_name_key = str(sub.get("area_name") or "").strip()
+            if area_name_key in area_id_by_name:
+                aid = area_id_by_name[area_name_key]
+
+        if is_cumulative and aid not in valid_area_ids and int(sub.get("status_code") or 1) in (3, 7, 8):
+            raise AppException(ErrorCode.CONFLICT, "과거 실적의 영역 연결을 확인해야 합니다.")
+
         iid = sub.get("item_id")
         st_code = int(sub.get("status_code") or 1)
         g_score = to_decimal(sub.get("granted_score"), "0")
         sc_type = sub.get("scoring_type", 1)
         item_max = sub.get("item_max_score")
         group_id = sub.get("group_id")
+        if is_cumulative and (group_id is None or (item_groups is not None and group_id not in item_groups)):
+            group_name_key = str(sub.get("group_name") or "").strip()
+            if group_name_key in group_id_by_name:
+                group_id = group_id_by_name[group_name_key]
+
         target_grade = sub.get("target_grade")
         max_count_per_year = sub.get("max_count_per_year")
         max_score_per_grade = sub.get("max_score_per_grade")
+        bucket_key = sub.get("activity_year_id")
+        if bucket_key is None:
+            bucket_key = sub.get("grade")
 
         # DATA-01: target_grade가 지정된 항목은 해당 학년 학생에게만 인정
-        if student_grade is not None and target_grade is not None and int(target_grade) != int(student_grade):
+        if student_grade is not None and target_grade is not None and int(target_grade) not in (0, int(student_grade)):
             continue
 
-        if iid:
-            area_item_meta[iid] = {
-                "scoring_type": sc_type,
-                "item_max_score": item_max,
-                "rule_config": sub.get("rule_config"),
-                "group_id": group_id,
-                "max_count_per_year": max_count_per_year,
-                "max_score_per_grade": max_score_per_grade,
-            }
+        canonical_key = str(sub.get("canonical_item_key") or "").strip()
+        item_name_key = str(sub.get("item_name") or "").strip()
+        if is_cumulative:
+            if canonical_key:
+                item_key: Any = f"key:{canonical_key}"
+            elif item_name_key and aid is not None:
+                item_key = f"name:{aid}:{item_name_key}"
+            else:
+                item_key = iid
+        else:
+            item_key = iid
+
+        if item_key and st_code in (3, 7, 8):
+            prev_meta = area_item_meta.get(item_key)
+            if prev_meta is None:
+                area_item_meta[item_key] = {
+                    "scoring_type": sc_type,
+                    "item_max_score": item_max,
+                    "rule_config": sub.get("rule_config"),
+                    "group_id": group_id,
+                    "group_name": str(sub.get("group_name") or (item_groups or {}).get(group_id, {}).get("name") or "").strip(),
+                    "max_count_per_year": max_count_per_year,
+                    "max_score_per_grade": max_score_per_grade,
+                }
+            else:
+                if is_cumulative:
+                    incoming = {
+                        "scoring_type": sc_type, "item_max_score": item_max,
+                        "rule_config": sub.get("rule_config"),
+                        "group_name": str(sub.get("group_name") or (item_groups or {}).get(group_id, {}).get("name") or "").strip(),
+                        "max_count_per_year": max_count_per_year, "max_score_per_grade": max_score_per_grade,
+                    }
+                    for key, value in incoming.items():
+                        previous = prev_meta.get(key)
+                        if key == "rule_config":
+                            equal = parse_rule_config(previous) == parse_rule_config(value)
+                        elif key in ("item_max_score", "max_count_per_year", "max_score_per_grade"):
+                            equal = previous is None or value is None or to_decimal(previous) == to_decimal(value)
+                        else:
+                            equal = previous == value
+                        if previous is not None and value is not None and not equal:
+                            raise AppException(ErrorCode.CONFLICT, "연도별 항목 기준이 달라 누적 기준을 확인해야 합니다.")
+                if prev_meta.get("item_max_score") is None and item_max is not None:
+                    prev_meta["item_max_score"] = item_max
+                if prev_meta.get("rule_config") is None and sub.get("rule_config") is not None:
+                    prev_meta["rule_config"] = sub.get("rule_config")
+                if prev_meta.get("group_id") is None and group_id is not None:
+                    prev_meta["group_id"] = group_id
+                if prev_meta.get("max_count_per_year") is None and max_count_per_year is not None:
+                    prev_meta["max_count_per_year"] = max_count_per_year
+                if prev_meta.get("max_score_per_grade") is None and max_score_per_grade is not None:
+                    prev_meta["max_score_per_grade"] = max_score_per_grade
 
         # DATA-01: status_code=6 (이의신청 검토중)도 pendingCount에 포함
         if st_code in (1, 2, 6):
             total_pending_count += 1
             if aid:
                 area_pending_counts[aid] = area_pending_counts.get(aid, 0) + 1
-        elif st_code in (3, 7, 8) and aid and iid:
-            area_item_scores.setdefault(aid, {}).setdefault(iid, []).append(g_score)
+        elif st_code in (3, 7, 8) and aid and item_key:
+            area_item_scores.setdefault(aid, {}).setdefault(item_key, []).append((bucket_key, g_score))
 
-    area_merit_points: Dict[str, Decimal] = {}
+    area_merit_points: dict[str, Decimal] = {}
     total_merit_score = _ZERO
-    active_merits = _ZERO
-    active_demerits = _ZERO
+    merit_totals = calculate_merit_totals(merits)
+    active_merits = merit_totals["merits"]
+    active_demerits = merit_totals["demerits"]
     for m in merits:
         if m.get("is_deleted") or not m.get("is_reflected", True):
             continue
@@ -643,32 +785,29 @@ def calculate_student_certification(
         # DATA-01: 대소문자 정규화("demerit" 포함)로 벌점 오가산 방지
         if m_type_norm in ("-", "벌점", "DEMERIT"):
             signed_pts = -pts
-            active_demerits += pts
         else:
             signed_pts = pts
-            active_merits += pts
 
         total_merit_score += signed_pts
         if rel_area:
             area_merit_points[rel_area] = area_merit_points.get(rel_area, _ZERO) + signed_pts
 
-    net_demerits = max(_ZERO, active_demerits - active_merits)
+    net_demerits = merit_totals["net"]
 
     pass_grades = _extract_pass_grades(policy)
     min_total_score = (
         to_decimal(policy["min_total_score"]) if policy and policy.get("min_total_score") is not None else None
     )
-    min_achieved_area_count = (
-        int(policy["min_achieved_area_count"])
-        if policy and policy.get("min_achieved_area_count") is not None
-        else len(areas)
-    )
+    configured_count = policy.get("min_achieved_area_count") if policy else None
+    if configured_count is not None and (isinstance(configured_count, bool) or configured_count != 5):
+        raise AppException(ErrorCode.CONFLICT, "인증 정책은 전 영역 달성 기준(NULL 또는 5)만 허용합니다.")
+    min_achieved_area_count = 5
 
-    area_results: List[Dict[str, Any]] = []
+    area_results: list[dict[str, Any]] = []
     total_score = _ZERO
     achieved_area_count = 0
     is_all_s = bool(areas)
-    unmet_areas: List[Dict[str, Any]] = []
+    unmet_areas: list[dict[str, Any]] = []
 
     for area in areas:
         aid = int(area["area_id"])
@@ -677,32 +816,83 @@ def calculate_student_certification(
         items_dict = area_item_scores.get(aid, {})
 
         ungrouped_sum = _ZERO
-        grouped_scores: Dict[int, List[Decimal]] = {}
+        grouped_scores: dict[int, list[Decimal]] = {}
 
-        for iid, scores_list in items_dict.items():
+        for iid, bucketed_scores in items_dict.items():
             meta = area_item_meta.get(iid, {})
-            effective_scores = list(scores_list)
             max_cnt = meta.get("max_count_per_year")
-            if max_cnt is not None and int(max_cnt) > 0 and len(effective_scores) > int(max_cnt):
-                effective_scores = sorted(effective_scores, reverse=True)[: int(max_cnt)]
-
             effective_max = meta.get("item_max_score")
             per_grade_cap = meta.get("max_score_per_grade")
-            if per_grade_cap is not None:
-                per_grade_d = to_decimal(per_grade_cap)
-                if effective_max is None:
-                    effective_max = per_grade_d
-                else:
-                    effective_max = min(to_decimal(effective_max), per_grade_d)
 
-            item_score = to_decimal(
-                evaluate_composite_rule(
-                    effective_scores,
-                    meta.get("rule_config"),
-                    effective_max,
-                    meta.get("scoring_type"),
+            distinct_buckets = {bk for bk, _ in bucketed_scores if bk is not None}
+            if is_cumulative and len(distinct_buckets) > 1:
+                # 3년 누적 집계: 학년도/학년별 상한(max_count_per_year, max_score_per_grade) 적용 후 3년 누적 상한(item_max_score) 적용
+                item_cfg = parse_rule_config(meta.get("rule_config"))
+                item_rule_type = _resolve_rule_type(item_cfg, meta.get("scoring_type")) if item_cfg else ""
+                if not item_rule_type and meta.get("scoring_type") == SCORING_TYPE_MANUAL_RUBRIC:
+                    item_rule_type = "BEST_ONLY"
+                elif not item_rule_type and meta.get("scoring_type") == SCORING_TYPE_TIERED_DECAY:
+                    item_rule_type = "TIERED_DECAY"
+
+                by_bucket: dict[Any, list[Decimal]] = {}
+                for bk, sc in bucketed_scores:
+                    by_bucket.setdefault(bk, []).append(sc)
+                per_bucket_totals: list[Decimal] = []
+                capped_bucket_scores: list[Decimal] = []
+                bk_cap = to_decimal(per_grade_cap) if per_grade_cap is not None else None
+                for bk_scores in by_bucket.values():
+                    eff_bk = list(bk_scores)
+                    if max_cnt is not None and int(max_cnt) > 0 and len(eff_bk) > int(max_cnt):
+                        eff_bk = sorted(eff_bk, reverse=True)[: int(max_cnt)]
+                    if bk_cap is not None:
+                        capped_bucket_scores.extend(_clamp(s, bk_cap) for s in eff_bk)
+                    else:
+                        capped_bucket_scores.extend(eff_bk)
+                    bk_score = to_decimal(
+                        evaluate_composite_rule(
+                            eff_bk,
+                            meta.get("rule_config"),
+                            bk_cap,
+                            meta.get("scoring_type"),
+                        )
+                    )
+                    per_bucket_totals.append(bk_score)
+
+                total_cap = to_decimal(effective_max) if effective_max is not None else None
+                if item_rule_type == "BEST_ONLY":
+                    best_val = max(per_bucket_totals, default=_ZERO)
+                    item_score = round_decimal_raw(_clamp(best_val, total_cap), 1)
+                elif item_rule_type == "BEST_WITH_BONUS":
+                    item_score = to_decimal(
+                        evaluate_composite_rule(
+                            capped_bucket_scores,
+                            meta.get("rule_config"),
+                            total_cap,
+                            meta.get("scoring_type"),
+                        )
+                    )
+                else:
+                    item_score = round_decimal_raw(_clamp(sum(per_bucket_totals, _ZERO), total_cap), 1)
+            else:
+                effective_scores = [sc for _, sc in bucketed_scores]
+                if max_cnt is not None and int(max_cnt) > 0 and len(effective_scores) > int(max_cnt):
+                    effective_scores = sorted(effective_scores, reverse=True)[: int(max_cnt)]
+
+                if per_grade_cap is not None:
+                    per_grade_d = to_decimal(per_grade_cap)
+                    if effective_max is None:
+                        effective_max = per_grade_d
+                    else:
+                        effective_max = min(to_decimal(effective_max), per_grade_d)
+
+                item_score = to_decimal(
+                    evaluate_composite_rule(
+                        effective_scores,
+                        meta.get("rule_config"),
+                        effective_max,
+                        meta.get("scoring_type"),
+                    )
                 )
-            )
             gid = meta.get("group_id")
             if gid is not None and item_groups and gid in item_groups:
                 grouped_scores.setdefault(gid, []).append(item_score)
@@ -730,7 +920,9 @@ def calculate_student_certification(
         final_score = float(final_score_d)
 
         threshold_row = (thresholds_by_area or {}).get(aid) or area.get("thresholds")
-        grade_str = calculate_area_grade(final_score_d, amax, thresholds=threshold_row)
+        grade_str = calculate_area_grade(
+            final_score_d, amax, thresholds=threshold_row, strict_thresholds=strict_thresholds
+        )
         pending_cnt = area_pending_counts.get(aid, 0)
         status_str = calculate_area_status(grade_str, pending_cnt, pass_grades=pass_grades)
 
@@ -764,7 +956,12 @@ def calculate_student_certification(
         )
 
     total_score_rounded = round_decimal(total_score, 1)
-    meets_area_policy = bool(areas) and achieved_area_count >= min_achieved_area_count
+    # 일부 영역만 조회되거나 같은 영역이 중복돼도 전 영역 달성으로 판정하지 않는다.
+    complete = (
+        len(areas) == 5 and len({row["areaId"] for row in area_results}) == 5
+        and len({str(area["name"]).strip() for area in areas if str(area.get("name") or "").strip()}) == 5
+    )
+    meets_area_policy = complete and achieved_area_count == 5 and achieved_area_count >= min_achieved_area_count
     meets_total_policy = min_total_score is None or total_score >= min_total_score
     all_areas_achieved = meets_area_policy and meets_total_policy
 
@@ -787,33 +984,78 @@ def calculate_student_certification(
         "activeMerits": round_decimal(active_merits, 1),
         "activeDemerits": round_decimal(active_demerits, 1),
         "netDemerits": round_decimal(net_demerits, 1),
-        "isAllS": is_all_s,
+        "isAllS": complete and is_all_s,
         "canPrintEvaluation": bool(all_areas_achieved),
         "unmetAreas": unmet_areas,
     }
 
 
+def _normalize_cumulative_thresholds(
+    thresholds_by_area: dict[Any, dict[str, Any]] | None, *, strict: bool = False,
+) -> dict[int, dict[str, Any]] | None:
+    """3년 누적 판정 시 기준 학년도 공통 급간(`grade=0`)을 우선 적용하도록 매핑을 정규화합니다."""
+    if not thresholds_by_area:
+        return thresholds_by_area  # type: ignore[return-value]
+    normalized: dict[int, dict[str, Any]] = {}
+    grade_rank: dict[int, int] = {}
+    for key, row in thresholds_by_area.items():
+        if isinstance(key, tuple) and len(key) == 2:
+            aid = int(key[0])
+            grd = int(key[1])
+        else:
+            aid = int(key)
+            grd = int(row.get("grade")) if isinstance(row, dict) and row.get("grade") is not None else 0
+        if strict and grd != 0:
+            continue
+        rank = 0 if grd == 0 else grd
+        if aid not in normalized or rank < grade_rank[aid]:
+            normalized[aid] = row
+            grade_rank[aid] = rank
+    return normalized
+
+
+def calculate_merit_totals(merits: list[dict[str, Any]]) -> dict[str, Decimal]:
+    """알림/인증이 공유하는 반영 상벌점 원액. 표시 반올림 이전 Decimal SSOT."""
+    plus, minus = _ZERO, _ZERO
+    for row in merits:
+        if row.get("is_deleted") or not row.get("is_reflected", True):
+            continue
+        value = abs(to_decimal(row.get("points")))
+        if str(row.get("type") or "-").strip().upper() in ("-", "벌점", "DEMERIT"):
+            minus += value
+        else:
+            plus += value
+    return {"merits": plus, "demerits": minus, "net": max(_ZERO, minus-plus)}
+
+
 def calculate_cumulative_certification(
-    areas: List[Dict[str, Any]],
-    submissions: List[Dict[str, Any]],
-    merits: List[Dict[str, Any]],
-    volunteer_records: Optional[List[Dict[str, Any]]] = None,
+    areas: list[dict[str, Any]],
+    submissions: list[dict[str, Any]],
+    merits: list[dict[str, Any]],
+    volunteer_records: list[dict[str, Any]] | None = None,
     *,
-    thresholds_by_area: Optional[Dict[int, Dict[str, Any]]] = None,
-    policy: Optional[Dict[str, Any]] = None,
-    item_groups: Optional[Dict[int, Dict[str, Any]]] = None,
+    thresholds_by_area: dict[Any, dict[str, Any]] | None = None,
+    policy: dict[str, Any] | None = None,
+    item_groups: dict[int, dict[str, Any]] | None = None,
     required_volunteer_hours: Any = "85.0",
-) -> Dict[str, Any]:
+    strict_thresholds: bool = False,
+) -> dict[str, Any]:
     """
     3년 누적 졸업 인증 판정 (5대 영역 기준 + 3년 누적 봉사 85시간 + 순벌점 기준).
+
+    - 기준 학년도 `certification_areas` + `area_grade_thresholds.grade = 0` 공통 급간을 우선 적용합니다.
+    - 학년도별 상이한 `area_id`/`item_id`/`group_id`는 `area_name`/`canonical_item_key`/`item_name`/`group_name`으로 정규화해 합산합니다.
     """
+    normalized_thresholds = _normalize_cumulative_thresholds(thresholds_by_area, strict=strict_thresholds)
     cert_result = calculate_student_certification(
         areas=areas,
         submissions=submissions,
         merits=merits,
-        thresholds_by_area=thresholds_by_area,
+        thresholds_by_area=normalized_thresholds,
         policy=policy,
         item_groups=item_groups,
+        is_cumulative=True,
+        strict_thresholds=strict_thresholds,
     )
 
     cumulative_hours = _ZERO
@@ -826,8 +1068,7 @@ def calculate_cumulative_certification(
             continue
         if vol.get("is_disciplinary", False):
             continue
-        hours = vol.get("approved_hours") if vol.get("approved_hours") is not None else vol.get("applied_hours")
-        cumulative_hours += to_decimal(hours, "0")
+        cumulative_hours += to_decimal(vol.get("approved_hours"), "0")
 
     required_hours_d = to_decimal(required_volunteer_hours, "85.0")
     volunteer_ok = cumulative_hours >= required_hours_d
@@ -848,8 +1089,12 @@ async def copy_criteria_from_year(
     conn: Any,
     source_year: int,
     target_year: int,
-    actor_uuid: Optional[str] = None,
-) -> Dict[str, Any]:
+    actor_uuid: str | None = None,
+    *,
+    actor: Any | None = None,
+    ip_address: str | None = None,
+    prepare_promotion: bool = False,
+) -> dict[str, Any]:
     """
     V2 단일 트랜잭션 기준표 복제 (Bug 7 해결):
     - 폐지된 `certification_area_teachers`/`evaluation_item_teachers` 제외
@@ -862,23 +1107,32 @@ async def copy_criteria_from_year(
     await conn.autocommit(False)
     try:
         async with conn.cursor(**cursor_kwargs) as cur:
-            await cur.execute(
-                "SELECT year_id FROM academic_years WHERE year = %s LIMIT 1",
-                (source_year,),
-            )
-            src_row = await cur.fetchone()
-            if not src_row:
-                raise AppException(ErrorCode.NOT_FOUND, f"원본 학년도({source_year})를 찾을 수 없습니다.")
-            src_year_id = int(src_row["year_id"])
-
-            # DATA-01: 동시 복제 레이스 컨디션 방지를 위해 대상 학년도 행을 FOR UPDATE로 잠금
-            await cur.execute(
-                "SELECT year_id FROM academic_years WHERE year = %s LIMIT 1 FOR UPDATE",
-                (target_year,),
-            )
-            tgt_row = await cur.fetchone()
-            if not tgt_row:
-                raise AppException(ErrorCode.NOT_FOUND, f"대상 학년도({target_year})를 찾을 수 없습니다.")
+            # 항상 연도 오름차순으로 잠가 반대 방향 복제의 데드락을 방지한다.
+            locked = {}
+            for year in sorted((source_year, target_year)):
+                if year == source_year:
+                    await cur.execute(
+                        "SELECT year_id, status FROM academic_years WHERE year = %s LIMIT 1 FOR SHARE", (year,)
+                    )
+                else:
+                    if prepare_promotion:
+                        await cur.execute(
+                            "INSERT INTO academic_years(year,status,is_activated) VALUES (%s,'GRACE_PERIOD',FALSE)",
+                            (target_year,),
+                        )
+                    await cur.execute(
+                        "SELECT year_id, status FROM academic_years WHERE year = %s LIMIT 1 FOR UPDATE", (year,)
+                    )
+                row = await cur.fetchone()
+                if not row:
+                    raise AppException(ErrorCode.NOT_FOUND, f"학년도({year})를 찾을 수 없습니다.")
+                locked[year] = row
+            if prepare_promotion and locked[source_year]["status"] != "ACTIVE":
+                raise AppException(ErrorCode.INACTIVE_YEAR)
+            src_year_id = int(locked[source_year]["year_id"])
+            tgt_row = locked[target_year]
+            if tgt_row["status"] == "CLOSED":
+                raise AppException(ErrorCode.INACTIVE_YEAR)
             tgt_year_id = int(tgt_row["year_id"])
 
             await cur.execute(
@@ -897,7 +1151,7 @@ async def copy_criteria_from_year(
 
             await cur.execute(
                 """
-                SELECT area_id, grade, name, ratio_pct, max_score, display_order
+                SELECT area_id, grade, name, ratio_pct, max_score, display_order, description
                 FROM certification_areas
                 WHERE year_id = %s
                 ORDER BY display_order ASC, area_id ASC
@@ -907,6 +1161,9 @@ async def copy_criteria_from_year(
             src_areas = await cur.fetchall() or []
             if not src_areas:
                 raise AppException(ErrorCode.NOT_FOUND, f"원본 학년도({source_year})에 복제할 기준이 없습니다.")
+
+            if prepare_promotion:
+                await freeze_promotion_source(cur, src_year_id, tgt_year_id, actor_uuid)
 
             # 1. certification_policies 복제
             await cur.execute(
@@ -944,12 +1201,12 @@ async def copy_criteria_from_year(
                 )
 
             # 2. certification_areas 복제
-            area_map: Dict[int, int] = {}
+            area_map: dict[int, int] = {}
             for area in src_areas:
                 await cur.execute(
                     """
-                    INSERT INTO certification_areas (year_id, grade, name, ratio_pct, max_score, display_order)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    INSERT INTO certification_areas (year_id, grade, name, ratio_pct, max_score, display_order, description)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         tgt_year_id,
@@ -958,6 +1215,7 @@ async def copy_criteria_from_year(
                         area["ratio_pct"],
                         area["max_score"],
                         area["display_order"],
+                        area.get("description"),
                     ),
                 )
                 area_map[int(area["area_id"])] = int(cur.lastrowid)
@@ -1000,7 +1258,7 @@ async def copy_criteria_from_year(
                 copied_thresholds_count += 1
 
             # 4. evaluation_item_groups 복제
-            group_map: Dict[int, int] = {}
+            group_map: dict[int, int] = {}
             copied_groups_count = 0
             for old_area_id, new_area_id in area_map.items():
                 await cur.execute(
@@ -1144,15 +1402,26 @@ async def copy_criteria_from_year(
                 (src_year_id, tgt_year_id),
             )
 
+        audit_actor = actor if actor is not None else ({"uuid": actor_uuid, "role": "system"} if actor_uuid else None)
+        await record_audit_log(
+            conn, actor=audit_actor, action_type="PROMOTION_PREPARE" if prepare_promotion else "COPY_CRITERIA",
+            target_type="academic_years",
+            target_id=target_year, ip_address=ip_address,
+            details={"source_year": source_year, "target_year": target_year}, raise_on_error=True,
+        )
         await conn.commit()
-    except Exception:
-        await conn.rollback()
+    except BaseException:
+        try:
+            await conn.rollback()
+        except Exception:  # noqa: BLE001
+            # 어떤 롤백 오류라도 연결 재사용을 막아야 한다. DB는 연결 종료 시 롤백한다.
+            safe_close_connection(conn)
         raise
     finally:
         try:
             await conn.autocommit(True)
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            safe_close_connection(conn)
 
     return {
         "source_year": source_year,

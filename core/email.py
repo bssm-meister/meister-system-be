@@ -4,12 +4,11 @@ core/email.py - 비동기 이메일/OTP 발송기 (SMTP / Brevo / Console 안전
 
 from __future__ import annotations
 
-from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
 import html as html_module
 import logging
 import re
-from typing import Optional
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 import aiosmtplib
 import httpx
@@ -59,7 +58,7 @@ def _create_otp_html(otp_code: str, user_name: str = "사용자") -> str:
 </html>"""
 
 
-async def _send_via_smtp(to_email: str, subject: str, html_content: str, text_content: Optional[str] = None) -> None:
+async def _send_via_smtp(to_email: str, subject: str, html_content: str, text_content: str | None = None) -> None:
     cfg = get_settings()
     if not cfg.SMTP_USER or not cfg.SMTP_PASSWORD:
         raise RuntimeError("SMTP 설정(SMTP_USER/SMTP_PASSWORD)이 누락되었습니다.")
@@ -128,8 +127,13 @@ async def _send_via_brevo(to_email: str, subject: str, html_content: str) -> Non
         "api-key": cfg.BREVO_API_KEY,
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.post("https://api.brevo.com/v3/smtp/email", json=payload, headers=headers)
+    async with httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False) as client:
+        response = await client.post(
+            "https://api.brevo.com/v3/smtp/email",
+            json=payload,
+            headers=headers,
+            follow_redirects=False,
+        )
         if response.status_code >= 400:
             raise RuntimeError(f"Brevo API HTTP {response.status_code}")
 
@@ -138,7 +142,7 @@ async def send_email(
     to_email: str,
     subject: str,
     html_content: str,
-    text_content: Optional[str] = None,
+    text_content: str | None = None,
 ) -> None:
     """설정된 공급자(console/smtp/brevo)를 통해 비동기로 이메일을 발송합니다."""
     if not validate_email_format(to_email):
@@ -151,7 +155,14 @@ async def send_email(
     if provider in ("console", "mock") and cfg.is_production:
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "프로덕션 환경에서는 콘솔 메일 공급자를 사용할 수 없습니다.")
 
-    if any(to_email.lower().endswith(d) for d in _DUMMY_DOMAINS) or provider in ("console", "mock"):
+    is_dummy_domain = any(to_email.lower().endswith(d) for d in _DUMMY_DOMAINS)
+    if is_dummy_domain and cfg.is_production:
+        raise AppException(
+            ErrorCode.VALIDATION_ERROR,
+            "운영 환경에서는 테스트/더미 도메인으로 이메일을 발송할 수 없습니다.",
+        )
+
+    if is_dummy_domain or provider in ("console", "mock"):
         logger.info("[MAIL_CONSOLE] to=%s subject=%s", masked, subject)
         return
 

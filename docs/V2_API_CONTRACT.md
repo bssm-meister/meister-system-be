@@ -520,6 +520,13 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [AUTH-05] 이메일 OTP 발송
 - **Method & Path**: `POST /api/v2/auth/send-otp`
 - **인가(RBAC)**: Public (`purpose == "email_change"`인 경우만 Bearer JWT 필수)
+- **`purpose == "register"` 분기 규칙 (A안 확장)**:
+  1. `invitation_code` 포함: 기존 V2 초대 코드 검증 로직 유지.
+  2. `admin_registration_code` 단독 포함: `ADMIN_ALLOWED_IPS` 및 상수시간 비교 검증(`403` + 감사로그), 활성 중복 이메일 거부(`409`).
+  3. 학생 명단 필드(`student_number` 4자리 `GCCN` 또는 `grade`+`class_no`+`number`): 활성 학년도 `students JOIN student_academic_records LEFT JOIN users` 대조(`LOWER(email)`, 학년/반/번호, 선택 `name`). `uuid IS NULL` 또는 `!is_deleted && password == '!UNSET_INVITE_ONLY!'`만 허용(`404` 미일치 / `409` 기가입).
+  4. 교원 명단 필드(`roster_role: "teacher"` 또는 학생 필드 없는 `name`): `teachers LEFT JOIN users` 대조(`LOWER(email)`, 선택 `name`). 동일 `uuid IS NULL` / `'!UNSET_INVITE_ONLY!'` 규칙 적용.
+  5. 코드/명단 필드 모두 미포함: 기존 하위호환 동작 유지.
+- **Request Body Optional Fields (A안)**: `invitation_code`, `admin_registration_code`, `name`, `student_number` (`^[1-3][0-9]{3}$`), `grade` (`1..3`), `class_no` (`1..99`), `number` (`1..99`), `roster_role` (`"student" | "teacher"`).
 - **Request Body JSON Schema & Example**:
   ```json
   {
@@ -613,19 +620,51 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ---
 
-### [AUTH-08] 초대 기반 회원가입 (단일 트랜잭션)
+### [AUTH-08] 회원가입 (초대 코드 / DB 명단 매칭 / 단독 관리자 코드, 단일 트랜잭션)
 - **Method & Path**: `POST /api/v2/auth/register`
-- **인가(RBAC)**: Public (유효한 초대 코드 검증)
-- **Request Body Example**:
+- **인가(RBAC)**: Public
+- **가입 분기 규칙 (A안 확장, `invitation_code`는 선택 필드)**:
+  1. **초대 코드 모드 (`invitation_code` 포함)**: 기존 V2 로직 100% 유지 (`admin` 역할 초대 시 `admin_registration_code` 2차 검증 포함).
+  2. **단독 관리자 코드 모드 (`admin_registration_code`만 포함)**: `ADMIN_ALLOWED_IPS` 및 상수시간 비교 검증(`403` + 감사로그), 중복 `id`/`email` 거부(`409`), 일회용 `register_token` 소비 후 `users (role=2, must_change_password=FALSE)` + `user_policy_consents` + 감사로그 생성.
+  3. **DB 명단 매칭 모드 (코드 없음)**:
+     - 학생(`student_number` 4자리 `GCCN` 또는 `grade`+`class_no`+`number` 또는 `roster_role="student"`): 활성 학년도 `students JOIN student_academic_records` 행을 `FOR UPDATE` 잠금하여 `email`, `name`, 학년/반/번호 대조.
+     - 교원(`roster_role="teacher"` 또는 학생 필드 없음): `teachers` 행을 `FOR UPDATE` 잠금하여 `email`, `name` 대조.
+     - `uuid IS NULL`: 중복 `id`/`email` 검증 후 `users (role=0|1, must_change_password=FALSE)` 생성 및 `students`/`teachers.uuid` 원자적 갱신(`rowcount == 1`).
+     - `uuid IS NOT NULL` && `password == '!UNSET_INVITE_ONLY!'` (`INVITE_ONLY_MARKER`): `id` 중복 검증 후 `users`의 `id`, `password`, `must_change_password=FALSE`, `password_changed_at=NOW()`를 원자적으로 활성화(`rowcount == 1`, `user_policy_consents` `ON DUPLICATE KEY UPDATE`).
+     - 미일치 시 `404 NOT_FOUND`, 기가입/비활성 계정은 `409 CONFLICT`.
+- **Request Body Optional Fields (A안)**: `invitation_code`, `admin_registration_code`, `student_number` (`^[1-3][0-9]{3}$`), `grade` (`1..3`), `class_no` (`1..99`), `number` (`1..99`), `roster_role` (`"student" | "teacher"`).
+- **Request Body Example (초대 코드 모드)**:
   ```json
   {
     "invitation_code": "INV-2026-BSSM-STUDENT-A1B2",
     "id": "newstudent01",
     "password": "Password123!",
     "name": "이학생",
-    "email": "newstudent01@bssm.hs.kr"
+    "email": "newstudent01@bssm.hs.kr",
+    "register_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.register_token_sample",
+    "terms_agreed": true,
+    "terms_version": "2026-12-21",
+    "privacy_agreed": true,
+    "privacy_version": "2026-12-21"
   }
   ```
+- **Request Body Example (DB 학생 명단 매칭 모드)**:
+  ```json
+  {
+    "roster_role": "student",
+    "student_number": "2107",
+    "id": "student2107",
+    "password": "Password123!",
+    "name": "김민준",
+    "email": "student2107@bssm.hs.kr",
+    "register_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.register_token_sample",
+    "terms_agreed": true,
+    "terms_version": "2026-12-21",
+    "privacy_agreed": true,
+    "privacy_version": "2026-12-21"
+  }
+  ```
+- **동의 이력 저장**: 단일 트랜잭션 내에서 `user_policy_consents` 테이블에 `TERMS`, `PRIVACY` 각 1건씩 기록 (`terms_agreed` / `privacy_agreed`는 `true` 필수)
 - **Response Body (`201 Created`)**:
   ```json
   {
@@ -755,6 +794,13 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **인가(RBAC)**: 관리자 전용 (`role == "admin"`)
 - **Path Parameters**:
   - `user_uuid` (string, UUID4): 초기화 대상 사용자 식별자
+- **Request Body Example (선택)**:
+  ```json
+  {
+    "notify_email": true
+  }
+  ```
+  - `notify_email` (boolean, 선택, 기본 `true`): 대상 사용자 이메일이 유효할 때 임시 비밀번호 안내 메일 발송 여부 (발송 실패 시에도 비밀번호 초기화·토큰 폐기는 유지되며 `email_notified: false` 반환)
 - **Response Body (`200 OK`)**:
   ```json
   {
@@ -765,7 +811,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
       "user_uuid": "550e8400-e29b-41d4-a716-446655440000",
       "login_id": "student01",
       "temp_password": "Tmp_8f3A!9k2",
-      "must_change_password": true
+      "must_change_password": true,
+      "email_notified": true
     },
     "metadata": null,
     "status_code": 200,
@@ -979,6 +1026,9 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ## 2. 2026학년도 공식 5개 영역 및 배점 비율 (총 900점 만점)
 
+- 빈 2026학년도에 `python -m scripts.seed_criteria_2026`을 실행하면 B 이상 정책과 5영역, 공통 및 학년별 급간이 생성된다. 기존 정책이나 영역은 덮어쓰지 않는다.
+
+
 부산소프트웨어마이스터고등학교 2026학년도 학교교육계획서에 규정된 공식 5개 평가 영역과 영역별 배점 비율은 다음과 같습니다:
 
 | 영역 번호 | 영역명 (`area_name`) | 배점 비율 | 배점 만점 | 주요 평가 항목 및 증빙 지표 |
@@ -1115,6 +1165,10 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ## 10. 파트 B 엔드포인트 상세 명세
 
 ### [YRC-01] 학년도 목록 조회
+
+- 기존 0001 DB는 활성 학년도 중복이 없는지 확인하고 `alembic upgrade head`를 실행한다. 최신 SQL로 신규 설치하면 `alembic stamp 0002_years`를 사용한다. 기존 학년도의 생성 시각은 null이다.
+- YRC-03 예시의 PREPARING은 DDL과 OpenAPI에 없다. 준비는 GRACE_PERIOD로 처리한다. 기존 ACTIVE를 먼저 유예 또는 마감한 뒤 새 연도를 활성화한다. CLOSED는 읽기 전용이며 복제 원본으로 사용할 수 있다.
+
 - **Method & Path**: `GET /api/v2/years`
 - **인가(RBAC)**: 로그인 사용자 전원
 - **Response Body (`200 OK`)**:
@@ -1152,6 +1206,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 
 ### [YRC-02] 신규 학년도 생성
+- CLOSED 직접 생성은 보관용으로 허용하며 이후 재개방은 지원하지 않는다. 신규 운영 준비는 GRACE_PERIOD를 사용한다.
 - **Method & Path**: `POST /api/v2/years`
 - **인가(RBAC)**: 관리자 전용 (`role == "admin"`)
 - **Request Body Example**:
@@ -1188,7 +1243,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "type": "object",
     "properties": {
-      "status": { "type": "string", "enum": ["PREPARING", "ACTIVE", "GRACE_PERIOD", "CLOSED"], "description": "학년도 운영 상태" },
+      "status": { "type": "string", "enum": ["ACTIVE", "GRACE_PERIOD", "CLOSED"], "description": "학년도 운영 상태" },
       "is_activated": { "type": "boolean", "description": "당해 활성 연도 여부" }
     },
     "required": ["status"]
@@ -1226,7 +1281,43 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `404 NOT_FOUND`: 대상 학년도 미존재
   - `503 SERVICE_UNAVAILABLE`: 일시적 데이터베이스 연결 오류
 
+### [YRC-03-A] 미사용 학년도 삭제
+- **Method & Path**: `DELETE /api/v2/years/{year}`
+- **인가(RBAC)**: 관리자 전용 (`role == "admin"`)
+- **Path Parameters**:
+  - `year` (int, `1000..9998`): 삭제할 학년도
+- **삭제 가능/차단 규칙**:
+  - 비활성(`status != "ACTIVE"` 및 `is_activated == false`) 복제/초안 학년도만 삭제할 수 있습니다.
+  - 다른 학년도의 원본(`source_year_id`)이거나 진급 확정(`status='CONFIRMED'`) 대상인 경우, 또는 운영 데이터(`student_academic_records`, `submissions`, 평가 항목 연동 `submissions`, `submission_import_batches`, `merits`, `volunteer_plans`, `volunteer_records`, `volunteer_import_entries`, `certification_awards`, `student_certification_snapshots`, `student_attendance`)가 1건이라도 존재하면 `409 CONFLICT`로 거부합니다.
+  - 미확정 진급 배치(`PREVIEW`/`CANCELLED`)와 복제된 기준(`scoring_rules`, `evaluation_items`, `certification_areas`)은 FK 안전 순서로 함께 삭제되며 `DELETE_YEAR` 감사로그를 기록합니다.
+- **Response Body (`200 OK`, `SrFormat[DeletedYear]`)**:
+  ```json
+  {
+    "status": 200,
+    "code": "SUCCESS",
+    "message": "학년도가 삭제되었습니다.",
+    "data": {
+      "year": 2027,
+      "deleted": true,
+      "deleted_at": "2026-12-28T03:12:00+09:00"
+    },
+    "metadata": null,
+    "status_code": 200,
+    "success": true,
+    "error": null
+  }
+  ```
+- **Error Responses**:
+  - `401 UNAUTHORIZED`: 미인증
+  - `403 FORBIDDEN`: 관리자 권한 없음
+  - `404 NOT_FOUND`: 대상 학년도 미존재
+  - `409 CONFLICT`: `ACTIVE` 학년도, 진급 확정/원본 참조, 또는 운영 데이터 존재
+  - `503 SERVICE_UNAVAILABLE`: 일시적 데이터베이스 오류
+
 ### [YRC-04] 이전 학년도 평가 기준 전체 복제 (Bug 7 해결)
+
+- 마감 연도는 복제 원본으로만 사용할 수 있다. 교사 매핑은 폐지되어 복제 건수가 0이다.
+
 - **Method & Path**: `POST /api/v2/years/{target_year}/copy-from/{source_year}`
 - **인가(RBAC)**: 관리자 전용
 - **Path Parameters**:
@@ -1263,7 +1354,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **인가(RBAC)**: 로그인 사용자 전원
 - **Query Parameters**:
   - `year`: int (선택, 기본: 현재 활성 연도)
-  - `grade`: int (선택, 1~3)
+  - `grade`: int (선택, 1~3). 생략 시 공통 영역을 반환하며, 공통 영역이 없으면 학년별 영역을 반환합니다.
+- `assigned_teachers`는 이전 응답 형식과의 호환을 위해 빈 배열을 반환합니다.
 - **Response Body (`200 OK`)**:
   ```json
   {
@@ -1285,7 +1377,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
             "scoring_type": 1,
             "requires_evidence": true,
             "rule_config": { "type": "LOOKUP_TABLE" },
-            "assigned_teachers": [{ "teacher_id": 11, "name": "김교사" }]
+            "assigned_teachers": []
           }
         ]
       }
@@ -1305,6 +1397,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 
 ### [YRC-06] 영역 정보 수정
+- 호환 입력: `weight`와 OpenAPI의 `ratio`는 같은 백분율이며 함께 보내면 값이 같아야 합니다. `max_score`도 지원합니다. 비율·만점 변경은 같은 학년의 5영역 합계 100%·900점을 유지해야 합니다. 설명은 `0005_area_description` 마이그레이션으로 저장하며 기준 복제에도 보존됩니다.
 - **Method & Path**: `PATCH /api/v2/criteria/areas/{area_id}`
 - **인가(RBAC)**: 관리자 전용
 - **Path Parameters**:
@@ -1530,9 +1623,17 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `503 SERVICE_UNAVAILABLE`: 서버 내부 DB 장애
 
 ### [YRC-10] 학년·영역별 동적 등급(S/A/B) 급간 조회
+
+- YRC-11은 OpenAPI 비율 형식과 아래 등급별 형식을 각각 지원한다. 아래 min_score는 영역 만점 대비 백분율이다. max_score는 겹침 검증에 사용하며 판정은 하한을 높은 순서대로 적용한다. DB에 별도로 설정된 절대점수 조건은 유지한다.
+- 관리자 전용 `DELETE /api/v2/criteria/grade-thresholds/{area_id}?year=2026&grade=2`는 해당 급간만 제거한다. 누락 시 services.thresholds.evaluate_grade는 409로 판정을 중지하며 PUT으로 복구할 수 있다.
+
 - **Method & Path**: `GET /api/v2/criteria/grade-thresholds`
 - **인가(RBAC)**: 로그인 사용자 전원
 - **Query Parameters**: `year` (int), `grade` (int, 1~3)
+- **등급 판정 및 3년 누적 집계 규칙 (SSOT `services/calculator.py`)**:
+  - **백분율 + 절대점수 AND 규칙**: `s_threshold_pct`/`a_threshold_pct`/`b_threshold_pct`(영역 만점 대비 백분율, 필수)와 선택적 절대점수 하한(`s_min_score`/`a_min_score`/`b_min_score`, NULL이 아닐 때)을 **AND 조건으로 동시 충족**할 때 `S → A → B → 미달성` 순으로 판정합니다.
+  - **기본값 호환성 (`strict_thresholds`)**: `calculate_area_grade` 등은 기본값 `strict_thresholds=False`로 기존 파트(Part D 통계·재계산) 호출에 `90/80/70` 폴백을 유지하며, Part B 엄격 판정(`strict_thresholds=True`)에서는 급간 누락 시 `409 CONFLICT`로 fail-closed 합니다. (두 모드 모두 급간 역전 `0 <= b < a < s <= 100` 위반 시 `409 CONFLICT`)
+  - **3년 누적 집계 정규화**: `calculate_cumulative_certification`은 기준 학년도 영역(`certification_areas`)과 3년 누적 공통 급간(`area_grade_thresholds.grade = 0`)을 우선 적용하며, 학년도별 상이한 `area_id`/`item_id`/`group_id`는 `area_name`/`canonical_item_key`/`item_name`/`group_name` 기준으로 정규화해 합산합니다.
 - **Response Body (`200 OK`)**:
   ```json
   {
@@ -1574,39 +1675,64 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [YRC-11] 학년·영역별 동적 등급 급간 설정/저장
 - **Method & Path**: `PUT /api/v2/criteria/grade-thresholds`
 - **인가(RBAC)**: 관리자 전용
+- **입력 모드 (`mode`, BE-2 확장)**:
+  - `PERCENT` (기본값): 각 행에 `s_threshold_pct`, `a_threshold_pct`, `b_threshold_pct` (0~100%) 지정. 저장 시 `s_min_score`, `a_min_score`, `b_min_score`는 `NULL`로 초기화됩니다.
+  - `RAW_SCORE`: 각 행에 `s_min_score`, `a_min_score`, `b_min_score` (0~9999.99, 소수 2자리) 지정. 상위 `mode` 생략 시 모든 행이 `*_min_score`만 포함하면 `RAW_SCORE`로 추론됩니다.
+    - 대상 영역의 `max_score > 0`, `s_min_score <= max_score`, `S > A > B` 엄격 내림차순을 검증하며, `*_threshold_pct = ((raw / max_score) * 100)` 소수 둘째 자리 내림(`ROUND_DOWN`) 값을 함께 저장합니다.
+    - `calculator.calculate_area_grade`는 세 개의 `*_min_score`가 모두 존재할 때 원점수 직접 비교를 우선 수행합니다.
+  - **거부 조건 (`400 VALIDATION_ERROR`)**: 모드별 필수 3개 값 누락, `*_threshold_pct`와 `*_min_score` 혼용, `mode="PERCENT"`에 `*_min_score` 전달, `mode="RAW_SCORE"`에 행 `mode="PERCENT"` 또는 `Level` 형식 혼용, 음수/동률/역전 경계값.
 - **Request Body JSON Schema**:
   ```json
   {
     "type": "object",
     "properties": {
       "year": { "type": "integer", "description": "대상 학년도" },
-      "grade": { "type": "integer", "enum": [1, 2, 3], "description": "학년 (1, 2, 3)" },
+      "grade": { "type": "integer", "enum": [0, 1, 2, 3], "description": "학년 (0은 공통, 1~3학년)" },
+      "mode": { "type": "string", "enum": ["PERCENT", "RAW_SCORE"], "default": "PERCENT", "description": "일괄 입력 모드" },
       "thresholds": {
         "type": "array",
         "items": {
-          "type": "object",
-          "properties": {
-            "area_id": { "type": "integer" },
-            "grade_level": { "type": "string", "enum": ["S", "A", "B"] },
-            "min_score": { "type": "number" },
-            "max_score": { "type": "number" }
-          },
-          "required": ["area_id", "grade_level", "min_score"]
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "area_id": { "type": "integer" },
+                "grade": { "type": "integer", "enum": [0, 1, 2, 3] },
+                "mode": { "type": "string", "enum": ["PERCENT", "RAW_SCORE"] },
+                "s_threshold_pct": { "type": "number", "nullable": true },
+                "a_threshold_pct": { "type": "number", "nullable": true },
+                "b_threshold_pct": { "type": "number", "nullable": true },
+                "s_min_score": { "type": "number", "nullable": true },
+                "a_min_score": { "type": "number", "nullable": true },
+                "b_min_score": { "type": "number", "nullable": true }
+              },
+              "required": ["area_id", "grade"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "area_id": { "type": "integer" },
+                "grade_level": { "type": "string", "enum": ["S", "A", "B"] },
+                "min_score": { "type": "number" },
+                "max_score": { "type": "number" }
+              },
+              "required": ["area_id", "grade_level", "min_score"]
+            }
+          ]
         }
       }
     },
-    "required": ["year", "grade", "thresholds"]
+    "required": ["year", "thresholds"]
   }
   ```
-- **Request Body Example**:
+- **Request Body Example (`RAW_SCORE` 모드)**:
   ```json
   {
     "year": 2026,
     "grade": 2,
+    "mode": "RAW_SCORE",
     "thresholds": [
-      { "area_id": 1, "grade_level": "S", "min_score": 90.0, "max_score": 100.0 },
-      { "area_id": 1, "grade_level": "A", "min_score": 80.0, "max_score": 89.9 },
-      { "area_id": 1, "grade_level": "B", "min_score": 70.0, "max_score": 79.9 }
+      { "area_id": 1, "grade": 2, "s_min_score": 90.0, "a_min_score": 80.0, "b_min_score": 70.0 }
     ]
   }
   ```
@@ -2031,6 +2157,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [SUB-10] 이의신청 심사 처리
 - **Method & Path**: `POST /api/v2/submissions/{submission_id}/appeal/review`
 - **인가(RBAC)**: 해당 학생의 `정담임` / `부담임`, 관리자(`admin`)
+- 기각하면 APPEAL 로그의 이전 상태와 점수를 복원합니다. 이력이 없거나 올바르지 않으면 409로 차단합니다.
+- 기존 OpenAPI 요청의 APPROVE/REJECT, grantedScore, comment도 호환합니다.
 - **Path Parameters**:
   - `submission_id`: int (이의신청 심사 대상 제출물 ID)
 - **Request Body JSON Schema**:
@@ -2087,7 +2215,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [SUB-11] 교사 역량 실적 임의 직접 등록 (즉시 인정)
 - **Method & Path**: `POST /api/v2/submissions/direct`
 - **인가(RBAC)**: 교사 전체 (`role == "teacher"`, 학급 제한 없음 — 부여 즉시 인정 완료 `status_code=3`, 일회용 임시 항목 선택 시 사용 즉시 소비 `is_consumed=TRUE`)
-- **Request Body JSON Schema**:
+- **Request Body JSON Schema** (BE-3 확장: `activity_date` 선택 필드 지원, `camelCase` 별칭 `studentId`/`itemId`/`detail`/`activityDate` 호환):
   ```json
   {
     "type": "object",
@@ -2095,7 +2223,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
       "student_id": { "type": "integer", "description": "학생 고유 ID" },
       "item_id": { "type": "integer", "description": "세부 평가 항목 ID (일회용 임시 항목 포함)" },
       "score": { "type": "number", "description": "인정 점수" },
-      "content": { "type": "string", "description": "실적 및 부여 사유" }
+      "content": { "type": "string", "description": "실적 및 부여 사유" },
+      "activity_date": { "type": "string", "format": "date", "nullable": true, "description": "활동 일자 (YYYY-MM-DD, 선택; 미지정 시 서버 기본값 적용)" }
     },
     "required": ["student_id", "item_id", "score"]
   }
@@ -2106,7 +2235,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "student_id": 101,
     "item_id": 205,
     "score": 50.0,
-    "content": "2026 지방기능경기대회 은상 수상에 따른 실적 직접 부여"
+    "content": "2026 지방기능경기대회 은상 수상에 따른 실적 직접 부여",
+    "activity_date": "2026-05-20"
   }
   ```
 - **Response Body (`201 Created`)**:
@@ -2138,26 +2268,54 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [SUB-12] 다중 학생 일괄 실적 등록 (즉시 인정)
 - **Method & Path**: `POST /api/v2/submissions/batch`
 - **인가(RBAC)**: 교사 전체 (`role == "teacher"`, 학급 제한 없음 — 부여 즉시 인정 완료 `status_code=3`)
+- 두 가지 요청 모드 중 하나만 상호배타적으로 사용합니다 (BE-3 확장):
+  1. **레거시 동일 점수 모드**: `student_ids` (중복 없는 1~100개) + `score` 필수 (`entries` 생략).
+  2. **개별 엔트리 모드 (`entries`)**: 학생별 상이한 `score`/`content`/`activity_date`/`comment` 지정 가능 (1~100개, `student_ids`/`score` 생략). 각 엔트리는 `student_id` XOR `student_uuid` 필수이며 중복 `student_id`/`student_uuid`는 거부합니다. 미존재 `student_uuid`는 `USER_NOT_FOUND` 실패 항목으로 기록됩니다.
+- 일회용 임시 항목은 개별 직접 부여에서만 사용할 수 있습니다.
+- 부분 실패는 `failed_student_ids` (null 제외)와 `failures` (`student_id?`, `student_uuid?`, `code`) 배열로 반환합니다. 유효한 학생은 각각 독립적으로 실적·감사 트랜잭션을 완료합니다.
 - **Request Body JSON Schema**:
   ```json
   {
     "type": "object",
     "properties": {
       "item_id": { "type": "integer" },
-      "score": { "type": "number" },
-      "student_ids": { "type": "array", "items": { "type": "integer" } },
-      "content": { "type": "string" }
+      "score": { "type": "number", "nullable": true, "description": "student_ids 모드 전용" },
+      "student_ids": { "type": "array", "items": { "type": "integer" }, "nullable": true, "description": "entries 미사용 시 필수" },
+      "entries": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 100,
+        "nullable": true,
+        "description": "student_ids/score 미사용 시 필수. 학생별 개별 점수·사유·활동일 부여",
+        "items": {
+          "type": "object",
+          "properties": {
+            "student_id": { "type": "integer", "nullable": true },
+            "student_uuid": { "type": "string", "nullable": true },
+            "score": { "type": "number", "minimum": 0, "maximum": 999.99 },
+            "content": { "type": "string", "nullable": true },
+            "activity_date": { "type": "string", "format": "date", "nullable": true },
+            "comment": { "type": "string", "nullable": true }
+          },
+          "required": ["score"]
+        }
+      },
+      "content": { "type": "string", "nullable": true },
+      "activity_date": { "type": "string", "format": "date", "nullable": true },
+      "comment": { "type": "string", "nullable": true }
     },
-    "required": ["item_id", "score", "student_ids"]
+    "required": ["item_id"]
   }
   ```
-- **Request Body Example**:
+- **Request Body Example (`entries` 모드)**:
   ```json
   {
     "item_id": 210,
-    "score": 30.0,
-    "student_ids": [101, 102, 103, 104],
-    "content": "SW 동아리 교내 해커톤 우수 프로젝트 선정 단체 실적 부여"
+    "activity_date": "2026-05-15",
+    "entries": [
+      { "student_id": 101, "score": 30.0, "content": "금상" },
+      { "student_uuid": "550e8400-e29b-41d4-a716-446655440000", "score": 20.0, "content": "은상" }
+    ]
   }
   ```
 - **Response Body (`200 OK`)**:
@@ -2167,9 +2325,10 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "code": "SUCCESS",
     "message": "다중 학생 일괄 실적이 성공적으로 등록되었습니다.",
     "data": {
-      "registered_count": 4,
+      "registered_count": 2,
       "failed_count": 0,
-      "failed_student_ids": []
+      "failed_student_ids": [],
+      "failures": []
     },
     "metadata": null,
     "status_code": 200,
@@ -2217,24 +2376,73 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `403 FORBIDDEN`: 권한 없음
   - `503 SERVICE_UNAVAILABLE`: 일시 장애
 
+### [SUB-13-A] NEIS 출결상황 엑셀 미리보기 (`student_attendance`)
+- **Method & Path**: `POST /api/v2/attendance/neis/preview`
+- **인가(RBAC)**: 관리자 및 `EXCEL_UPLOAD` 위임 교사
+- **Request Headers**: `Content-Type: multipart/form-data`
+- **Form Parameters**: `file` (`.xlsx`, 최대 2 MiB, `PK\x03\x04`, 수식/외부링크/오류셀 거부), `semester` (`1 | 2`, 기본 `1`), `year` (선택, 기본 활성 학년도)
+- **동작 규칙**: `학교생활기록부 출결상황`의 2행 반복 헤더·학급 배너(`(?<!\d)([1-3])\s*학년(?!도).*?(\d+)\s*반`)·페이지 푸터를 파싱하고 활성 학년도 학생 `(grade, class_no, number, name)`과 대조한 뒤 Redis 일회용 프리뷰 토큰(`neis_att_preview:<token>`, TTL 900초, `actor.uuid` + `year_id` 바인딩)을 발급합니다.
+- **Response Body (`200 OK`, `SrFormat[AttendancePreview]`)**: `preview_token`, `year`, `semester`, `grade`, `class_no`, `total_students`, `matched_count`, `unmatched_count`, `items`, `unmatched`
+
+### [SUB-13-B] NEIS 출결상황 엑셀 확정 반영
+- **Method & Path**: `POST /api/v2/attendance/neis/confirm`
+- **인가(RBAC)**: 관리자 및 `EXCEL_UPLOAD` 위임 교사
+- **Request Body (`AttendanceConfirm`)**:
+  - `preview_token` (필수, 원자적 1회 소비)
+  - `score_mode`: `"NONE"` (기본) | `"PERFECT_OR_DEDUCT"`
+  - `item_id` (선택), `perfect_score` (선택), `unexcused_absence_penalty` (기본 `0`), `unexcused_late_penalty` (기본 `0`)
+- **동작 규칙**: 단일 트랜잭션으로 `student_attendance` 테이블(마이그레이션 `0009_student_attendance`)에 일괄 upsert하고 `NEIS_ATTENDANCE_IMPORT` 감사로그를 남깁니다. `PERFECT_OR_DEDUCT` 모드에서는 학생별 `grant_direct(..., excel_import=True)`를 추가 수행합니다.
+- **Response Body (`200 OK`, `SrFormat[AttendanceConfirmResult]`)**
+
+### [SUB-13-C] 학생 출결상황 조회
+- **Method & Path**: `GET /api/v2/attendance`
+- **인가(RBAC)**: `student` (본인 전용), `teacher` (`resolve_teacher_scope` / `authorize_student_access`), `admin` (전체)
+- **Query Parameters**: `year?`, `semester?`, `grade?`, `class_no?`, `student_id?`
+- **Response Body (`200 OK`, `SrFormat[list[AttendanceRecordView]]`)**
+
+### [SUB-13-D] NEIS 학기말 성적 종합일람표 미리보기
+- **Method & Path**: `POST /api/v2/submissions/neis-grade/preview`
+- **인가(RBAC)**: 관리자 및 `EXCEL_UPLOAD` 위임 교사
+- **Request Headers**: `Content-Type: multipart/form-data`
+- **Form Parameters**: `file` (`.xlsx`, 최대 2 MiB, 수식/외부링크/오류셀 거부), `year` (선택, 기본 활성 학년도)
+- **동작 규칙**: 과목/단위수 헤더와 5행 학생 블록(`합계(원점수)` `79.00(79)` 형식 지원, `성취도`, `석차등급`, `석차`, `수강자수`)을 파싱하고 `scored_students`/`empty_students`를 집계한 뒤 Redis 일회용 프리뷰 토큰(`neis_grade_preview:<token>`, TTL 900초)을 발급합니다.
+- **Response Body (`200 OK`, `SrFormat[GradePreview]`)**: `preview_token`, `year`, `detected_year`, `detected_semester`, `grade`, `class_no`, `subjects: [{ name, credits, has_rank_grade }]`, `total_students`, `scored_students`, `empty_students`, `matched_count`, `unmatched_count`, `items`, `unmatched`
+
+### [SUB-13-E] NEIS 학기말 성적 종합일람표 확정 반영 (관리자 설정형)
+- **Method & Path**: `POST /api/v2/submissions/neis-grade/confirm`
+- **인가(RBAC)**: 관리자 및 `EXCEL_UPLOAD` 위임 교사
+- **Request Body (`GradeImportConfirm`)**:
+  - `preview_token` (필수, 원자적 1회 소비), `item_id` (필수, 활성 비임시 항목)
+  - `metric`: `"RAW_AVG" | "RAW_WEIGHTED_AVG" | "SUBJECT_RAW" | "ACHIEVEMENT" | "RANK_GRADE"`
+  - `selected_subjects`: `list[str]` (1개 이상; `SUBJECT_RAW`는 1개 필수)
+  - `scale_to_max`: `bool` (기본 `false`)
+  - `achievement_scores`: `dict["A"|"B"|"C"|"D"|"E", Decimal] | None`, `achievement_aggregation`: `"AVG" | "SUM"`
+  - `rank_grade_scores`: `dict["1".."9", Decimal] | None`, `rank_grade_aggregation`: `"AVG" | "SUM"` (빈 석차등급 자동 제외)
+- **동작 규칙**: `submission_import_batches` (`source_type='NEIS_GRADE'`)를 생성하고 `[0, item.max_score]` 범위로 클램핑된 `Decimal` 점수를 `grant_direct(..., excel_import=True)`로 일괄 부여한 뒤 `NEIS_GRADE_IMPORT` 감사로그를 남깁니다.
+- **Response Body (`200 OK`, `SrFormat[GradeImportResult]`)**
+
 ### [SUB-14] 2단계 확인평가 일괄 확정
 - **Method & Path**: `POST /api/v2/submissions/batch-confirm`
 - **인가(RBAC)**: 관리자(`admin`) 및 관리자가 지정한 교사 (`teacher_delegated_permissions` `BATCH_CONFIRM` 보유 교사)
+- 각 제출물의 점수와 버전을 명시하며 모든 항목이 유효할 때 일괄 확정한다.
 - **Request Body JSON Schema**:
   ```json
   {
     "type": "object",
     "properties": {
-      "submission_ids": { "type": "array", "items": { "type": "integer" } },
+      "entries": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": "object", "properties": { "submission_id": { "type": "integer" }, "score": { "type": "number" }, "version": { "type": "integer" } }, "required": ["submission_id", "score", "version"] } },
       "comment": { "type": "string" }
     },
-    "required": ["submission_ids"]
+    "required": ["entries"]
   }
   ```
 - **Request Body Example**:
   ```json
   {
-    "submission_ids": [201, 202, 203, 204],
+    "entries": [
+      { "submission_id": 201, "score": 20.0, "version": 1 },
+      { "submission_id": 202, "score": 15.0, "version": 2 }
+    ],
     "comment": "2026-1차 2단계 교사 확인평가 일괄 확정"
   }
   ```
@@ -2245,7 +2453,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "code": "SUCCESS",
     "message": "2단계 확인평가가 일괄 확정되었습니다.",
     "data": {
-      "confirmed_count": 4,
+      "confirmed_count": 2,
       "stage": "TEACHER_CONFIRMED"
     },
     "metadata": null,
@@ -2263,6 +2471,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [SUB-15] 3단계 인증위원회 심의 확정
 - **Method & Path**: `POST /api/v2/submissions/committee-deliberate`
 - **인가(RBAC)**: 관리자(`admin`) 및 관리자가 지정한 교사 (`teacher_delegated_permissions` `COMMITTEE_DELIBERATE` 보유 교사)
+- 확인 평가 완료 실적을 심의한다. 가결은 점수를 유지하며 월 마감 후에도 가능하다. 부결은 점수를 0으로 변경하므로 해당 월이 마감되지 않은 경우에만 가능하다.
+- 학생 제출 부결 건은 보완 재제출을 사용한다. 교사 직접 부여 부결 건은 이력을 보존하고 교사가 정정 실적을 새로 등록한다.
 - **Request Body JSON Schema**:
   ```json
   {
@@ -2304,6 +2514,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `400 VALIDATION_ERROR`: 심의 불가능한 상태의 증빙 포함
   - `401 UNAUTHORIZED`: 미인증
   - `403 FORBIDDEN`: 인증위원회 위원 권한 필요
+  - `409 EVALUATION_PERIOD_CLOSED`: 부결 대상 평가월 마감
   - `503 SERVICE_UNAVAILABLE`: DB 장애
 
 ### [SUB-16] 4단계 학교장 인증서 수여
@@ -2541,6 +2752,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Method & Path**: `GET /api/v2/students/{student_id}/certificate`
 - **인가(RBAC)**: 학생 본인, 교사, 관리자 (`can_print_evaluation == TRUE` 조건 필수)
 - **Query Parameters**: `type` ("yearly" | "graduation", 기본 "yearly")
+- 졸업 인증서는 실제 수여 번호와 수여 시점 점수 스냅샷을 반환한다. 연간 평가표에는 수여 번호와 수여일이 없어 `null`이다.
+- 생년월일은 현재 학생 스키마에 저장되지 않아 `null`로 반환한다. 생년월일 수집·검증 정책이 정해지면 확장한다.
 - **Response Body (`200 OK`)**:
   ```json
   {
@@ -2695,8 +2908,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ### [TCH-04] 3학년 1학기 월별 평가 관리 조회
 - **Method & Path**: `GET /api/v2/teachers/evaluations/monthly`
-- **인가(RBAC)**: 3학년 정담임/부담임(학급 격리), 관리자(`admin`), 관리자가 지정한 교사
+- **인가(RBAC)**: 3학년 정담임/부담임(학급 격리), 관리자(`admin`)
+- 해당 월 승인 실적이 1건 이상이고 제출·검토·이의신청 대기가 없으면 COMPLETED, 그 외에는 PENDING으로 표시한다. 점수는 해당 월의 승인 실적을 공통 계산기로 집계하며 상벌점과 다른 월의 실적은 제외한다.
+- 지정 교사 위임 코드는 아직 정의되지 않아 추후 확장한다.
 - **Query Parameters**:
+  - `year`: int (선택, 생략 시 활성 학년도)
   - `month`: int (3~7월, 필수)
   - `class_no`: int (선택)
 - **Response Body (`200 OK`)**:
@@ -2740,7 +2956,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ### [TCH-05] 3학년 1학기 특정 월별 평가 차수 마감 확정
 - **Method & Path**: `POST /api/v2/teachers/evaluations/monthly/close`
-- **인가(RBAC)**: 관리자(`admin`), 관리자가 지정한 교사
+- **인가(RBAC)**: 관리자(`admin`). 지정 교사 위임은 권한 코드 정의 후 확장한다.
 - **Request Body Example**:
   ```json
   {
@@ -2864,6 +3080,32 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ## 6. 파트 C 엔드포인트 상세 명세
 
+### VOL-01~06 구현 계약 보충 (Part C / issue #10)
+
+- 입력·응답의 정식 필드는 DB/OpenAPI와 동일한 `title`, `estimated_hours`입니다. PATCH에서만 기존 `activity_name`, `expected_hours`를 호환 입력으로 받으며, 응답은 정식 이름을 사용합니다.
+- 성공 응답 DTO 전체 필드 및 필수 여부는 `openapi_v2.yaml`의 `PartCPlanView`, `PartCPlanList`, `PartCPlanDeleted`를 기준으로 합니다. 아래 JSON 예시는 일부 필드만 보여줍니다. 디스크 경로·원본 파일명·학생 이름은 응답하지 않습니다. `has_attachment`와 UUID 기반 논리 경로 `attachment_path`를 제공하며, 첨부는 기존 `POST /uploads/ticket`의 소유권 검사 및 60초 일회용 티켓으로만 다운로드합니다.
+- POST는 `multipart/form-data`이며 미정의 필드(학생 ID·학년도·상태·심사자·파일 경로 포함)를 거부합니다. 파일은 기존 `core/storage.py`로만 검증·저장합니다. 실패한 생성의 파일은 코어 삭제 함수로 정리합니다. 첨부는 공통 업로드와 동일한 Redis 키로 10회/분·100회/일·500MB/일 쿼터를 소비합니다. 파일 저장·Zip/XLSX 파싱·Redis 처리는 DB 세션/트랜잭션/락이 없는 구간에서 수행합니다. SQL 실패·연도 변경·세션 폐기 시 파일 삭제 후 영수증 기반 Lua로 이 업로드의 바이트만 한 번 환급합니다. 영수증은 같은 일일 버킷과 동시에 만료되므로 새 날짜 사용량을 차감하지 않습니다. 횟수는 시도 횟수이므로 환급하지 않습니다. Redis 장애 시 Fail-Closed로 중단하며 환급 영수증은 해당 버킷 TTL 내에만 유효합니다.
+- PATCH 수정/심사 JSON의 `version`, DELETE 쿼리의 `version`은 필수입니다. 갱신 시 버전을 증가시키고 오래된 버전은 `409 OPTIMISTIC_LOCK_CONFLICT`로 거부합니다.
+- SUBMITTED/REJECTED 건만 수정·취소할 수 있습니다. 반려 건 수정은 SUBMITTED로 재제출되며 이전 심사 정보는 초기화됩니다. 심사는 SUBMITTED에서만 가능합니다. 승인되거나 실적이 연결된 건은 삭제할 수 없습니다(`409 CONFLICT`).
+- 수정은 작성 학생만, 삭제는 작성 학생 또는 관리자만 가능합니다. 심사는 해당 학년도의 담당 정담임/부담임 또는 관리자만 가능합니다. 학생·교사의 목록과 상세에 소유권·학급 격리를 적용합니다.
+- 생성·학생 수정은 ACTIVE 학년도에만 허용합니다. 새 계획서는 해당 학년도(3월 1일~다음 해 2월 말)의 재학 학생에게 생성합니다. 담당 교사·관리자는 ACTIVE/GRACE_PERIOD 계획서를 심사할 수 있습니다. 관리자는 CLOSED 학년도나 비재학 학생의 승인 전 계획서를 정리할 수 있지만 승인되거나 실적이 연결된 계획서는 삭제하지 못합니다. 그 외 비재학 학생의 데이터는 읽기 전용입니다. 응답 시각은 UTC DB 세션 값을 KST로 변환합니다.
+- 예정 시간 계산은 양수 Decimal·0.5시간 단위로 유지하며 JSON 응답의 `estimated_hours`는 문자열이 아닌 number입니다. 단일 날짜는 평일 2h/주말 8h, 휴일·수업 없음·특별 사유가 있으면 8h 이내입니다. 다일 계획은 일별 상한의 합을 예정 시간의 상한으로 사용합니다. 교내 도우미는 INSCHOOL만 허용하고 한 계획의 예정 시간도 20h를 넘을 수 없습니다.
+- 계획 승인은 실적 시간 확정이 아닙니다. 여러 실적을 합친 일일 상한·도우미 학기당 20h·징계 제외·85h 누적은 후속 VOL-07~23 실적 등록/승인 단계에서 검증해야 합니다.
+- 여섯 경로는 계정별 전체 요청 60회/분 및 변경 20회/분 예산을 공유합니다. 초과 시 `429 RATE_LIMIT_EXCEEDED`이며 계획서 조회 및 감사 INSERT 전에 차단합니다. 허용된 민감 조회 감사는 샘플링/생략하지 않습니다.
+- 목록의 count/page SQL은 학생·사용자 Soft Delete 필터와 실제 연도별 담임 EXISTS 조건을 같이 적용합니다. 행별 코어 조회를 반복하지 않으며 100건에도 서비스 SQL 4회(교사 선행 검사·count·page·audit)로 일정합니다. ACTIVE가 0건인 과도기에는 실제 GRACE_PERIOD/최신 연도 배정을 확인합니다.
+- 일반교사는 계획서 또는 `student_id` 대상 조회 전에 `403 FORBIDDEN_CLASS_ACCESS`로 차단합니다. 허용 역할의 단건 요청에서 미존재·삭제·타인·타 학급은 동일한 `404 NOT_FOUND`입니다. 교사의 목록 필터는 접근 가능한 행만 반환하므로 타 학급/미존재 학생 모두 빈 목록입니다. 학생의 본인 외 목록 필터는 대상 조회 없이 동일한 403입니다.
+- 변경은 연도→행위자/학생 학적/교사 배정→계획서 순으로 잠그고 코어 인가를 트랜잭션 안에서 다시 검증합니다. 첨부 처리 후에는 JWT·실시간 계정/역할·활성 연도를 재검증합니다.
+- 감사 로그는 IP·요청 ID·메서드·학생/학년도 PK·상태/버전 및 변경 전후를 남기고 이름·학번·본문·원본 파일명은 저장하지 않습니다. 순수 관리자 심사는 교사 FK인 `reviewer_id`에 UUID를 넣지 않고, 같은 트랜잭션의 `system_audit_logs.actor_uuid`와 `details.reviewer_uuid`·대상 계획서 ID·판정·버전으로 DB 추적합니다. 별도 스키마/마이그레이션 변경은 없습니다.
+- 조회와 변경 모두 감사 로그를 기록하며 변경과 동일 트랜잭션으로 묶습니다. 감사 기록 실패는 `500 INTERNAL_SERVER_ERROR`로 중단·롤백합니다. Redis 장애는 기존 인증 코어가 `503`으로 차단합니다.
+
+### 통합 감사 후속 규약 (Part C / issue #35)
+
+- `PlanGuardRoute`는 코어 `_require_access_credentials`로 DB/Redis 팩토리 획득 전에 Bearer/JWT 서명·만료를 검사합니다. 실시간 DB/Redis 검증으로 얻은 Actor는 `request.state`에 요청 단위로 보관하며 역할 검사는 코어에 위임합니다. 요청 간 인증 캐시는 사용하지 않습니다. 일반 조회/수정 및 파일 없는 계획 제출은 Actor DB 조회 1회이며 파일 업로드는 처리 후 세션 폐기 검증을 추가합니다.
+- 단건 계획/실적 조회와 계획 심사는 ACTIVE 또는 GRACE_PERIOD의 유효한 담임 배정을 선행 확인한 뒤, 실제 리소스의 학년도·학급을 범위 SQL과 코어 행 인가로 검사합니다. 현재 ACTIVE에서는 일반교사여도 이전 GRACE_PERIOD 담당 학급은 접근 가능합니다. 기본 목록은 기존 현재 연도 규칙을 유지하고 과거 목록은 명시적 `year` 필터를 사용합니다.
+- 트랜잭션 시작/rollback/autocommit 복구 실패 시 코어 연결 폐기 프리미티브를 사용합니다. 정리 오류가 원본 업무 예외 또는 취소를 덮어쓰지 않도록 하며 커밋 결과 불확실 시 첨부를 보존하는 규약은 유지합니다.
+- 학생 `is_holiday/has_no_classes/special_reason`은 미승인 신청의 주장입니다. 미구현 VOL-13~17에서는 행 인가와 학생 FOR UPDATE 후 `validate_reviewed_record_budget`에 **교사가 확인한** `verified_*` 값과 인정 시간을 전달해야 합니다. 학생 저장 플래그를 자동 승인 근거로 넘기면 안 됩니다. 해당 함수의 기본 검증 값은 False/None이며 승인 상태/점수 쓰기를 수행하지 않습니다. 현 단계에 심사 API 연결이 완료된 것으로 간주하지 않습니다.
+- 통합 테스트 DB 세션은 `+00:00`(UTC)로 통일하고 외부 응답 DTO의 KST 변환을 유지합니다.
+
 ### [VOL-01] 비포털 개인 봉사활동 사전 계획서 제출
 - **Method & Path**: `POST /api/v2/volunteer/plans`
 - **인가(RBAC)**: 학생 본인 (`role == "student"`)
@@ -2934,11 +3176,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
         {
           "plan_id": 12,
           "student_id": 101,
-          "activity_name": "동백섬 환경정화 및 생태보호",
+          "title": "동백섬 환경정화 및 생태보호",
           "organization": "해운대구 자원봉사센터",
           "start_date": "2026-05-15",
           "end_date": "2026-05-15",
-          "expected_hours": 4.0,
+          "estimated_hours": 4.0,
           "is_holiday": true,
           "status": "APPROVED",
           "created_at": "2026-05-01T09:00:00+09:00"
@@ -2957,7 +3199,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   ```
 - **Error Responses**:
   - `401 UNAUTHORIZED`: 토큰 미제출
-  - `403 FORBIDDEN_CLASS_ACCESS`: 교사의 타 학급 학생 계획서 접근
+  - `403 FORBIDDEN_CLASS_ACCESS`: 일반교사의 목록 접근 (타 학급/미존재 학생 필터는 빈 목록)
   - `503 SERVICE_UNAVAILABLE`: 조회 장애
 
 ### [VOL-03] 사전 계획서 단건 상세 조회
@@ -2974,13 +3216,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "data": {
       "plan_id": 12,
       "student_id": 101,
-      "student_name": "홍길동",
-      "activity_name": "동백섬 환경정화 및 생태보호",
+      "title": "동백섬 환경정화 및 생태보호",
       "organization": "해운대구 자원봉사센터",
-      "location": "부산 해운대구 동백로 일대",
       "start_date": "2026-05-15",
       "end_date": "2026-05-15",
-      "expected_hours": 4.0,
+      "estimated_hours": 4.0,
       "is_holiday": true,
       "plan_content": "해안가 쓰레기 수거 및 해양 생태계 보존 캠페인 참여",
       "status": "APPROVED",
@@ -2995,7 +3235,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   ```
 - **Error Responses**:
   - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN`: 타인 계획서 IDOR 차단
+  - `404 NOT_FOUND`: 미존재·삭제·타인·타 학급 계획서에 동일 응답
   - `404 NOT_FOUND`: 계획서 미존재
   - `503 SERVICE_UNAVAILABLE`: 서버 오류
 
@@ -3008,10 +3248,12 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   ```json
   {
     "type": "object",
+    "required": ["version"],
     "properties": {
-      "activity_name": { "type": "string" },
+      "version": { "type": "integer", "minimum": 1 },
+      "title": { "type": "string" },
       "organization": { "type": "string" },
-      "expected_hours": { "type": "number" },
+      "estimated_hours": { "type": "number" },
       "plan_content": { "type": "string" }
     }
   }
@@ -3019,8 +3261,9 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Request Body Example**:
   ```json
   {
-    "activity_name": "동백섬 및 송정해수욕장 환경정화",
-    "expected_hours": 4.0,
+    "version": 1,
+    "title": "동백섬 및 송정해수욕장 환경정화",
+    "estimated_hours": 4.0,
     "plan_content": "활동 구역 추가 및 세부 계획 보완"
   }
   ```
@@ -3033,7 +3276,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "data": {
       "plan_id": 12,
       "status": "SUBMITTED",
-      "expected_hours": 4.0,
+      "estimated_hours": 4.0,
       "updated_at": "2026-05-03T10:00:00+09:00"
     },
     "metadata": null,
@@ -3045,7 +3288,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Error Responses**:
   - `400 VALIDATION_ERROR`: 이미 승인된 계획서 수정 시도
   - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN`: 본인 계획서 아님
+  - `404 NOT_FOUND`: 미존재·삭제·타인 계획서에 동일 응답
   - `404 NOT_FOUND`: 계획서 부재
   - `503 SERVICE_UNAVAILABLE`: 수정 처리 실패
 
@@ -3073,7 +3316,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Error Responses**:
   - `400 CONFLICT`: 이미 승인되었거나 확인서가 제출된 계획서의 삭제 시도
   - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN`: 본인 아님
+  - `404 NOT_FOUND`: 미존재·삭제·타인 계획서에 동일 응답
   - `404 NOT_FOUND`: 계획서 미존재
   - `503 SERVICE_UNAVAILABLE`: 서버 장애
 
@@ -3097,7 +3340,6 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "data": {
       "plan_id": 101,
       "status": "APPROVED",
-      "reviewer_name": "김교사",
       "reviewed_at": "2026-11-16T13:35:00+09:00",
       "version": 2
     },
@@ -3112,218 +3354,47 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ---
 
-### [VOL-07] 봉사활동 사후 확인서 제출 / 일반 봉사 실적 신청
-- **Method & Path**: `POST /api/v2/volunteer/records`
-- **인가(RBAC)**: 학생 본인 (`role == "student"`)
-- **Request Headers**: `Content-Type: multipart/form-data`
-- **Form Parameters**:
-  - `plan_id` (int, 선택: 비포털 개인봉사인 경우 사전 승인된 계획서 ID 필수)
-  - `title` (string, 필수): 봉사활동명
-  - `location_type` (string, 필수): `"INSCHOOL"` | `"OUTSCHOOL"`
-  - `category` (string, 필수): `"GENERAL"` | `"ASSISTANT"`
-  - `assistant_type` (string, 선택): 교내도우미 세부 구분 (`"MEAL"` | `"BROADCAST"` | `"LIBRARY"` | `"ENV"`)
-  - `organization` (string, 필수): 주관 기관명
-  - `activity_date` (string, 필수): 활동 일자 (YYYY-MM-DD)
-  - `applied_hours` (number, 필수): 신청 시간
-  - `is_holiday` (boolean, 기본 false)
-  - `has_no_classes` (boolean, 기본 false)
-  - `special_reason` (string, 선택)
-  - `activity_content` (string, 필수): 활동 내용 요약
-  - `confirmation_number` (string, 선택): 1365 확인서 발급번호
-  - `file` (binary, 필수): 확인서/증빙 파일 (최대 50MB)
-- **Response Body (`201 Created`)**:
-  ```json
-  {
-    "status": 201,
-    "code": "SUCCESS",
-    "message": "봉사활동 확인서가 성공적으로 제출되었습니다.",
-    "data": {
-      "volunteer_id": 301,
-      "student_id": 101,
-      "title": "지역아동센터 소프트웨어 멘토링 봉사",
-      "applied_hours": 4.0,
-      "status": "SUBMITTED",
-      "is_counted_as_volunteer": true,
-      "version": 1,
-      "created_at": "2026-11-16T13:40:00+09:00"
-    },
-    "metadata": null,
-    "status_code": 201,
-    "success": true,
-    "error": null
-  }
-  ```
-- **Error Responses**:
-  - `400 INVALID_PLAN_STATE`: 연계된 사전 계획서가 승인 상태가 아님
-  - `400 VOLUNTEER_DAILY_LIMIT_EXCEEDED`: 일일 인정 상한 초과
-  - `400 VOLUNTEER_ASSISTANT_SEMESTER_LIMIT_EXCEEDED`: 교내도우미 학기당 20시간 초과
+### VOL-07~11 구현 계약 보충 (Part C / issue #18)
+
+- 기준 DB 명칭을 응답에 사용합니다: `volunteer_id`(URL은 `{record_id}`), `title`, `applied_hours`, `activity_content`, `source`, `SUBMITTED`. 과거 예제의 `record_id/activity_name/hours/content/PENDING` 표기를 정리합니다. PATCH 입력은 `activity_name/hours/content` 별칭도 허용하며 목록 `status=PENDING`은 `SUBMITTED`로 변환합니다. 중복 별칭·미정의 필드는 거부합니다.
+- POST는 multipart `title/location_type/category/organization/activity_date/applied_hours/activity_content/file` 필수입니다. 파일은 최대 50 MiB이며 DB 트랜잭션·커넥션 밖에서 공통 저장소로 검사·저장합니다. `ASSISTANT`는 INSCHOOL + `assistant_type`(MEAL/BROADCAST/LIBRARY/ENV)이 필수입니다. GENERAL은 assistant_type을 받지 않습니다.
+- 비포털 개인 봉사는 본인·동일 학년도·APPROVED·미삭제 `plan_id`가 필수이고 활동일이 계획 기간 안이며 장소/카테고리가 일치해야 합니다. 계획서가 없으면 포털 확인서의 `confirmation_number`가 필수입니다. 번호 존재 검사는 진위 검증이 아니며, 증빙 진위와 신청 사유는 후속 VOL-13 교사 심사에서 확인합니다. 확인번호/원본 파일명은 응답·감사 로그에서 제외합니다.
+- 학년도는 ACTIVE에서 서버가 결정하고 활동일은 해당 연도 3/1~다음 해 2월 말 범위여야 합니다. 학기는 3~8월=1학기, 9~2월=2학기로 서버 결정합니다. 생성 시 `student_id`, `registered_by_uuid`, `source=STUDENT`, `status=SUBMITTED`, `approved_hours=NULL`, `is_counted_as_volunteer=TRUE`, `is_disciplinary=FALSE`를 서버가 결정합니다.
+- 일일 2h/예외·휴일 8h 및 교내 도우미 학기 20h 상한은 기존 미삭제 `SUBMITTED` 신청 시간과 `APPROVED` 인정 시간의 합산으로 검사합니다. REJECTED/CANCELLED/징계/비산입 건은 제외하고 수정 시 본인 행은 합산에서 제외합니다. 졸업 85h 확정 집계는 승인 실적만 SSOT 계산기가 처리하므로 신청 단계에서 점수를 확정하지 않습니다.
+- 합산 경쟁을 막기 위해 연도 공유 잠금→행위자 확인→학생 FOR UPDATE→학적→연계 계획서/실적 순으로 짧게 잠급니다. 향후 VOL-13~17 실적 쓰기도 동일 학생 잠금 규약을 따라야 합니다.
+- GET 목록은 student_id/status/source/year/semester/page/size 필터와 PageMetadata를 지원합니다. 학생 본인, 실제 연도별 담임/부담임 학급, 관리자 범위만 반환하며 삭제 학생/계정은 SQL에서 제외합니다. 일반교사는 대상 조회 전에 403, 타인·타 학급·미존재 단건은 동일한 404입니다. 목록은 행별 N+1 조회를 하지 않습니다.
+- PATCH는 `version` 및 `title/organization/applied_hours/activity_content` 중 한 개 이상이 필요합니다. 본인 STUDENT 출처의 SUBMITTED/REJECTED 신청만 수정 가능하며 SUBMITTED로 재제출합니다. `file_path` 등 임의 파일 경로와 승인/출처/징계/소유권 필드 주입은 거부합니다. 파일 교체는 이번 범위에 포함하지 않습니다.
+- DELETE는 `?version=` 필수입니다. 본인 미승인 신청 또는 관리자 정리만 허용하고 승인 건 삭제는 금지합니다. 상태 CANCELLED + is_deleted + version 증가를 같은 트랜잭션에서 처리합니다. 관리자는 종료 연도·비재학 학생의 미승인 기록도 정리할 수 있습니다. 감사 로그는 모든 허용 조회·변경에 필수이며 실패하면 롤백합니다.
+- 두 봉사 도메인은 계정별 60회/분·변경 20회/분 예산을 공유하고 파싱/검증 전 적용합니다. 업로드 시도/바이트 쿼터, 실패 시 영수증 기반 환급, 커밋 결과 불확실 시 파일 보존도 공통입니다. 파일 다운로드는 기존 `/api/v2/uploads/ticket`의 코어 소유권 검사 및 일회용 티켓을 사용합니다.
+
+### [VOL-07] 확인서 제출
+`POST /api/v2/volunteer/records` — 학생, multipart DTO `PartCRecordCreate`, 201 `SrFormat[RecordView]`.
+
+### [VOL-08] 실적 목록
+`GET /api/v2/volunteer/records` — 학생/담임·부담임/관리자, 200 `SrFormat[RecordList]`.
+
+### [VOL-09] 실적 상세
+`GET /api/v2/volunteer/records/{record_id}` — 소유권/학급 인가, 200 `SrFormat[RecordView]`.
+
+### [VOL-10] 실적 수정
+`PATCH /api/v2/volunteer/records/{record_id}` — 신청 학생, JSON `PartCRecordUpdate`, 200 `SrFormat[RecordView]`.
+
+### [VOL-11] 실적 소프트 삭제
+`DELETE /api/v2/volunteer/records/{record_id}?version=1` — 신청 학생/관리자, 200 `SrFormat[RecordDeleted]`.
+
+오류는 표준 8필드 봉투를 사용합니다: 검증·상한·계획서 상태 400, 미인증 401, 역할/학적 403, 단건 비공개/미존재 404, 버전 충돌 409, 요청 제한 429, Redis 장애 503, 감사/내부 오류 500. 상세 요청/응답 스키마는 동기화된 `openapi_v2.yaml`의 PartCRecord DTO를 따릅니다.
 
 ---
 
-### [VOL-08] 봉사 실적 목록 페이징 조회
-- **Method & Path**: `GET /api/v2/volunteer/records`
-- **인가(RBAC)**: 학생 본인, 교사(담당 학급 격리), 관리자
-- **Query Parameters**:
-  - `student_id`: int (선택)
-  - `status`: string (선택, `"PENDING"`, `"APPROVED"`, `"REJECTED"`)
-  - `source`: string (선택, `"STUDENT"`, `"TEACHER"`, `"EXCEL_1365"`, `"EXCEL_NEIS"`)
-  - `page`: int (기본 1), `size`: int (기본 20)
-- **Response Body (`200 OK`)**:
-  ```json
-  {
-    "status": 200,
-    "code": "SUCCESS",
-    "message": "봉사 실적 목록을 성공적으로 조회했습니다.",
-    "data": {
-      "total": 12,
-      "items": [
-        {
-          "record_id": 45,
-          "student_id": 101,
-          "activity_name": "도서관 도서 정리 및 전산화 도우미",
-          "organization": "부산소프트웨어마이스터고",
-          "activity_date": "2026-04-20",
-          "hours": 2.0,
-          "source": "STUDENT",
-          "status": "APPROVED",
-          "is_counted_as_volunteer": true,
-          "is_disciplinary": false
-        }
-      ]
-    },
-    "metadata": {
-      "page": 1,
-      "size": 20,
-      "total_pages": 1
-    },
-    "status_code": 200,
-    "success": true,
-    "error": null
-  }
-  ```
-- **Error Responses**:
-  - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN_CLASS_ACCESS`: 타 학급 학생 실적 목록 접근
-  - `503 SERVICE_UNAVAILABLE`: 조회 실패
+### 봉사 심사·부여 / 알림 센터 구현 보충 (issue #37, 1차)
 
-### [VOL-09] 봉사 실적 단건 상세 조회
-- **Method & Path**: `GET /api/v2/volunteer/records/{record_id}`
-- **인가(RBAC)**: 학생 본인, 담당 교사, 관리자
-- **Path Parameters**:
-  - `record_id`: int (봉사 실적 ID)
-- **Response Body (`200 OK`)**:
-  ```json
-  {
-    "status": 200,
-    "code": "SUCCESS",
-    "message": "봉사 실적 상세 정보를 조회했습니다.",
-    "data": {
-      "record_id": 45,
-      "student_id": 101,
-      "student_name": "홍길동",
-      "activity_name": "도서관 도서 정리 및 전산화 도우미",
-      "organization": "부산소프트웨어마이스터고",
-      "activity_date": "2026-04-20",
-      "is_holiday": false,
-      "is_school_assistant": true,
-      "hours": 2.0,
-      "source": "STUDENT",
-      "status": "APPROVED",
-      "file_path": "volunteer/2026/04/confirm_101.pdf",
-      "is_counted_as_volunteer": true,
-      "is_disciplinary": false,
-      "review_comment": "교내 도서관 사서교사 확인 완료"
-    },
-    "metadata": null,
-    "status_code": 200,
-    "success": true,
-    "error": null
-  }
-  ```
-- **Error Responses**:
-  - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN`: IDOR 차단
-  - `404 NOT_FOUND`: 봉사 실적 미존재
-  - `503 SERVICE_UNAVAILABLE`: 서버 장애
-
-### [VOL-10] 봉사 실적 수정
-- **Method & Path**: `PATCH /api/v2/volunteer/records/{record_id}`
-- **인가(RBAC)**: 신청 학생 본인 (승인 전 또는 반려 상태에 한함)
-- **Path Parameters**:
-  - `record_id`: int (실적 ID)
-- **Request Body JSON Schema**:
-  ```json
-  {
-    "type": "object",
-    "properties": {
-      "activity_name": { "type": "string" },
-      "organization": { "type": "string" },
-      "hours": { "type": "number" },
-      "content": { "type": "string" },
-      "file_path": { "type": "string" }
-    }
-  }
-  ```
-- **Request Body Example**:
-  ```json
-  {
-    "activity_name": "교내 정보보안 동아리 전산망 점검 도우미",
-    "hours": 2.0,
-    "content": "확인서 재발급분으로 파일 교체 및 시간 보완"
-  }
-  ```
-- **Response Body (`200 OK`)**:
-  ```json
-  {
-    "status": 200,
-    "code": "SUCCESS",
-    "message": "봉사 실적 신청 내용이 수정되었습니다.",
-    "data": {
-      "record_id": 45,
-      "hours": 2.0,
-      "status": "PENDING",
-      "updated_at": "2026-04-22T14:00:00+09:00"
-    },
-    "metadata": null,
-    "status_code": 200,
-    "success": true,
-    "error": null
-  }
-  ```
-- **Error Responses**:
-  - `400 VALIDATION_ERROR`: 이미 승인된 실적의 수정 시도
-  - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN`: 본인 실적 아님
-  - `404 NOT_FOUND`: 실적 부재
-  - `503 SERVICE_UNAVAILABLE`: 수정 실패
-
-### [VOL-11] 봉사 실적 삭제
-- **Method & Path**: `DELETE /api/v2/volunteer/records/{record_id}`
-- **인가(RBAC)**: 학생 본인 (미승인 건에 한함), 관리자
-- **Path Parameters**:
-  - `record_id`: int (실적 ID)
-- **Response Body (`200 OK`)**:
-  ```json
-  {
-    "status": 200,
-    "code": "SUCCESS",
-    "message": "봉사 실적이 삭제되었습니다.",
-    "data": {
-      "record_id": 45,
-      "deleted": true
-    },
-    "metadata": null,
-    "status_code": 200,
-    "success": true,
-    "error": null
-  }
-  ```
-- **Error Responses**:
-  - `400 CONFLICT`: 이미 승인 처리된 실적의 삭제 시도
-  - `401 UNAUTHORIZED`: 토큰 미제출
-  - `403 FORBIDDEN`: 권한 없음
-  - `404 NOT_FOUND`: 실적 부재
-  - `503 SERVICE_UNAVAILABLE`: 서버 장애
+- VOL-12/13/14/15/21과 NOTI-01/03/04를 구현합니다. NOTI-02는 기존 Part A `/notifications/unread-count`를 재사용합니다. 공개 명세의 실제 DTO는 openapi_v2.yaml PartC 스키마를 따릅니다.
+- 심사는 SUBMITTED 본인 학급 기록에 대해 ACTIVE/GRACE_PERIOD에서만 가능합니다. APPROVED는 인정 시간과 교사 확인 `verified_is_holiday/verified_has_no_classes/verified_special_reason`을 받아 상한을 다시 검사하고 확인 값을 저장합니다. 학생이 신청한 예외 플래그만으로 8시간을 인정하지 않습니다. REJECTED는 인정 시간 없이 의견이 필수이며 학생 신청 값은 보완/재제출을 위해 보존합니다. status/시간/version 변경과 수신 알림/감사를 같은 트랜잭션으로 처리합니다. 응답은 RecordReviewView(기존 RecordView + student_cumulative_hours)입니다.
+- 직접 부여는 교사/관리자가 교내 활동을 확인하고 등록하는 API입니다. GENERAL/ASSISTANT만 허용하고 도우미는 assistant_type 필수입니다. 학생 ID와 인정 시간은 교사 DTO의 의도된 입력이며 role/source/status/reviewer/징계 플래그 등은 서버가 결정합니다. 학생은 해당 역할 가드를 통과하지 못합니다. 교사 확인 예외의 입력 이름은 위 verified_*입니다.
+- batch-grant는 고유 학생 ID 최대 100명, ID 오름차순 잠금, **전체 원자 반영**입니다. 한 학생의 인가/상한/감사라도 실패하면 전부 롤백합니다. 실패 건을 성공 응답으로 건너뛰지 않습니다. 성공 응답 BatchGrantView에 전체 건수/성공 건수와 records를 반환합니다.
+- 징계 봉사는 담당 담임/부담임 또는 관리자만 등록합니다. source=TEACHER, APPROVED, is_disciplinary=TRUE, is_counted_as_volunteer=FALSE를 서버에서 강제합니다. 85시간/인증 점수와 일반 봉사 시간 상한에 섞지 않습니다. 시간은 0.5 단위, 1일 8시간 이하입니다.
+- CLOSED는 배정된 교사의 명시적 연도 목록/단건 읽기를 일관되게 허용하고 심사·직접 부여·학생 수정은 계속 차단합니다. 집계의 special_reason은 strip 후 유효성을 판단합니다.
+- 알림 목록과 읽음 처리는 관리자도 recipient_uuid=현재 Actor.uuid 범위만 사용합니다. 다른 수신자/미존재 알림은 같은 404이며 단건 읽음은 멱등적입니다. 활동 본문/사유를 알림에 복사하지 않고 대상 PK와 일반 안내 메시지만 기록합니다. 허용 목록/읽음은 감사하며 감사 실패 시 읽음 변경도 롤백합니다. 미확인 수의 공통 Part A API는 기존 정책을 유지합니다.
 
 ### [VOL-12] 봉사 증빙 확인서 다운로드 티켓 발급
 - **Method & Path**: `POST /api/v2/volunteer/records/{record_id}/download-ticket`
@@ -3395,6 +3466,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [VOL-14] 교사 직접 단일 학생 봉사시간 부여
 - **Method & Path**: `POST /api/v2/volunteer/records/grant`
 - **인가(RBAC)**: 모든 교사 및 관리자
+- **BE-4c 확장 (`location_type`)**: `"INSCHOOL"` 또는 `"OUTSCHOOL"` 허용 (기본 `"INSCHOOL"`). 단, `category == "ASSISTANT"`인 도우미 활동은 `"INSCHOOL"`만 허용되며 `"OUTSCHOOL"` 지정 시 검증 에러(`"도우미 활동은 교내 봉사만 가능합니다."`)를 반환합니다.
 - **Request Body Example**:
   ```json
   {
@@ -3440,6 +3512,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [VOL-15] 교사 다중 학생 일괄 봉사시간 부여
 - **Method & Path**: `POST /api/v2/volunteer/records/batch-grant`
 - **인가(RBAC)**: 교사 및 관리자
+- **BE-4c 확장 (`location_type`)**: `"INSCHOOL"` 또는 `"OUTSCHOOL"` 허용 (기본 `"INSCHOOL"`). `category == "ASSISTANT"`는 `"INSCHOOL"`만 허용됩니다.
 - **Request Body Example**:
   ```json
   {
@@ -3482,7 +3555,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ### [VOL-16] 1365 및 NEIS Excel 일괄 업로드 미리보기 및 검증
 - **Method & Path**: `POST /api/v2/volunteer/records/upload-excel`
-- **인가(RBAC)**: 교사 및 관리자
+- **인가(RBAC)**: 관리자 및 EXCEL_UPLOAD 위임 교사
+- **NEIS `학교생활기록부 봉사활동상황` 자동 감지**:
+  - 표준 6~9열 템플릿(`max_rows=501, max_cols=9`)과 100% 하위호환을 유지하며, NEIS 학교생활기록부 양식(`max_rows=2000, max_cols=15, max_total_cells=30000`)을 자동 감지합니다.
+  - 반복 헤더(내부 공백 무시)·학급 배너(`grade`, `class_no`)·빈 학생 행/페이지 푸터 건너뛰기·연속 행 carry-forward·단일/기간 일자(`2026.05.05.`, `2026.03.03. - 2026.07.15.`)·`(학교)`→`INSCHOOL`/`(개인)`→`OUTSCHOOL`·`¸`→`, ` 정규화를 지원합니다.
+  - 기간 행(`is_range=True`)은 `approved_hours <= span_days * 8` 상한 검증 및 `NEIS 공식 기간(start~end)` 기록을 적용하며, 결정적 SHA-256 키(`NEIS-<40 hex>`)로 중복 재업로드를 차단합니다.
 - **Request Headers**: `Content-Type: multipart/form-data`
 - **Form Parameters**:
   - `file`: binary (.xlsx)
@@ -3512,7 +3589,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Error Responses**:
   - `400 VALIDATION_ERROR`: 요청 파라미터 유효성 검증 실패 또는 필수 값 누락
   - `401 UNAUTHORIZED`: 인증 헤더 누락 또는 만료된 액세스 토큰
-  - `403 FORBIDDEN`: 관리자 전용 권한 필요
+  - `403 FORBIDDEN`: 교사 또는 관리자 권한 필요
   - `503 SERVICE_UNAVAILABLE`: Redis/DB 일시적 장애 또는 Fail-Closed 차단
 
 ---
@@ -3520,7 +3597,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ### [VOL-17] 1365 및 NEIS Excel 최종 일괄 반영
 - **Method & Path**: `POST /api/v2/volunteer/records/upload-excel/confirm`
-- **인가(RBAC)**: 교사 및 관리자
+- **인가(RBAC)**: 관리자 및 EXCEL_UPLOAD 위임 교사
 - **Request Body Example**:
   ```json
   {
@@ -3544,7 +3621,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Error Responses**:
   - `400 VALIDATION_ERROR`: 요청 파라미터 유효성 검증 실패 또는 필수 값 누락
   - `401 UNAUTHORIZED`: 인증 헤더 누락 또는 만료된 액세스 토큰
-  - `403 FORBIDDEN`: 관리자 전용 권한 필요
+  - `403 FORBIDDEN`: 교사 또는 관리자 권한 필요
   - `503 SERVICE_UNAVAILABLE`: Redis/DB 일시적 장애 또는 Fail-Closed 차단
 
 ---
@@ -3705,6 +3782,55 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ---
 
 
+### [VOL-21-A] 징계(선도) 봉사활동 일괄 등록 (졸업 실적 제외) (BE-4b)
+- **Method & Path**: `POST /api/v2/volunteer/penalty-offset/batch`
+- **인가(RBAC)**: 담당 정담임/부담임(본인 학급 범위), 관리자(`admin`)
+- **트랜잭션 정책**: 중복 없는 `student_ids`(1~100명)를 정렬하여 `FOR UPDATE` 잠금 후 단일 원자 트랜잭션으로 일괄 등록합니다. 한 명이라도 검증/권한 실패 시 전체 롤백됩니다.
+- **Request Body Example**:
+  ```json
+  {
+    "student_ids": [101, 102],
+    "volunteer_hours": 5.0,
+    "activity_date": "2026-11-16",
+    "reason": "선도위원회 처분에 따른 교내 징계(선도) 봉사활동 5시간 이수 완료"
+  }
+  ```
+- **Response Body (`201 Created`)**:
+  ```json
+  {
+    "status": 201,
+    "code": "SUCCESS",
+    "message": "징계(선도) 봉사활동이 일괄 등록되었습니다.",
+    "data": {
+      "total_count": 2,
+      "success_count": 2,
+      "failure_count": 0,
+      "records": [
+        {
+          "volunteer_id": 303,
+          "student_id": 101,
+          "approved_hours": 5.0,
+          "is_counted_as_volunteer": false,
+          "is_disciplinary": true
+        }
+      ]
+    },
+    "metadata": null,
+    "status_code": 201,
+    "success": true,
+    "error": null
+  }
+  ```
+- **Error Responses**:
+  - `400 VALIDATION_ERROR`: 중복 `student_ids`, 1~100 범위 초과, `volunteer_hours > 8` 또는 필수 값 누락
+  - `401 UNAUTHORIZED`: 미인증
+  - `403 FORBIDDEN`: 권한 부족
+  - `403 FORBIDDEN_CLASS_ACCESS`: 타 학급 담임의 접근 차단
+  - `503 SERVICE_UNAVAILABLE`: Redis/DB 장애
+
+---
+
+
 ### [VOL-22] 봉사 환산 기준 및 상한 규칙 조회
 - **Method & Path**: `GET /api/v2/volunteer/criteria`
 - **인가(RBAC)**: 로그인 사용자 전원
@@ -3744,13 +3870,13 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "type": "object",
     "properties": {
       "year": { "type": "integer" },
-      "total_target_hours": { "type": "number", "description": "3년 누적 목표 시간 (기본 85시간)" },
+      "total_target_hours": { "type": "number", "minimum": 0.5, "maximum": 999.5, "multipleOf": 0.5, "default": 85, "description": "3년 누적 졸업 목표 시간 (0.5~999.5, 0.5h 단위, 기본 85시간; DB/응답 필드명 graduation_goal_hours, 마이그레이션 0010_volunteer_goal_hours)" },
       "weekday_max_hours": { "type": "number", "description": "평일 기본 상한 (기본 2시간)" },
       "weekday_reason_max_hours": { "type": "number", "description": "평일 사유제출 상한 (최대 8시간)" },
       "holiday_max_hours": { "type": "number", "description": "휴일 상한 (최대 8시간)" },
       "semester_assistant_max_hours": { "type": "number", "description": "교내 도우미 학기당 상한 (최대 20시간)" }
     },
-    "required": ["year", "total_target_hours", "weekday_max_hours", "holiday_max_hours"]
+    "required": ["year"]
   }
   ```
 - **Request Body Example**:
@@ -4015,9 +4141,47 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ---
 
+### [PNT-02-A] 다중 학생 상벌점 일괄 부여 (BE-4a)
+- **Method & Path**: `POST /api/v2/points/batch`
+- **인가(RBAC)**: 교사 전용 (`role == "teacher"`, 관리자 `admin` 부여 불가 — 시도 시 `403 FORBIDDEN`)
+- **트랜잭션 정책**: 중복 없는 `student_ids`(1~100명)를 정렬하여 `FOR UPDATE` 잠금 후 단일 원자 트랜잭션으로 상벌점/로그/감사/임계치 알림을 일괄 반영합니다. 한 명이라도 검증 실패 시 전체 롤백됩니다.
+- **Request Body Example**:
+  ```json
+  {
+    "student_ids": [101, 102],
+    "rule_code": "DM-05",
+    "reason": "소프트웨어 실습실 안전수칙 위반",
+    "occurred_at": "2026-11-16",
+    "related_area": "인성/직업의식"
+  }
+  ```
+- **Response Body (`201 Created`)**:
+  ```json
+  {
+    "status": 201,
+    "code": "SUCCESS",
+    "message": "상벌점이 일괄 등록되었습니다.",
+    "data": {
+      "total_count": 2,
+      "success_count": 2,
+      "items": []
+    },
+    "metadata": null,
+    "status_code": 201,
+    "success": true,
+    "error": null
+  }
+  ```
+- **Error Responses**:
+  - `400 VALIDATION_ERROR`: 중복 `student_ids`, 1~100 범위 초과, 미래 일자(`occurred_at > kst_today()`)
+  - `403 FORBIDDEN`: 교사 권한 부재 또는 접근 불가 학생 포함
+  - `404 NOT_FOUND`: 존재하지 않는 생활규정 코드 또는 학생
+
+---
+
 ### [PNT-03] 상벌점 내역 목록 페이징 조회
 - **Method & Path**: `GET /api/v2/points`
-- **인가(RBAC)**: 학생 본인, 담당 정담임/부담임(학급 격리 강제), 관리자(`admin`)
+- **인가(RBAC)**: 학생 본인, 담당 정담임/부담임(학급 격리 강제), 일반교사(본인이 부여한 내역), 관리자(`admin`)
 - **Query Parameters**:
   - `student_id`: int (선택)
   - `type`: string (선택, `"MERIT"`, `"DEMERIT"`)
@@ -4062,13 +4226,16 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [PNT-04] 상벌점 내역 수정
 - **Method & Path**: `PATCH /api/v2/points/{point_id}`
 - **인가(RBAC)**: 부여 교사 본인 전용 (단, 부여 교사가 `is_deleted = TRUE`이거나 `teachers_id IS NULL`인 경우에 한해 `admin`으로 권한 이관)
+- 생성·조회 응답의 최신 `version`이 필요합니다. 충돌 시 409를 반환합니다. 발생일은 한국 시간 기준 오늘까지이며 점수는 같은 학년도에 활성화된 원 규정의 부호와 기본 배점 절댓값을 지켜야 합니다.
 - **Path Parameters**:
   - `point_id`: int (상벌점 내역 ID)
 - **Request Body JSON Schema**:
   ```json
   {
     "type": "object",
+    "required": ["version"],
     "properties": {
+      "version": { "type": "integer", "minimum": 1 },
       "points": { "type": "number" },
       "reason": { "type": "string" },
       "occurred_at": { "type": "string", "format": "date" }
@@ -4078,6 +4245,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Request Body Example**:
   ```json
   {
+    "version": 1,
     "points": 2.0,
     "reason": "사유 추가 확인에 따른 1점 추가 정정",
     "occurred_at": "2026-04-15"
@@ -4091,6 +4259,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "message": "상벌점 내역이 수정되었습니다.",
     "data": {
       "point_id": 88,
+      "version": 2,
       "points": 2.0,
       "updated_at": "2026-04-16T10:00:00+09:00"
     },
@@ -4103,8 +4272,9 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Error Responses**:
   - `400 INVALID_POINT_SIGN`: 부호 모순
   - `401 UNAUTHORIZED`: 미인증
-  - `403 FORBIDDEN`: 타 교사 부여 내역 수정 불가
-  - `404 NOT_FOUND`: 내역 부재
+  - `403 FORBIDDEN`: 지원하지 않는 역할 또는 관리자 이관 요건 미충족
+  - `404 NOT_FOUND`: 다른 교사가 부여한 내역을 교사가 요청했거나 내역 부재
+  - `409 OPTIMISTIC_LOCK_CONFLICT`: 최신 버전을 조회한 후 다시 요청
   - `503 SERVICE_UNAVAILABLE`: 수정 실패
 
 ### [PNT-05] 상벌점 내역 삭제 (Soft Delete)
@@ -4131,7 +4301,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Error Responses**:
   - `401 UNAUTHORIZED`: 미인증
   - `403 FORBIDDEN`: 권한 없음
-  - `404 NOT_FOUND`: 내역 부재
+  - `404 NOT_FOUND`: 다른 교사가 부여한 내역을 교사가 요청했거나 내역 부재
   - `503 SERVICE_UNAVAILABLE`: 삭제 실패
 
 ### [PNT-07] 벌점 10점/20점 단계 알림 패널 조회
@@ -4176,6 +4346,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ### [NOTI-01] 알림 목록 조회
 - **Method & Path**: `GET /api/v2/notifications`
 - **인가(RBAC)**: 로그인 사용자 전원 (본인 알림)
+- 벌점 임계치 알림은 해당 학년도 담당 담임 또는 현재 위임 권한이 있는 교사에게만 표시합니다. 삭제되거나 보존기한이 지난 학생의 임계치 알림은 숨깁니다.
 - **Query Parameters**: `is_read`: bool (선택), `page`: int, `size`: int
 - **Response Body (`200 OK`)**:
   ```json
@@ -4284,42 +4455,46 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ## 7. 파트 C 해야 할 일 목록 (TODO / 구현 체크리스트)
 
-- [ ] **C-1. 신규 봉사시간 데이터베이스 스키마 생성 및 마이그레이션**:
-  - [ ] `volunteer_plans` (비포털 사전 계획서) 테이블 DDL 실행 및 인덱스 설정
-  - [ ] `volunteer_records` (봉사 실적 원장) 테이블 DDL 실행 및 인덱스 설정
-- [ ] **C-2. 비포털 사전 계획서 라이프사이클 엔진 구현**:
-  - [ ] 계획서 제출(`POST /plans`), 대기 건 수정/취소(`PATCH`, `DELETE`) 구현
-  - [ ] 교사 계획서 심사(`PATCH /plans/{id}/review`) 및 낙관적 락 가드 구현
-- [ ] **C-3. 비즈니스 상한 검증 엔진 (`VolunteerValidator`) 구축**:
-  - [ ] 평일 기본 2시간 초과 시 `special_reason` 또는 `has_no_classes=true` 필수 검증
-  - [ ] 휴일 8시간 초과 차단 검증
-  - [ ] 교내 도우미 봉사 학기당 20시간 상한 검증
-- [ ] **C-4. 봉사 사후 확인서 심사 및 교사 직접/단체 부여 모듈 구현**:
-  - [ ] 사후 확인서 제출(`POST /records`) 및 사전 승인된 계획서 바인딩 검증
-  - [ ] 교사 확인서 시간 조정 및 승인(`review`) 라우터 구현
-  - [ ] 교사 직접 부여(`grant`) 및 다중 일괄 부여(`batch-grant`) API 구현
-- [ ] **C-5. 1365 및 NEIS Excel 일괄 파싱 및 검증 엔진 개발**:
-  - [ ] 엑셀 파일 파서 및 행별 학번/상한 검증 미리보기(`upload-excel`) 구현
-  - [ ] 검증된 대용량 데이터 일괄 INSERT(`upload-excel/confirm`) 트랜잭션 구현
-- [ ] **C-6. 학생 3년 누적 85시간 게이지 및 통계 쿼리 구현**:
-  - [ ] `GET /api/v2/volunteer/stats/me` 3년 합산 및 달성률 산출 쿼리 최적화
-  - [ ] 교사용 요약표 및 85시간 미달 필터링 API 개발
+- [x] **C-1. 신규 봉사시간 데이터베이스 스키마 생성 및 마이그레이션**:
+  - [x] `volunteer_plans` (비포털 사전 계획서) 테이블 DDL 실행 및 인덱스 설정
+  - [x] `volunteer_records` (봉사 실적 원장) 테이블 DDL 실행 및 인덱스 설정
+- [x] **C-2. 비포털 사전 계획서 라이프사이클 엔진 구현**:
+  - [x] 계획서 제출(`POST /plans`), 대기·반려 건 수정/취소(`PATCH`, `DELETE`) 구현
+  - [x] 교사 계획서 심사(`PATCH /plans/{id}/review`) 및 낙관적 락 가드 구현
+- [x] **C-3. 비즈니스 상한 검증 엔진 (`VolunteerValidator`) 구축**:
+  - [x] 평일 기본 2시간 초과 시 `special_reason` 또는 `has_no_classes=true` 필수 검증
+  - [x] 휴일 8시간 초과 차단 검증
+  - [x] 교내 도우미 봉사 학기당 20시간 상한 검증
+- [x] **C-4. 봉사 사후 확인서 심사 및 교사 직접/단체 부여 모듈 구현**:
+  - [x] 사후 확인서 제출(`POST /records`) 및 사전 승인된 계획서 바인딩 검증
+  - [x] 교사 확인서 시간 조정 및 승인(`review`) 라우터 구현
+  - [x] 교사 직접 부여(`grant`) 및 다중 일괄 부여(`batch-grant`) API 구현
+- [x] **C-5. 1365 및 NEIS Excel 일괄 파싱 및 검증 엔진 개발**:
+  - [x] 표준 교환 템플릿의 불변 UID/상한 검증 미리보기 구현 (공급자 원시 파일 임의 추측 매핑 제외)
+  - [x] 검증된 대용량 데이터 일괄 INSERT(`upload-excel/confirm`) 트랜잭션 구현
+- [x] **C-6. 학생 3년 누적 85시간 게이지 및 통계 쿼리 구현**:
+  - [x] `GET /api/v2/volunteer/stats/me` 3년 합산 및 달성률 산출 쿼리 최적화
+  - [x] 교사용 요약표 및 85시간 미달 필터링 API 개발
 - [ ] **C-7. 징계(선도) 봉사의 영구 격리 로직 적용**:
-  - [ ] 징계(선도) 봉사 등록 시 `is_counted_as_volunteer=FALSE` 강제 적용 (`PNT-06` 벌점 상쇄 기능 제거)
-  - [ ] 졸업 85시간 합산 쿼리 및 인증제 점수 산출 쿼리에서 원천 배제 검증 테스트 작성
-- [ ] **C-8. 학교 생활규정 상벌점 마스터 연동 및 자동 점수화**:
-  - [ ] `merit_rules` 마스터 CRUD 및 코드 기반 점수 자동 매핑 구현
-  - [ ] `occurred_at NOT NULL` 검증 및 부호 일치(`INVALID_POINT_SIGN`) 가드 구현
-  - [ ] 상벌점 등록 교사 전용(admin 제외), 수정/삭제 본인 전용 및 삭제 교사 건 admin 이관 로직 구현
+  - [x] 징계(선도) 봉사 등록 시 `is_counted_as_volunteer=FALSE` 강제 적용 (`PNT-06` 벌점 상쇄 기능 제거)
+  - [x] 졸업 85시간 합산 및 calculator 함수에서 징계 원천 배제 검증
+  - [ ] STU-01/02 종합 인증 HTTP 연동: Part B 공통 라우터 미등록으로 대기
+- [x] **C-8. 학교 생활규정 상벌점 마스터 연동 및 자동 점수화**:
+  - [x] `merit_rules` 마스터 CRUD 및 코드 기반 점수 자동 매핑 구현
+  - [x] `occurred_at NOT NULL` 검증 및 부호 일치(`INVALID_POINT_SIGN`) 가드 구현
+  - [x] 상벌점 등록 교사 전용(admin 제외), 수정/삭제 본인 전용 및 삭제 교사 건 admin 이관 로직 구현
 - [ ] **C-9. 벌점 10점/20점 단계별 임계치 알림 엔진 구축**:
-  - [ ] 벌점 등록 시 누적 벌점 재계산 및 10/20점 도달 판정 트리거
-  - [ ] 담당 정담임/부담임 전용 시스템 알림 생성 및 SSE 이벤트 발행 (`admin` 제외)
-  - [ ] `GET /api/v2/points/notifications/threshold` 전용 패널 API 구현
-- [ ] **C-10. 공통 알림 센터 (Notification Center) API 구현**:
-  - [ ] 알림 목록, 미확인 카운트, 읽음 처리, 전체 읽음 처리 API 구현
+  - [x] 벌점 등록 시 누적 벌점 재계산 및 10/20점 도달 판정 트리거
+  - [x] 담당 정담임/부담임 및 위임 교사 시스템 알림 DB 생성 (`admin` 제외)
+  - [ ] 실시간 SSE 전달: TASK-04 게이트웨이 미등록. Part D 공통 기능 연동 필요
+  - [x] `GET /api/v2/points/notifications/threshold` 전용 패널 API 구현
+- [x] **C-10. 공통 알림 센터 (Notification Center) API 구현**:
+  - [x] 알림 목록, 미확인 카운트, 읽음 처리, 전체 읽음 처리 API 구현
 
 
 ---
+
+> 이 체크리스트는 API 개수와 팀 공통 기능 연동을 구분한다. 실제 검증·미완료 인수 항목은 `docs/plans/part-c-acceptance-status.md`를 따른다.
 
 # 파트 D — 학적/진급 · NEIS · 비동기 배치 · 통계 · AI (Admin Ops & AI)
 
@@ -4333,11 +4508,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
  기준 복제 (Step 1)          Dry-Run 시뮬레이션           관리자 수동 예외 보정             교사 담임/위임 권한 갱신
 ```
 
-1. **Step 1: 대상연도 준비 (`POST /api/v2/admin/promotion/prepare`)**:
+1. **Step 1: 대상연도 준비 (`POST /api/v2/admin/promotions/prepare`)**:
    - 신규 학년도 레코드 생성, 직전 학년도 기준 자동 복제(Bug 7 방지), 이전 학적 스냅샷 동결.
-2. **Step 2: 새 학년도 반편성 Excel 업로드 (`POST /api/v2/admin/promotion/upload-roster`)**:
+2. **Step 2: 새 학년도 반편성 Excel 업로드 (`POST /api/v2/admin/promotions/assignments/upload`)**:
    - 교육청/학교 표준 반편성 엑셀 파일을 업로드하여 파싱 및 임시 버퍼 적재.
-3. **Step 3: 진급 시뮬레이션 미리보기 및 학적 변동자 검수 (`GET /preview`, `PATCH /status`)**:
+3. **Step 3: 진급 시뮬레이션 미리보기 및 학적 변동자 검수 (`POST /preview`, `PATCH /students/{student_id}/status`)**:
    - **Dry-Run 엔진 동작**: 불변 고유키를 기준으로 전교생을 다음 6개 그룹으로 자동 분류:
      * `normal_promoted`: 정상 진급자 (1학년 → 2학년, 2학년 → 3학년)
      * `graduated`: 3학년 졸업 처리 대상자 (`retention_until` 2년 자동 부여)
@@ -4346,7 +4521,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
      * `repeater`: 유급자 (동일 학년 잔류)
      * `leave_or_dropout`: 휴학생 및 자퇴생
    - 관리자는 모달 화면에서 변동자의 학적 상태(`enrollment_status`)를 검수 및 최종 보정.
-4. **Step 4: 교사 권한 재배정 및 진급 최종 확정 (`PATCH /teachers-mapping`, `POST /confirm`)**:
+4. **Step 4: 교사 권한 재배정 및 진급 최종 확정 (`POST /teachers/reassign`, `POST /confirm`)**:
    - 새 학년도 담임/부담임 학급 및 일반교사·관리자 위임 권한을 일괄 매핑한 후 단일 트랜잭션으로 진급을 영구 확정.
 
 ---
@@ -4354,7 +4529,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 ## 2. 졸업생 2년 보관 규정 (`retention_until`) 및 아카이빙/GC
 
 개인정보 보호법 및 학교 규정에 따라 졸업생 데이터의 수명 주기를 엄격히 제어합니다:
-- **2년 보관 기한**: 3학년 졸업 시점(`enrollment_status = 'GRADUATED'`)에 `retention_until = 졸업일자 + 2년(730일)`을 자동 산정하여 기록.
+- **2년 보관 기한**: 3학년 졸업 시점(`enrollment_status = 'GRADUATED'`)에 `retention_until = 졸업일자 + 2년`을 자동 산정하여 기록.
 - **2년 내 조회**: 취업 추천, 졸업증명 및 역량인증 확인을 위해 2년간 읽기 전용으로 안전하게 보관 조회(`GET /api/v2/admin/graduates`).
 - **만료 데이터 영구 정리 GC (`POST /api/v2/admin/graduates/purge`)**:
   - `retention_until < NOW()`인 졸업생의 주민번호, 연락처 등 민감 개인정보를 영구 익명화/삭제하고, 연결된 증빙 첨부파일을 스토리지에서 영구 제거.
@@ -4426,6 +4601,16 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 
 ## 9. 파트 D 엔드포인트 상세 명세
 
+진급 요청은 관리자별로 관리하며, 이전 학년도는 ACTIVE, 대상은 바로 다음 학년도여야 합니다. 준비 시 이전 학적을 보관하고 대상 학년도를 GRACE_PERIOD로 생성합니다. 생활규정 설명과 봉사 기준도 같은 트랜잭션에서 복제합니다. 이전 연도의 봉사 기준이 없으면 기본값을 사용하며 가져오기 이력은 복제하지 않습니다. [진급 DB 전환 절차](part-d/promotion-migrations.md)를 참고하세요.
+
+- 관리자 인증과 요청 횟수 확인을 마친 후에만 파일을 읽습니다. 요청 본문은 최대 51 MiB, XLSX 파일은 최대 50 MiB이며 한 시트에 최대 5,000명을 입력합니다. 학년·반·번호는 2.0처럼 소수부가 0인 숫자도 허용합니다. 첫 행은 `student_uid, grade, class_no, number` 및 선택 열 `department`입니다. 한글 열 이름은 학생고유번호, 학년, 반, 번호, 학과입니다. 앞자리가 0인 고유번호는 텍스트로 저장합니다.
+- 저장된 학생과 고유번호로 매칭합니다. 미등록 학생은 먼저 명단에 등록한 뒤 다시 업로드합니다. 같은 관리자가 동일 학년도에 재업로드하면 이전 토큰은 무효화됩니다. 유효기간은 24시간입니다.
+- 정상 진급 외에는 `needs_review=true`로 표시합니다. 3학년이 새 명단에 없으면 졸업 후보로 두고 관리자가 GRADUATED로 확인합니다. 직전 학적이 없는 신입생과 전입생은 TRANSFERRED_IN으로 표시하고 유급과 함께 ENROLLED로 승인합니다. 휴학 중인 학생은 정상 진급에 해당해도 검수합니다. 미매칭, 미검수, 원본 학적 변경 시 확정을 차단합니다.
+- 교사 배정안은 해당 관리자가 마지막으로 미리보기한 유효 명단에 저장합니다. 기존 위임 보유자를 포함하고 권한을 해제할 때는 빈 배열을 전달합니다. 배정안 저장과 최종 확정 시점에 각각 교사와 위임 보유자 누락을 검증합니다. 저장 후 새 보유자가 생겨 배정안에서 누락되면 다시 배정해야 합니다. 최종 확정 시에만 학적, 교사 배정, 위임 권한을 반영합니다. 대상 연도의 같은 학년·반·직책에 기존 담임이 있으면 해당 배정을 비활성화합니다.
+- 확정 전 대상 연도의 공식 5영역과 배점, 인증 정책, 공통 및 1~3학년 급간을 검증합니다. 확정하면 이전 연도는 GRACE_PERIOD, 대상 연도는 ACTIVE로 전환합니다. 진급한 재학생의 이전 연도 심사를 위해 기존 담임 배정을 유지합니다. 유예 종료 후 관리자가 학년도 관리에서 CLOSED로 마감합니다.
+- 졸업 최종 인증을 새로 확정할 때 미심사 증빙·이의신청(`pendingCount > 0`) 또는 산입 대상 봉사 실적 중 SUBMITTED가 있으면 전체 진급을 보류합니다. 활동 학년도가 없는 증빙은 해당 평가 영역의 학년도로 합산합니다. 졸업 인증 요건을 충족하면 5영역 중 가장 낮은 등급(S, A, B)을 `cert_grade`에 기록하고 미충족이면 미달성으로 기록합니다.
+- 졸업·전출·자퇴일은 확정일(한국 시간), 보존 만료일은 그로부터 달력상 2년 후입니다. 졸업 시 확정된 최종 인증 스냅샷은 보존합니다.
+
 ### [PROM-01] 진급 Step 1: 대상연도 준비 및 기준 복제
 - **Method & Path**: `POST /api/v2/admin/promotions/prepare`
 - **인가(RBAC)**: 관리자 전용 (`role == "admin"`)
@@ -4477,7 +4662,9 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Request Headers**: `Content-Type: multipart/form-data`
 - **Form Parameters**:
   - `file`: binary (.xlsx, 새 학년도 반편성 명렬)
+  - 파일 1개와 일반 필드 최대 8개(각 4 KiB)를 받습니다. `file`과 `target_year`는 각각 한 번만 지정합니다. 기타 일반 필드는 저장하지 않습니다.
   - `target_year`: int (e.g. 2027)
+  - **포트폴리오 명렬 양식(15열) 지원**: 기존 5열 양식과 하위호환되며 `학생개인번호`를 `student_uid` 별칭으로 매핑합니다(`max_cols=15`). 개인정보 최소화 원칙에 따라 `이름`, `성별`, `생년월일`, `학생휴대폰`, `보호자*(1/2)` 열은 즉시 폐기(미저장·미로그)하되, 수식/오류셀 검증은 폐기 열 포함 전체 셀에 대해 수행합니다.
 - **Response Body (`200 OK`)**:
   ```json
   {
@@ -4496,8 +4683,11 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   ```
 - **Error Responses**:
   - `400 INVALID_FILE_TYPE`: 엑셀 서식 위조 또는 확장자 불일치
+  - `400 VALIDATION_ERROR`: 손상된 multipart, 필드 한도 초과 또는 필수 항목 중복
   - `401 UNAUTHORIZED`: 미인증
   - `403 FORBIDDEN`: 관리자 전용
+  - `400 FILE_TOO_LARGE`: 파일 50 MiB 초과
+  - `413 FILE_TOO_LARGE`: 요청 본문 51 MiB 초과
   - `503 SERVICE_UNAVAILABLE`: 버퍼 적재 실패
 
 ### [PROM-03] 진급 Step 3: 시뮬레이션 미리보기 (Dry-Run Preview)
@@ -4544,14 +4734,16 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
           "new_grade": 3,
           "new_class": 1,
           "new_number": 5,
-          "status": "NORMAL_PROMOTED"
+          "status": "NORMAL_PROMOTED",
+          "needs_review": false
         },
         {
           "student_id": 150,
           "name": "이삼학년",
           "current_grade": 3,
-          "new_grade": 3,
+          "new_grade": null,
           "status": "GRADUATED",
+          "needs_review": true,
           "retention_until": "2029-02-10"
         }
       ]
@@ -4573,7 +4765,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Method & Path**: `PATCH /api/v2/admin/promotions/students/{student_id}/status`
 - **인가(RBAC)**: 관리자 전용
 - **Path Parameters**:
-  - `student_id`: int (학생 ID)
+  - `student_id`: int (학생 ID, 1~2147483647)
 - **Request Body JSON Schema**:
   ```json
   {
@@ -4638,7 +4830,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
             "position": { "type": "string", "enum": ["정담임", "부담임", "일반교사"] },
             "delegated_permissions": {
               "type": "array",
-              "items": { "type": "string", "enum": ["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE"] }
+              "items": { "type": "string", "enum": ["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE", "DEMERIT_ALERT_RECEIVER"] }
             }
           },
           "required": ["teacher_id", "position"]
@@ -4668,7 +4860,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "status": 200,
     "code": "SUCCESS",
-    "message": "교사 권한 및 배정이 성공적으로 갱신되었습니다.",
+    "message": "확정 시 반영할 교사 배정을 저장했습니다.",
     "data": {
       "target_year": 2027,
       "reassigned_count": 1
@@ -4729,7 +4921,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `400 VALIDATION_ERROR`: 검수 미완료 상태 확정 시도
   - `401 UNAUTHORIZED`: 미인증
   - `403 FORBIDDEN`: 관리자 전용
-  - `409 CONFLICT`: 동시 확정 충돌
+  - `409 CONFLICT`: 동시 확정, 원본 학적 변경, 대상 학년도 기준 미비 또는 졸업 대상자 심사 미완료
   - `503 SERVICE_UNAVAILABLE`: 대용량 트랜잭션 롤백
 
 ### [GRAD-01] 졸업생 2년 보관 목록 조회
@@ -4776,21 +4968,23 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Request Body Example**:
   ```json
   {
-    "dry_run": false,
+    "dry_run": true,
     "cutoff_date": "2026-11-16"
   }
   ```
+  - `dry_run` (boolean, 선택, 기본 `true`): 시뮬레이션 여부 (안전 기본값)
+  - `cutoff_date` (string, `YYYY-MM-DD`, 선택): 만료 판정 기준일 (`retention_until < cutoff_date`). 하위 호환을 위해 `retention_cutoff_date` 별칭도 수용하며, 오늘 이후의 미래 날짜는 `400 VALIDATION_ERROR`로 차단됩니다. 미지정 시 서버 현재 날짜(`CURDATE()`)를 기준으로 판정합니다.
 - **Response Body (`200 OK`)**:
   ```json
   {
     "status": 200,
     "code": "SUCCESS",
-    "message": "보관 만료된 졸업생 데이터가 영구 정리되었습니다.",
+    "message": "만료 학생 개인정보 파기가 완료되었습니다.",
     "data": {
-      "purged_students_count": 65,
-      "deleted_submissions_count": 420,
-      "deleted_files_count": 380,
-      "freed_bytes": 104857600
+      "dry_run": false,
+      "cutoff_date": "2026-11-16",
+      "expired_students": 65,
+      "deleted_files": 380
     },
     "metadata": null,
     "status_code": 200,
@@ -4835,6 +5029,8 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
           "grade": 2,
           "class_no": 1,
           "number": 5,
+          "position": null,
+          "delegated_permissions": [],
           "created_at": "2026-03-02T08:00:00+09:00"
         }
       ]
@@ -4849,6 +5045,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
     "error": null
   }
   ```
+- **참고 (BE-1 확장)**: 교원(`role == "teacher"`) 계정인 경우 활성 학년도 `teacher_yearly_assignments` 및 `teacher_delegated_permissions` 기준으로 `grade`, `class_no`, `position`(`"정담임" | "부담임" | "일반교사" | null`), `delegated_permissions`(`list[str]`)가 함께 채워집니다.
 - **Error Responses**:
   - `401 UNAUTHORIZED`: 미인증
   - `403 FORBIDDEN`: 관리자 권한 부재
@@ -4861,6 +5058,7 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
 - **Form Parameters**:
   - `file`: binary (.xlsx, 학생 명단)
   - `target_year`: int (e.g. 2026)
+  - **포트폴리오 양식 안내**: `학생개인번호`를 `student_uid`로 인식하며(`max_cols=18`), `id`/`email` 열이 없는 순수 포트폴리오 명렬 양식 업로드 시 `400 VALIDATION_ERROR`(`"포트폴리오 명렬 양식에는 아이디·이메일 열이 없어 진급/명렬 배정 메뉴에서 업로드해 주세요."`)를 반환합니다. `id`/`email`이 포함된 확장 양식은 미사용 개인정보 열을 폐기하면서 정상 처리합니다.
 - **Response Body (`200 OK`)**:
   ```json
   {
@@ -4987,6 +5185,54 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `403 FORBIDDEN`: 관리자 전용
   - `404 NOT_FOUND`: 사용자 부재
   - `503 SERVICE_UNAVAILABLE`: 복구 실패
+
+### [USER-05-A] 교원 직책·담임 학급·위임 권한 수정 (BE-1)
+- **Method & Path**: `PATCH /api/v2/admin/users/{user_uuid}/teacher-role`
+- **인가(RBAC)**: 관리자 전용
+- **Path Parameters**:
+  - `user_uuid`: string (UUID, 교원 계정 고유 UUID)
+- **검증 및 트랜잭션 규칙**:
+  - `position`: `"정담임" | "부담임" | "일반교사"`. `"일반교사"`는 `grade`, `class_no` 모두 `null`이어야 하며 `"정담임"`/`"부담임"`은 둘 다 필수입니다.
+  - `delegated_permissions`: 중복 불허 (`"EXCEL_UPLOAD" | "BATCH_CONFIRM" | "COMMITTEE_DELIBERATE" | "DEMERIT_ALERT_RECEIVER"`).
+  - 단일 `operation(ROLE_CHANGE)` 트랜잭션 내에서 대상 학년도(`year` 미지정 시 `ACTIVE`, `CLOSED`는 `INACTIVE_YEAR` 거부) 및 교원 행을 잠금 처리합니다. `"정담임"`/`"부담임"` 지정 시 기존 동일 `(year_id, grade, class, position)` 활성 교사를 자동 비활성화(`is_active=FALSE`)하고, `teacher_yearly_assignments` upsert 및 `teacher_delegated_permissions` 동기화, 감사 로그(`before`/`after` 및 권한 변경 시 `DELEGATED_PERMISSION_CHANGE`)를 기록합니다.
+- **Request Body Example**:
+  ```json
+  {
+    "year": 2026,
+    "position": "정담임",
+    "grade": 2,
+    "class_no": 1,
+    "delegated_permissions": ["EXCEL_UPLOAD", "BATCH_CONFIRM"]
+  }
+  ```
+- **Response Body (`200 OK`)**:
+  ```json
+  {
+    "status": 200,
+    "code": "SUCCESS",
+    "message": "요청이 성공적으로 처리되었습니다.",
+    "data": {
+      "user_uuid": "550e8400-e29b-41d4-a716-446655440000",
+      "teacher_id": 12,
+      "year": 2026,
+      "position": "정담임",
+      "grade": 2,
+      "class_no": 1,
+      "delegated_permissions": ["EXCEL_UPLOAD", "BATCH_CONFIRM"],
+      "updated_at": "2026-12-27T12:00:00+09:00"
+    },
+    "metadata": null,
+    "status_code": 200,
+    "success": true,
+    "error": null
+  }
+  ```
+- **Error Responses**:
+  - `400 VALIDATION_ERROR` / `INACTIVE_YEAR`: 직책·학급 조합 오류, 중복 권한, 마감(`CLOSED`) 학년도
+  - `401 UNAUTHORIZED`: 미인증
+  - `403 FORBIDDEN`: 관리자 전용
+  - `404 NOT_FOUND`: 미존재 또는 교원이 아닌 계정
+  - `503 SERVICE_UNAVAILABLE`: DB/Redis 장애
 
 ### [USER-06] 회원가입 초대 코드 발급
 - **Method & Path**: `POST /api/v2/admin/users/invitations`
@@ -5152,17 +5398,73 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - `403 FORBIDDEN`: 관리자 전용
   - `503 SERVICE_UNAVAILABLE`: NEIS 서버 응답 없음
 
+### [NEIS-02-A] NEIS 학급 학생 명렬 Diff 미리보기 (BE-5)
+- **Method & Path**: `GET /api/v2/admin/neis/classes/{grade}/{class_no}/preview`
+- **인가(RBAC)**: 관리자 전용
+- **Path / Query Parameters**:
+  - `grade`: int (`1..3`, 필수)
+  - `class_no`: int (`1..127`, 필수)
+  - `year`: int (선택, 미지정 시 활성 학년도)
+- **동작 규칙**: 서버 인박스(`/run/meister/neis/{year}.xlsx`, 비심볼릭 링크)가 존재하면 파싱하여 현재 DB와 Diff 비교(`roster_source: "INBOX"`)하고, 없으면 현재 DB 학급 학생만 `status: "UNCHANGED"`로 반환(`roster_source: "DB_ONLY"`)합니다.
+- **Response Body (`200 OK`)**:
+  ```json
+  {
+    "status": 200,
+    "code": "SUCCESS",
+    "message": "요청이 성공적으로 처리되었습니다.",
+    "data": {
+      "year": 2026,
+      "grade": 2,
+      "class_no": 1,
+      "roster_source": "INBOX",
+      "summary": {
+        "total": 20,
+        "new_count": 1,
+        "changed_count": 2,
+        "mismatch_count": 0,
+        "unchanged_count": 17
+      },
+      "items": [
+        {
+          "student_uid": "S20260001",
+          "id": "student01",
+          "name": "홍길동",
+          "grade": 2,
+          "class_no": 1,
+          "number": 1,
+          "status": "UNCHANGED",
+          "current_grade": 2,
+          "current_class_no": 1,
+          "current_number": 1,
+          "current_name": "홍길동",
+          "reason": null
+        }
+      ]
+    },
+    "metadata": null,
+    "status_code": 200,
+    "success": true,
+    "error": null
+  }
+  ```
+- **Error Responses**:
+  - `401 UNAUTHORIZED`: 미인증
+  - `403 FORBIDDEN`: 관리자 전용
+  - `503 SERVICE_UNAVAILABLE`: 명렬 파싱 또는 DB 장애
+
 ### [NEIS-03] NEIS 학생 명렬 일괄 동기화
 - **Method & Path**: `POST /api/v2/admin/neis/sync-students`
 - **인가(RBAC)**: 관리자 전용
-- **Request Body JSON Schema**:
+- **Request Body JSON Schema** (BE-5 확장: `dry_run: true` 지정 시 DB 변경 없이 Diff 결과 반환):
   ```json
   {
     "type": "object",
     "properties": {
       "year": { "type": "integer" },
       "grade": { "type": "integer", "enum": [1, 2, 3] },
-      "class_no": { "type": "integer" }
+      "class_no": { "type": "integer", "nullable": true },
+      "dry_run": { "type": "boolean", "default": false, "description": "true 시 DB 미반영 읽기 전용 Diff 미리보기" },
+      "roster_base64": { "type": "string", "nullable": true, "description": "업로드 XLSX Base64 문자열 (생략 시 서버 인박스 사용)" }
     },
     "required": ["year", "grade"]
   }
@@ -5172,19 +5474,29 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "year": 2026,
     "grade": 2,
-    "class_no": 1
+    "class_no": 1,
+    "dry_run": true
   }
   ```
-- **Response Body (`200 OK`)**:
+- **Response Body (`200 OK`, `dry_run=true` 예시)**:
   ```json
   {
     "status": 200,
     "code": "SUCCESS",
     "message": "NEIS 학생 명렬이 동기화되었습니다.",
     "data": {
-      "synced_count": 20,
-      "updated_students": 20,
-      "new_students": 0
+      "synced_count": 0,
+      "updated_students": 2,
+      "new_students": 1,
+      "dry_run": true,
+      "summary": {
+        "total": 20,
+        "new_count": 1,
+        "changed_count": 2,
+        "mismatch_count": 0,
+        "unchanged_count": 17
+      },
+      "items": []
     },
     "metadata": null,
     "status_code": 200,
@@ -5528,17 +5840,18 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "type": "object",
     "properties": {
-      "target": { "type": "string", "enum": ["users", "submissions", "points", "all"], "default": "all" },
-      "retention_days": { "type": "integer", "default": 30, "description": "유예 보관 일수" }
-    },
-    "required": ["target"]
+      "target": { "type": "string", "enum": ["all", "soft_deleted", "expired_students"], "default": "all" },
+      "retention_days": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 730, "description": "유예 보관 일수 (기본 2년)" },
+      "dry_run": { "type": "boolean", "default": true, "description": "시뮬레이션 모드 여부 (기본 true)" }
+    }
   }
   ```
 - **Request Body Example**:
   ```json
   {
     "target": "all",
-    "retention_days": 30
+    "retention_days": 730,
+    "dry_run": true
   }
   ```
 - **Response Body (`200 OK`)**:
@@ -5546,12 +5859,15 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   {
     "status": 200,
     "code": "SUCCESS",
-    "message": "소프트 삭제 데이터 영구 정리가 완료되었습니다.",
+    "message": "영구 정리 대상 시뮬레이션 결과를 조회했습니다.",
     "data": {
-      "purged_records_count": 14,
-      "target": "all",
-      "retention_days": 30,
-      "executed_at": "2026-11-16T15:40:00+09:00"
+      "dry_run": true,
+      "expired_students": 2,
+      "deleted_submissions": 10,
+      "deleted_volunteer_plans": 1,
+      "deleted_volunteer_records": 3,
+      "deleted_merits": 4,
+      "deleted_files": 0
     },
     "metadata": null,
     "status_code": 200,
@@ -5891,3 +6207,39 @@ Bug 9(초대 가입 시 학적 생성 누락으로 인한 404 결함)을 원천 
   - [ ] 관리자 총괄 리포트 생성 및 5대 부정 의심 룰 기반 이상치 감사 엔진 구현
 - [ ] **D-9. 전역 코드북 드롭다운 캐시 API 구현**:
   - [ ] `/api/v2/codebook` 라우터 개발 (학년도, 직책, 위임권한, 규정 항목 통합 반환)
+
+## Part C 최종 구현 규약 (2026-12-17, #37)
+
+기존 예시와 충돌하는 구현 세부 규약은 이 절과 동기화된 OpenAPI의 `PartC*` DTO를 기준으로 한다. Part C 36개 API(기존 Part A unread-count 1개 재사용)의 경로를 모두 연결했다. Part A stream-ticket은 별도 범위다.
+
+- **VOL-18~20**: 승인 `approved_hours`만 합산한다. 삭제/미승인/징계/비산입을 누적에서 제외하고 `calculator` SSOT의 충족 판정을 사용한다. 학생/학생 상세는 공통 `VolunteerStats` DTO를 쓰며 `goal_hours`/`target_hours`, `achievement_percentage`/`fulfillment_rate`, `is_satisfied`/`is_85h_fulfilled`는 같은 값을 제공한다. 교사 상세/요약은 조회 학년도 담임 배정으로 학급을 격리한다. `year`를 생략하면 ACTIVE 기준으로 인가한다. 집계 자체는 학생의 재학 중 누적이다. `semester_assistant_hours`는 조회 연도의 현재 KST 월에 해당하는 학기(3~8월 1학기, 나머지 2학기)만 집계한다. 요약은 `{total,items}`이며 size 최대100, page 최대10000이다.
+- **VOL-22~23**: GET은 year 선택, 기본 ACTIVE. PUT은 ACTIVE 학년도 관리자로 제한한다. `volunteer_criteria`에 저장하며 미설정 연도는 공식 기본값을 쓴다. 졸업 목표 시간(`total_target_hours` → DB/응답 `graduation_goal_hours`, 마이그레이션 `0010_volunteer_goal_hours`)은 0.5~999.5h(0.5h 단위, 기본 85h)로 설정할 수 있으며, 평일 기본 최대2h·예외/휴일 최대8h·도우미 최대20h이며 0.5h 단위로 강화만 허용한다. 설정 변경 이후의 계획 작성/수정/승인과 실적 신청/승인/직접 부여/Excel 확정에 적용한다. 과거 승인 실적은 소급 감액하지 않는다. 계획 반려/취소는 상한 강화 때문에 차단하지 않는다. GET/PUT 응답은 `CriteriaView`의 동일 필드명을 사용한다.
+- **VOL-16~17**: 관리자 및 EXCEL_UPLOAD 위임 교사만 허용합니다. 위임을 미리보기와 확정 시 각각 재검증합니다. 숫자형 UID·확인번호는 15자리 이하의 음이 아닌 정수일 때만 십진 문자열로 읽는다. 앞에 0이 있거나 16자리 이상인 식별자는 텍스트 셀로 입력한다. 미리보기는 같은 학생·날짜에서 먼저 통과한 행의 시간을 합산하고 확정은 최신 원장으로 재검증한다. 아래 표준 교환 템플릿 `.xlsx`를 지원한다. 공급자별 원시 다운로드 파일의 임의 열/이름을 추측하지 않으며 이 템플릿으로 정규화한다. source_type은 `1365`/`NEIS`, 1시트·헤더 제외 최대500행·9열이다. 수식/하이퍼링크/외부 링크/추가 시트는 거부하고 Zip Bomb/압축 해제/셀 상한을 코어로 검사한다. 오류 리포트에는 행 번호와 코드만 반환한다. 학생 이름·UID 원문은 오류/감사 로그에 남기지 않는다.
+- Excel 미리보기는 사용자·용도·ACTIVE 연도에 바인딩된 600초 토큰이다. `skip_errors=false`에서 오류가 있으면 거부한다. 확정 시도에 토큰을 한 번 소비하며 실패 후에도 새 미리보기가 필요하다. 확정 시 최신 역할/학적/연도/일일 예산을 재검증하고 유효 행 전체를 하나의 트랜잭션으로 반영한다. 미리보기 후 원장이 바뀌어 확정 중 일일 합산 상한을 초과하면 전체 롤백된다. 서로 다른 토큰의 동시 확정도 UNIQUE 키로 중복을 차단한다. 원본 다인 Excel은 삭제하며 개인 첨부로 공유하지 않는다.
+- **PNT-01/A/B/C**: 카탈로그 code/name은 DB rule_code/title, description은 신규 TEXT 컬럼이다. 규칙 points는 MERIT 양수/DEMERIT 음수이며 0/NaN/무한대/소수 둘째 자리 초과를 거부한다. 활성/비활성 목록은 year(기본 ACTIVE), type, is_active 필터를 지원하고 한 응답 최대1000개다. PUT은 필드 부분 갱신을 허용하며 null은 description과 related_area에만 허용한다. DELETE는 비활성화다. 기부여 내역은 규칙 개정에 소급 변경되지 않는다.
+- **PNT-01**: 규정 생성·수정·조회에서 `related_area`를 지원한다. 수정에서 생략하면 기존 값을 유지하며 null은 연결을 해제한다. 변경은 이미 부여된 상벌점의 영역을 바꾸지 않는다.
+- **PNT-02~05**: 신규 점수/부여 교사/연도는 서버가 결정한다. `related_area`를 보낼 경우 선택한 마스터의 값과 동일해야 한다. DB points는 양의 magnitude와 type +/-로 저장하고 API는 signed points와 MERIT/DEMERIT를 반환한다. 신규 응답은 `point_id`와 호환 `merits_point_id`를 함께 제공한다. 목록/변경 DTO는 `PointView` 기준이다. PATCH는 부호 변경 없이 points/reason/occurred_at 부분 수정만 허용하고 null/빈 변경을 거부한다. 신규는 ACTIVE, 수정/삭제는 ACTIVE/GRACE_PERIOD만 허용한다. 날짜는 해당 학년도 3/1~다음해2월 말 안이어야 한다. 부여자는 코어 인가를 잠금 아래 재검증한다. 생성/수정/삭제와 `merits_log`/감사/알림은 같은 트랜잭션이다.
+- **PNT-07/10·20점 알림**: 순벌점은 calculator의 `calculate_merit_totals` Decimal 원액을 사용한다. 표시 반올림은 임계 판정에 쓰지 않는다. 당해 연도 학생 행 잠금 아래 기본 정담임/부담임+DEMERIT_ALERT_RECEIVER 교사에게 수신자별 한 번 발송한다. 관리자는 수신하지 않는다. 삭제/감액 후 재상승해도 같은 단계는 재발송하지 않는다. 신규 학년도에 기본10/20 임계 행을 최초 쓰기 때 초기화하며 기존 비활성 설정은 보존한다. 위임 수신은 알림 센터 접근을 제공하며 임계 패널 조회 권한과 별개다. 패널은 담임 전용이며 level10/20, year/grade/class_no 및 제한된 page/size를 지원한다.
+- 모든 신규 경로는 JWT 선검증·실시간 Actor·일반60회/분 및 쓰기20회/분(POST/PUT/PATCH/DELETE) 공통 예산, Strict DTO, SrFormat 8필드, PII 없는 감사 로그를 적용한다. Decimal 연산과 JSON 숫자 표시는 분리한다.
+
+### Excel 표준 교환 템플릿
+
+첫 행은 다음 영문 헤더를 순서대로 사용한다. 앞6개는 필수, 뒤3개는 선택이며 생략 시 False/False/None이다.
+
+| 열 | 값 |
+| --- | --- |
+| student_uid | 서버의 불변 학생 UID (이름/변동 학번 추측 금지) |
+| confirmation_number | 공급자 내에서 활동 행을 유일하게 식별하는 **불변 외부 ID**. 여러 활동이 담긴 확인서라면 확인서ID:활동ID처럼 행별 ID로 정규화 |
+| title | 활동명, 최대200자 |
+| organization | 기관명, 최대150자 |
+| activity_date | Excel 날짜 또는 YYYY-MM-DD |
+| approved_hours | 0.5~8h, 0.5h 단위 |
+| verified_is_holiday | 교사가 확인한 휴일 여부 |
+| verified_has_no_classes | 교사가 확인한 수업 없는 날 여부 |
+| verified_special_reason | 교사가 확인한 평일 예외 사유, 최대255자 |
+
+중복 키는 학생ID+공급자+불변 외부ID의 SHA-256이다. 제목/날짜/시간을 바꿔 재업로드해도 같은 ID는 재반영되지 않는다. 공급자 간 다른 외부ID가 같은 실세계 활동인지의 진위 판단은 담당 교사의 업무이며 자동 진위 검증을 제공하지 않는다. 학생 UID는 토큰의 서버측 미리보기 데이터에서만 사용하고 응답/감사에는 노출하지 않는다.
+
+### 배포·마이그레이션
+
+현재 DDL은 38테이블이며 신규 `volunteer_criteria`, `volunteer_import_entries`, `merit_rules.description`을 포함한다. 기존 DB는 원격 develop의 `0003_user_policy_consents`에서 `alembic upgrade head`로 `0003_partc_criteria_imports`를 적용한다. 최신 databases_v2.sql로 신규 초기화했다면 `alembic stamp head`를 사용한다. 0003은 최신 DDL에 이미 존재하는 필드/테이블도 처리하며 실제 MySQL에서 upgrade/downgrade/upgrade를 검증한다. downgrade는 신규 설정/중복 이력을 삭제하므로 운영 롤백 전 별도 백업이 필요하다. core 변경은 모든 정상 XLSX가 `.tmp` 확장자 때문에 거부되던 공통 결함을 수정한 최소 스트림 전달 변경뿐이다.

@@ -4,8 +4,10 @@ tests/test_part_a_routes.py - Part A 20개 API(+ /health) 통합 엔드포인트
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from datetime import UTC
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict
+from typing import Any
 
 import httpx
 import pytest
@@ -88,6 +90,7 @@ async def test_auth_login_refresh_rtr_logout_me(api_client: httpx.AsyncClient) -
     r_ref = await api_client.post("/api/v2/auth/refresh", json={"refresh_token": refresh})
     assert r_ref.status_code == 200
     new_access = r_ref.json()["data"]["access_token"]
+    assert new_access
     assert r_ref.json()["data"]["refresh_token"] != refresh
 
     # 5. Reusing old refresh -> 401 TOKEN_REVOKED + invalidates new_access too
@@ -160,13 +163,14 @@ async def test_otp_forgot_password_email_and_password_change(
     # Relogin & change email with OTP
     r_l2 = await api_client.post("/api/v2/auth/login", json={"username": "student21", "password": "NewStudentPass7!"})
     tok2 = r_l2.json()["data"]["access_token"]
+    stu_uuid = r_l2.json()["data"]["user"]["uuid"]
     r_send_em = await api_client.post(
         "/api/v2/auth/send-otp",
         headers={"Authorization": f"Bearer {tok2}"},
         json={"email": "student21_new@bssm.hs.kr", "purpose": "email_change"},
     )
     assert r_send_em.status_code == 200
-    em_otp = await raw_redis.get("otp:email_change:student21_new@bssm.hs.kr")
+    em_otp = await raw_redis.get(f"otp:email_change:{stu_uuid}:student21_new@bssm.hs.kr")
     r_ver_em = await api_client.post(
         "/api/v2/auth/verify-otp",
         headers={"Authorization": f"Bearer {tok2}"},
@@ -248,6 +252,10 @@ async def test_register_single_transaction_and_bug9_rollback(
             "name": "만료자",
             "email": "newstu00@bssm.hs.kr",
             "register_token": tok0,
+            "terms_agreed": True,
+            "terms_version": "2026-12-21",
+            "privacy_agreed": True,
+            "privacy_version": "2026-12-21",
         },
     )
     assert r_exp.status_code == 404
@@ -264,10 +272,15 @@ async def test_register_single_transaction_and_bug9_rollback(
             "name": "신규생",
             "email": "newstu01@bssm.hs.kr",
             "register_token": tok1_fail,
+            "terms_agreed": True,
+            "terms_version": "2026-12-21",
+            "privacy_agreed": True,
+            "privacy_version": "2026-12-21",
         },
     )
     assert r_fail.status_code == 500
     assert not any(u["id"] == "newstu01" for u in db_state.users)
+    assert db_state.user_policy_consents == []
     assert db_state.invitations[0]["is_used"] is False and db_state.invitations[0]["used_count"] == 0
 
     # Reusing consumed register_token -> 401
@@ -281,6 +294,10 @@ async def test_register_single_transaction_and_bug9_rollback(
             "name": "신규생",
             "email": "newstu01@bssm.hs.kr",
             "register_token": tok1_fail,
+            "terms_agreed": True,
+            "terms_version": "2026-12-21",
+            "privacy_agreed": True,
+            "privacy_version": "2026-12-21",
         },
     )
     assert r_reuse_tok.status_code == 401
@@ -296,17 +313,26 @@ async def test_register_single_transaction_and_bug9_rollback(
             "name": "신규생",
             "email": "newstu01@bssm.hs.kr",
             "register_token": tok1_ok,
+            "terms_agreed": True,
+            "terms_version": "2026-12-21",
+            "privacy_agreed": True,
+            "privacy_version": "2026-12-21",
         },
     )
     assert r_ok.status_code == 201
     assert db_state.invitations[0]["is_used"] is True
-    assert any(u["id"] == "newstu01" for u in db_state.users)
+    created_user = next(u for u in db_state.users if u["id"] == "newstu01")
+    consents = [c for c in db_state.user_policy_consents if c["user_uuid"] == created_user["uuid"]]
+    assert {(c["policy_type"], c["policy_version"]) for c in consents} == {
+        ("TERMS", "2026-12-21"),
+        ("PRIVACY", "2026-12-21"),
+    }
     created_stu = next(s for s in db_state.students if s["email"] == "newstu01@bssm.hs.kr")
     created_rec = next(r for r in db_state.student_academic_records if r["student_id"] == created_stu["student_id"])
     assert (created_rec["grade"], created_rec["class"], created_rec["number"]) == (0, 0, 0)
 
     # 4. target_year=None invitation succeeds without 500 crash
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     db_state.invitations.append(
         {
@@ -317,7 +343,7 @@ async def test_register_single_transaction_and_bug9_rollback(
             "max_uses": 1,
             "used_count": 0,
             "is_used": False,
-            "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            "expires_at": datetime.now(UTC) + timedelta(days=7),
             "revoked_at": None,
         }
     )
@@ -331,6 +357,10 @@ async def test_register_single_transaction_and_bug9_rollback(
             "name": "무연도",
             "email": "newstu02@bssm.hs.kr",
             "register_token": tok2,
+            "terms_agreed": True,
+            "terms_version": "2026-12-21",
+            "privacy_agreed": True,
+            "privacy_version": "2026-12-21",
         },
     )
     assert r_null_yr.status_code == 201
@@ -347,6 +377,10 @@ async def test_register_single_transaction_and_bug9_rollback(
                 "name": "제한자",
                 "email": f"rluser{idx}@bssm.hs.kr",
                 "register_token": "invalid-tok",
+                "terms_agreed": True,
+                "terms_version": "2026-12-21",
+                "privacy_agreed": True,
+                "privacy_version": "2026-12-21",
             },
         )
         if resp.status_code == 429:

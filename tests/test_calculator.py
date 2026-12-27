@@ -5,6 +5,7 @@ tests/test_calculator.py - DATA-01 배점·졸업 인증 엔진(services/calcula
 from __future__ import annotations
 
 from decimal import Decimal
+
 import pytest
 
 from core.exceptions import AppException, ErrorCode
@@ -27,11 +28,11 @@ from services.calculator import (
 
 
 def test_to_decimal_safe_against_none_nan_and_invalid_default() -> None:
-    assert to_decimal(None, "None") == Decimal("0")
-    assert to_decimal("", "invalid") == Decimal("0")
-    assert to_decimal("NaN", "5") == Decimal("5")
-    assert to_decimal("Infinity", "5") == Decimal("5")
-    assert to_decimal(True, "3") == Decimal("3")
+    assert to_decimal(None, "None") == Decimal(0)
+    assert to_decimal("", "invalid") == Decimal(0)
+    assert to_decimal("NaN", "5") == Decimal(5)
+    assert to_decimal("Infinity", "5") == Decimal(5)
+    assert to_decimal(True, "3") == Decimal(3)
     assert to_decimal("12.34") == Decimal("12.34")
 
 
@@ -43,18 +44,18 @@ def test_parse_grade_and_numeric_score_no_false_positives() -> None:
     assert parse_grade("S") == "S"
 
     # 날짜 및 학년/반/번 제거 후 점수 정확 추출
-    assert parse_numeric_score("2026-03-01 2학년 1반 95점") == Decimal("95")
+    assert parse_numeric_score("2026-03-01 2학년 1반 95점") == Decimal(95)
     assert parse_numeric_score("3차 대회 87.5점 획득") == Decimal("87.5")
 
 
 def test_match_range_condition_compound_bounds() -> None:
-    assert _match_range_condition(Decimal("80"), "70이상~89이하") is True
-    assert _match_range_condition(Decimal("95"), "70이상~89이하") is False
-    assert _match_range_condition(Decimal("65"), "70이상~89이하") is False
-    assert _match_range_condition(Decimal("75"), "70<=x<=89") is True
-    assert _match_range_condition(Decimal("90"), "70<=x<=89") is False
-    assert _match_range_condition(Decimal("89"), "70이상90미만") is True
-    assert _match_range_condition(Decimal("90"), "70이상90미만") is False
+    assert _match_range_condition(Decimal(80), "70이상~89이하") is True
+    assert _match_range_condition(Decimal(95), "70이상~89이하") is False
+    assert _match_range_condition(Decimal(65), "70이상~89이하") is False
+    assert _match_range_condition(Decimal(75), "70<=x<=89") is True
+    assert _match_range_condition(Decimal(90), "70<=x<=89") is False
+    assert _match_range_condition(Decimal(89), "70이상90미만") is True
+    assert _match_range_condition(Decimal(90), "70이상90미만") is False
 
 
 def test_tiered_decay_no_double_decay_and_lookup_table_sorting() -> None:
@@ -186,11 +187,19 @@ def test_student_and_cumulative_certification_net_demerits_lowercase_appeal_and_
         {"type": "demerit", "points": 2, "is_reflected": True, "is_deleted": False},
         {"type": "+", "points": 5, "is_reflected": True, "is_deleted": False},
     ]
+    # 순벌점만 달라지는 졸업 판정을 위해 나머지 네 영역도 달성한다.
+    for aid in range(2, 6):
+        areas.append({
+            "area_id": aid, "name": str(aid), "max_score": 100,
+            "thresholds": {"s_threshold_pct": 90, "a_threshold_pct": 80, "b_threshold_pct": 70},
+        })
+        submissions.append({"area_id": aid, "item_id": aid, "status_code": 3, "granted_score": 80})
     volunteers = [
         {"status": "APPROVED", "approved_hours": 90, "is_counted_as_volunteer": True, "is_disciplinary": False}
     ]
 
-    res = calculate_student_certification(areas, submissions, merits, student_grade=2)
+    thresholds = {1: {"s_threshold_pct": 90, "a_threshold_pct": 80, "b_threshold_pct": 70}}
+    res = calculate_student_certification(areas, submissions, merits, student_grade=2, thresholds_by_area=thresholds)
     assert res["areas"][0]["score"] == 85.0
     assert res["pendingCount"] == 1
     assert res["areas"][0]["pendingCount"] == 1
@@ -200,7 +209,7 @@ def test_student_and_cumulative_certification_net_demerits_lowercase_appeal_and_
     assert res["totalMeritScore"] == 3.0
 
     # 순벌점 0이므로 졸업 인증 통과 (기존 activeDemerits <= 0 버그 시 False 오판)
-    cum_ok = calculate_cumulative_certification(areas, submissions, merits, volunteers)
+    cum_ok = calculate_cumulative_certification(areas, submissions, merits, volunteers, thresholds_by_area=thresholds)
     assert cum_ok["demeritRequirementMet"] is True
     assert cum_ok["graduationCertEligible"] is True
 
@@ -209,14 +218,27 @@ def test_student_and_cumulative_certification_net_demerits_lowercase_appeal_and_
         {"type": "demerit", "points": 5, "is_reflected": True, "is_deleted": False},
         {"type": "merit", "points": 2, "is_reflected": True, "is_deleted": False},
     ]
-    cum_fail = calculate_cumulative_certification(areas, submissions, bad_merits, volunteers)
+    cum_fail = calculate_cumulative_certification(
+        areas, submissions, bad_merits, volunteers, thresholds_by_area=thresholds
+    )
     assert cum_fail["netDemerits"] == 3.0
     assert cum_fail["demeritRequirementMet"] is False
     assert cum_fail["graduationCertEligible"] is False
 
     # 동적 등급 경계 확인
-    assert calculate_area_grade(85, 100) == "A"
-    assert calculate_area_grade(90, 100, {"s_threshold_pct": 90, "s_min_score": 95}) == "A"
+    assert calculate_area_grade(85, 100, thresholds[1]) == "A"
+    assert calculate_area_grade(90, 100, {**thresholds[1], "s_min_score": 95}) == "A"
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(
+    "thresholds",
+    [None, {}, {"s_threshold_pct": 90}, {"s_threshold_pct": 80, "a_threshold_pct": 90, "b_threshold_pct": 70}],
+)
+def test_missing_or_invalid_thresholds_fail_closed(thresholds) -> None:
+    with pytest.raises(AppException) as exc:
+        calculate_area_grade(90, 100, thresholds, strict_thresholds=True)
+    assert exc.value.error_code == ErrorCode.CONFLICT
 
 
 @pytest.mark.asyncio

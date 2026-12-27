@@ -4,10 +4,13 @@ routers/auth.py - Part A 인증 · 세션 · OTP · 회원가입 엔드포인트
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import secrets
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -29,13 +32,14 @@ from core.authorization import (
 )
 from core.circuit_breaker import StrictRedisWrapper
 from core.config import get_settings
-from core.database import get_db, get_redis
+from core.database import acquire_db, get_db, get_redis, restore_autocommit_or_close, rollback_or_close
 from core.email import mask_email, send_otp_email, validate_email_format
-from core.exceptions import AppException, ErrorCode
+from core.exceptions import AppException, ErrorCode, RedisUnavailableError
 from core.security import (
     TokenPurpose,
     blacklist_token,
     check_rate_limit,
+    constant_time_equals,
     consume_one_time_key,
     consume_refresh_token_rtr,
     create_access_token,
@@ -45,10 +49,13 @@ from core.security import (
     ensure_password_complexity,
     get_client_ip,
     hash_password,
+    increment_counter_with_ttl,
+    is_ip_in_allowlist,
     revoke_all_user_tokens,
     revoke_single_refresh_token,
-    revoke_user_refresh_tokens,
+    sha256_hex,
     store_refresh_token,
+    touch_session_activity,
     verify_and_track_otp_attempt,
     verify_dummy_password,
     verify_password,
@@ -66,19 +73,50 @@ from schemas.auth import (
     VerifyOtpRequest,
 )
 from schemas.common import SrFormat, now_kst_iso
+from services.account_imports import INVITE_ONLY_MARKER
 
 auth_router = APIRouter(prefix="/auth", tags=["Part A - Platform & Auth"])
+logger = logging.getLogger("meister.auth")
 _optional_bearer = HTTPBearer(auto_error=False)
 
 
-def _cursor_kwargs() -> Dict[str, Any]:
+def _cursor_kwargs() -> dict[str, Any]:
     return {"cursor": DictCursor} if DictCursor is not None else {}
 
 
-async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, Any]:
+async def _handle_password_verify_failure(
+    conn: Any,
+    redis: StrictRedisWrapper,
+    actor: Actor,
+    *,
+    action_type: AuditAction,
+    client_ip: str,
+) -> None:
+    """인증된 사용자의 현재 비밀번호 확인 실패 누적 시 5회 도달하면 전 세션을 무효화합니다."""
+    fail_count = await increment_counter_with_ttl(redis, f"pw_verify_fail:{actor.uuid}", 900)
+    await record_audit_log(
+        conn,
+        actor=actor,
+        action_type=action_type,
+        target_type="users",
+        target_id=actor.uuid,
+        target_name=actor.name,
+        ip_address=client_ip,
+        details={"fail_count": fail_count},
+    )
+    if fail_count >= 5:
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
+        raise AppException(
+            ErrorCode.RATE_LIMIT_EXCEEDED,
+            "비밀번호 확인 실패 횟수를 초과하여 보안상 세션이 만료되었습니다. 다시 로그인해주세요.",
+        )
+    raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+
+
+async def _load_login_profile(conn: Any, user_row: dict[str, Any]) -> dict[str, Any]:
     role_str = normalize_role(user_row["role"])
     role_code = role_to_code(role_str)
-    profile: Dict[str, Any] = {
+    profile: dict[str, Any] = {
         "uuid": user_row["uuid"],
         "id": user_row["id"],
         "name": user_row["id"],
@@ -99,27 +137,28 @@ async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, 
                 (user_row["uuid"],),
             )
             st = await cur.fetchone()
-            if st:
-                profile["student_id"] = st["student_id"]
-                profile["name"] = st["name"]
-                if not profile["email"]:
-                    profile["email"] = st.get("email")
-                await cur.execute(
-                    """
-                    SELECT sar.grade, sar.class AS class_no, sar.number
-                    FROM student_academic_records sar
-                    JOIN academic_years ay ON sar.year_id = ay.year_id
-                    WHERE sar.student_id = %s
-                    ORDER BY ay.is_activated DESC, ay.year DESC
-                    LIMIT 1
-                    """,
-                    (st["student_id"],),
-                )
-                rec = await cur.fetchone()
-                if rec:
-                    profile["grade"] = rec.get("grade")
-                    profile["class_no"] = rec.get("class_no")
-                    profile["number"] = rec.get("number")
+            if not st:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 학생 계정입니다.")
+            profile["student_id"] = st["student_id"]
+            profile["name"] = st["name"]
+            if not profile["email"]:
+                profile["email"] = st.get("email")
+            await cur.execute(
+                """
+                SELECT sar.grade, sar.class AS class_no, sar.number
+                FROM student_academic_records sar
+                JOIN academic_years ay ON sar.year_id = ay.year_id
+                WHERE sar.student_id = %s
+                ORDER BY ay.is_activated DESC, ay.year DESC
+                LIMIT 1
+                """,
+                (st["student_id"],),
+            )
+            rec = await cur.fetchone()
+            if rec:
+                profile["grade"] = rec.get("grade")
+                profile["class_no"] = rec.get("class_no")
+                profile["number"] = rec.get("number")
         else:
             await cur.execute(
                 """
@@ -131,6 +170,8 @@ async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, 
                 (user_row["uuid"],),
             )
             tc = await cur.fetchone()
+            if role_str == "teacher" and not tc:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 교사 계정입니다.")
             if tc:
                 t_id = tc["teachers_id"]
                 profile["teacher_id"] = t_id
@@ -138,9 +179,10 @@ async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, 
                 if not profile["email"]:
                     profile["email"] = tc.get("email")
 
-                position = (tc.get("position") or "일반교사").strip()
-                t_grade = tc.get("grade")
-                t_class = tc.get("class_no")
+                # 현 활성 학년도 teacher_yearly_assignments가 없으면 구 직책/학급으로 폴백하지 않음
+                position = "일반교사"
+                t_grade = None
+                t_class = None
 
                 await cur.execute(
                     """
@@ -154,12 +196,14 @@ async def _load_login_profile(conn: Any, user_row: Dict[str, Any]) -> Dict[str, 
                 )
                 tya = await cur.fetchone()
                 if tya:
-                    position = (tya.get("position") or position).strip()
+                    position = (tya.get("position") or "일반교사").strip()
                     t_grade = tya.get("grade")
                     t_class = tya.get("class_no")
 
                 if position not in VALID_TEACHER_POSITIONS:
                     position = "일반교사"
+                    t_grade = None
+                    t_class = None
 
                 await cur.execute(
                     "SELECT permission_code FROM teacher_delegated_permissions WHERE teacher_id = %s",
@@ -182,7 +226,7 @@ async def login(
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-01] 사용자 로그인 (IP Rate Limit, DUMMY_HASH 타이밍 방어, Access+Refresh 발급)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:login:{client_ip}", limit=20, window_seconds=60)
@@ -201,34 +245,119 @@ async def login(
         u_row = await cur.fetchone()
 
     if not u_row or bool(u_row.get("is_deleted")):
+        # 미존재/삭제 계정에도 동일 5회 잠금(429) 정책을 적용해 429/401 기반 계정 열거 오라클을 제거합니다.
+        ident_hash = sha256_hex(identifier.lower())
+        ghost_lockout_key = f"login_lockout:unknown:{ident_hash}"
+        ghost_fail_key = f"login_fail:unknown:{ident_hash}"
+        if await redis.get(ghost_lockout_key):
+            await verify_dummy_password(req.password)
+            await record_audit_log(
+                conn,
+                actor={"uuid": None, "id": None, "role": "anonymous"},
+                action_type=AuditAction.LOGIN_FAILED,
+                target_type="users",
+                target_id=f"unknown:{ident_hash[:16]}",
+                ip_address=client_ip,
+                details={"locked": True},
+            )
+            raise AppException(
+                ErrorCode.RATE_LIMIT_EXCEEDED,
+                "로그인 실패 횟수를 초과하여 계정이 일시 잠금되었습니다. 15분 후 다시 시도해주세요.",
+            )
         await verify_dummy_password(req.password)
+        ghost_fail_count = await increment_counter_with_ttl(redis, ghost_fail_key, 900)
+        if ghost_fail_count >= 5:
+            await redis.setex(ghost_lockout_key, 900, "1")
+        await record_audit_log(
+            conn,
+            actor={"uuid": None, "id": None, "role": "anonymous"},
+            action_type=AuditAction.LOGIN_FAILED,
+            target_type="users",
+            target_id=f"unknown:{ident_hash[:16]}",
+            ip_address=client_ip,
+            details={"fail_count": ghost_fail_count},
+        )
+        if ghost_fail_count >= 5:
+            raise AppException(
+                ErrorCode.RATE_LIMIT_EXCEEDED,
+                "로그인 실패 횟수를 초과하여 계정이 일시 잠금되었습니다. 15분 후 다시 시도해주세요.",
+            )
         raise AppException(ErrorCode.UNAUTHORIZED, "아이디 또는 비밀번호가 일치하지 않습니다.")
+
+    role_str = normalize_role(u_row["role"])
+    cfg = get_settings()
+    if role_str == "admin" and cfg.ADMIN_ALLOWED_IPS and not is_ip_in_allowlist(client_ip, cfg.ADMIN_ALLOWED_IPS):
+        # H-02: 비인가 IP의 관리자 로그인 시 비밀번호 일치 여부와 무관하게 타이밍 균일화 후 일괄 차단
+        await verify_dummy_password(req.password)
+        await record_audit_log(
+            conn,
+            actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
+            action_type=AuditAction.ADMIN_IP_DENIED,
+            target_type="admin_access",
+            target_id=request.url.path,
+            ip_address=client_ip,
+            details={"path": request.url.path, "method": request.method},
+        )
+        raise AppException(
+            ErrorCode.UNAUTHORIZED,
+            "아이디 또는 비밀번호가 일치하지 않습니다.",
+        )
+
+    lockout_key = f"login_lockout:{u_row['uuid']}"
+    fail_count_key = f"login_fail:{u_row['uuid']}"
+    if await redis.get(lockout_key):
+        await verify_dummy_password(req.password)
+        await record_audit_log(
+            conn,
+            actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
+            action_type=AuditAction.LOGIN_FAILED,
+            target_type="users",
+            target_id=u_row["uuid"],
+            ip_address=client_ip,
+            details={"locked": True},
+        )
+        raise AppException(
+            ErrorCode.RATE_LIMIT_EXCEEDED,
+            "로그인 실패 횟수를 초과하여 계정이 일시 잠금되었습니다. 15분 후 다시 시도해주세요.",
+        )
 
     valid = await verify_password(req.password, u_row.get("password"))
     if not valid:
+        fail_count = await increment_counter_with_ttl(redis, fail_count_key, 900)
+        if fail_count >= 5:
+            await redis.setex(lockout_key, 900, "1")
         await record_audit_log(
             conn,
-            actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": normalize_role(u_row["role"])},
+            actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
             action_type="LOGIN_FAILED",
             target_type="users",
             target_id=u_row["uuid"],
             ip_address=client_ip,
         )
+        if fail_count >= 5:
+            raise AppException(
+                ErrorCode.RATE_LIMIT_EXCEEDED,
+                "로그인 실패 횟수를 초과하여 계정이 일시 잠금되었습니다. 15분 후 다시 시도해주세요.",
+            )
         raise AppException(ErrorCode.UNAUTHORIZED, "아이디 또는 비밀번호가 일치하지 않습니다.")
 
-    role_str = normalize_role(u_row["role"])
-    cfg = get_settings()
+    user_profile = await _load_login_profile(conn, u_row)
+    await redis.delete(fail_count_key, lockout_key)
+
     access_jti = str(uuid.uuid4())
     refresh_jti = str(uuid.uuid4())
+    sid = str(uuid.uuid4())
 
     access_token = create_access_token(
         u_row["uuid"],
         login_id=u_row["id"],
         role=role_str,
         jti=access_jti,
+        extra_claims={"sid": sid},
     )
-    refresh_token = create_refresh_token(u_row["uuid"], jti=refresh_jti)
+    refresh_token = create_refresh_token(u_row["uuid"], jti=refresh_jti, extra_claims={"sid": sid})
     await store_refresh_token(redis, u_row["uuid"], refresh_jti)
+    await touch_session_activity(redis, access_jti, cfg.ACCESS_TOKEN_EXPIRE_MINUTES * 60, sid=sid)
 
     async with conn.cursor(**_cursor_kwargs()) as cur:
         await cur.execute(
@@ -236,7 +365,6 @@ async def login(
             (u_row["uuid"],),
         )
 
-    user_profile = await _load_login_profile(conn, u_row)
     await record_audit_log(
         conn,
         actor=user_profile,
@@ -264,9 +392,8 @@ async def login(
 async def refresh_session(
     req: RefreshRequest,
     request: Request,
-    conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-02] Refresh Token Rotation(RTR) 원자적 소비 및 재발급."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:refresh:{client_ip}", limit=30, window_seconds=60)
@@ -275,39 +402,108 @@ async def refresh_session(
     user_uuid = str(payload["sub"])
     old_jti = str(payload["jti"])
     token_iat = float(payload["iat"])
-
-    await consume_refresh_token_rtr(redis, user_uuid, old_jti, token_iat=token_iat)
-
-    async with conn.cursor(**_cursor_kwargs()) as cur:
-        await cur.execute(
-            """
-            SELECT uuid, id, role, is_deleted
-            FROM users
-            WHERE uuid = %s AND is_deleted = FALSE
-            LIMIT 1
-            """,
-            (user_uuid,),
-        )
-        u_row = await cur.fetchone()
-
-    if not u_row:
-        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 사용자 계정입니다.")
-
-    role_str = normalize_role(u_row["role"])
+    sid = str(payload.get("sid") or old_jti)
     cfg = get_settings()
-    new_access_token = create_access_token(user_uuid, login_id=u_row["id"], role=role_str)
-    new_refresh_jti = str(uuid.uuid4())
-    new_refresh_token = create_refresh_token(user_uuid, jti=new_refresh_jti)
-    await store_refresh_token(redis, user_uuid, new_refresh_jti)
 
-    await record_audit_log(
-        conn,
-        actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
-        action_type="TOKEN_REFRESH",
-        target_type="users",
-        target_id=user_uuid,
-        ip_address=get_client_ip(request),
-    )
+    # 1단계: 이미 소비된(탈취·재사용) RT가 유휴 만료로 우회되지 않도록 재사용/전역 폐기 여부를 먼저 확인
+    if await redis.get(f"refresh_token_used:{user_uuid}:{old_jti}"):
+        await revoke_all_user_tokens(redis, user_uuid)
+        raise AppException(ErrorCode.TOKEN_REVOKED, "보안 조치로 세션이 무효화되었습니다. 다시 로그인해주세요.")
+    revoked_at_raw = await redis.get(f"user_token_revoked_at:{user_uuid}")
+    if revoked_at_raw is not None and token_iat <= float(revoked_at_raw):
+        raise AppException(ErrorCode.TOKEN_REVOKED, "보안 조치로 세션이 무효화되었습니다. 다시 로그인해주세요.")
+
+    # 2단계: 유효 미소비 RT에 대해서만 세션 패밀리(sid) 단위 유휴 만료 검사
+    if cfg.SESSION_IDLE_TIMEOUT_MINUTES > 0:
+        last_raw = await redis.get(f"session_family_last_active:{sid}")
+        if last_raw is not None:
+            last_str = (last_raw.decode("utf-8") if isinstance(last_raw, bytes) else str(last_raw)).strip()
+            try:
+                last_ts = float(last_str)
+            except ValueError as exc:
+                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않은 세션 상태입니다. 다시 로그인해주세요.") from exc
+        else:
+            last_ts = token_iat
+        if time.time() - last_ts > cfg.SESSION_IDLE_TIMEOUT_MINUTES * 60:
+            await revoke_single_refresh_token(redis, user_uuid, old_jti)
+            await redis.delete(f"session_family_last_active:{sid}")
+            raise AppException(
+                ErrorCode.UNAUTHORIZED,
+                "일정 시간 동안 활동이 없어 자동으로 접속이 차단되었습니다. 다시 로그인해주세요.",
+            )
+
+    # 3단계: DB 활성·관리자 IP 검증 통과 직후 RTR 원자적 소비 수행
+    async with acquire_db(request=request) as conn:
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            await cur.execute(
+                """
+                SELECT uuid, id, role, is_deleted
+                FROM users
+                WHERE uuid = %s AND is_deleted = FALSE
+                LIMIT 1
+                """,
+                (user_uuid,),
+            )
+            u_row = await cur.fetchone()
+
+        if not u_row:
+            raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 사용자 계정입니다.")
+
+        role_str = normalize_role(u_row["role"])
+        if role_str == "admin" and cfg.ADMIN_ALLOWED_IPS and not is_ip_in_allowlist(client_ip, cfg.ADMIN_ALLOWED_IPS):
+            await record_audit_log(
+                conn,
+                actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
+                action_type=AuditAction.ADMIN_IP_DENIED,
+                target_type="admin_access",
+                target_id=request.url.path,
+                ip_address=client_ip,
+                details={"path": request.url.path, "method": request.method},
+            )
+            raise AppException(
+                ErrorCode.FORBIDDEN,
+                "허용되지 않은 IP 주소에서는 관리자 기능에 접근할 수 없습니다.",
+            )
+
+        async with conn.cursor(**_cursor_kwargs()) as cur:
+            if role_str == "student":
+                await cur.execute(
+                    "SELECT student_id FROM students WHERE uuid = %s AND COALESCE(is_deleted, FALSE) = FALSE LIMIT 1",
+                    (user_uuid,),
+                )
+                if not await cur.fetchone():
+                    raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 학생 계정입니다.")
+            elif role_str == "teacher":
+                await cur.execute(
+                    "SELECT teachers_id FROM teachers WHERE uuid = %s AND COALESCE(is_deleted, FALSE) = FALSE LIMIT 1",
+                    (user_uuid,),
+                )
+                if not await cur.fetchone():
+                    raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 교사 계정입니다.")
+
+        await consume_refresh_token_rtr(redis, user_uuid, old_jti, token_iat=token_iat)
+
+        new_access_jti = str(uuid.uuid4())
+        new_access_token = create_access_token(
+            user_uuid,
+            login_id=u_row["id"],
+            role=role_str,
+            jti=new_access_jti,
+            extra_claims={"sid": sid},
+        )
+        new_refresh_jti = str(uuid.uuid4())
+        new_refresh_token = create_refresh_token(user_uuid, jti=new_refresh_jti, extra_claims={"sid": sid})
+        await store_refresh_token(redis, user_uuid, new_refresh_jti)
+        await touch_session_activity(redis, new_access_jti, cfg.ACCESS_TOKEN_EXPIRE_MINUTES * 60, sid=sid)
+
+        await record_audit_log(
+            conn,
+            actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": role_str},
+            action_type="TOKEN_REFRESH",
+            target_type="users",
+            target_id=user_uuid,
+            ip_address=client_ip,
+        )
 
     return SrFormat.ok(
         data={
@@ -323,24 +519,25 @@ async def refresh_session(
 @auth_router.post("/logout")
 async def logout(
     request: Request,
-    req: Optional[LogoutRequest] = Body(default=None),
+    req: LogoutRequest | None = Body(default=None),
     actor: Actor = Depends(get_current_user_allow_must_change),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
-    """[AUTH-03] Access Token JTI 블랙리스트 등록 및 세션 로그아웃."""
-    remaining_ttl = max(1, int(actor.exp - time.time()))
-    await blacklist_token(redis, actor.jti, remaining_ttl)
-
+) -> dict[str, Any]:
+    """[AUTH-03] Access Token JTI 블랙리스트 등록 및 세션 로그아웃 (전체 로그아웃 시 user_token_revoked_at 전역 무효화)."""
+    await check_rate_limit(redis, f"rate_limit:logout:{actor.uuid}", limit=30, window_seconds=60)
     if req and req.refresh_token:
-        try:
-            r_payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
-            if str(r_payload.get("sub")) == actor.uuid:
-                await revoke_single_refresh_token(redis, actor.uuid, str(r_payload["jti"]))
-        except AppException:
-            pass
+        r_payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
+        if str(r_payload.get("sub")) != actor.uuid:
+            raise AppException(ErrorCode.UNAUTHORIZED, "리프레시 토큰의 소유자가 일치하지 않습니다.")
+        remaining_ttl = max(1, int(actor.exp - time.time()))
+        await blacklist_token(redis, actor.jti, remaining_ttl)
+        await revoke_single_refresh_token(redis, actor.uuid, str(r_payload["jti"]))
+        for target_sid in {str(r_payload.get("sid") or "").strip(), str(getattr(actor, "sid", "") or "").strip()}:
+            if target_sid:
+                await redis.delete(f"session_family_last_active:{target_sid}")
     else:
-        await revoke_user_refresh_tokens(redis, actor.uuid)
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
 
     await record_audit_log(
         conn,
@@ -357,9 +554,11 @@ async def logout(
 @auth_router.get("/me")
 async def get_me(
     actor: Actor = Depends(get_current_user_allow_must_change),
-) -> Dict[str, Any]:
+    redis: StrictRedisWrapper = Depends(get_redis),
+) -> dict[str, Any]:
     """[AUTH-04] 현재 로그인 사용자 프로필 조회 (must_change_password=TRUE에서도 접근 가능)."""
-    data: Dict[str, Any] = {
+    await check_rate_limit(redis, f"rate_limit:me:{actor.uuid}", limit=120, window_seconds=60)
+    data: dict[str, Any] = {
         "uuid": actor.uuid,
         "id": actor.id,
         "name": actor.name,
@@ -395,10 +594,9 @@ async def get_me(
 async def send_otp(
     req: SendOtpRequest,
     request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
-    conn: Any = Depends(get_db),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-05] 이메일 OTP 6자리 인증번호 발송 (60초 쿨다운, IP 10회/분)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:otp:{client_ip}", limit=10, window_seconds=60)
@@ -409,40 +607,171 @@ async def send_otp(
 
     user_name = "사용자"
     should_dispatch = True
-    if req.purpose == "email_change":
-        if not credentials or not credentials.credentials:
-            raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
-        actor = await authenticate_bearer_token(
-            token=credentials.credentials,
-            conn=conn,
-            redis=redis,
-            request=request,
-            allow_must_change=False,
-        )
-        user_name = actor.name
-    elif req.purpose == "forgot_password":
-        async with conn.cursor(**_cursor_kwargs()) as cur:
-            await cur.execute(
-                "SELECT uuid, id FROM users WHERE email = %s AND is_deleted = FALSE LIMIT 1",
-                (email,),
-            )
-            u_row = await cur.fetchone()
-        if not u_row:
-            # SEC-06: 계정 존재 여부 열거(404) 방지를 위해 성공과 동일한 200 응답 반환
-            should_dispatch = False
-        else:
-            user_name = u_row["id"]
+    email_change_actor: Actor | None = None
+    inv_code = (req.invitation_code or "").strip().upper() if req.purpose == "register" else ""
+    admin_code = (req.admin_registration_code or "").strip() if req.purpose == "register" else ""
+    req_name = (req.name or "").strip() if req.purpose == "register" else ""
+    has_student_fields = req.purpose == "register" and (
+        req.student_number is not None
+        or (req.grade is not None and req.class_no is not None and req.number is not None)
+        or req.roster_role == "student"
+    )
+    has_teacher_fields = (
+        req.purpose == "register"
+        and not has_student_fields
+        and (req.roster_role == "teacher" or bool(req_name))
+    )
+    if req.purpose in ("email_change", "forgot_password") or (
+        req.purpose == "register" and (inv_code or admin_code or has_student_fields or has_teacher_fields)
+    ):
+        async with acquire_db(request=request) as conn:
+            if req.purpose == "email_change":
+                if not credentials or not credentials.credentials:
+                    raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
+                email_change_actor = await authenticate_bearer_token(
+                    token=credentials.credentials,
+                    conn=conn,
+                    redis=redis,
+                    request=request,
+                    allow_must_change=False,
+                )
+                user_name = email_change_actor.name
+            elif req.purpose == "register" and inv_code:
+                async with conn.cursor(**_cursor_kwargs()) as cur:
+                    await cur.execute(
+                        """
+                        SELECT invitation_id FROM invitations
+                        WHERE code = %s AND is_used = FALSE AND revoked_at IS NULL
+                          AND expires_at > NOW() AND used_count < max_uses
+                        LIMIT 1
+                        """,
+                        (inv_code,),
+                    )
+                    if not await cur.fetchone():
+                        raise AppException(ErrorCode.NOT_FOUND, "유효하지 않거나 만료된 초대 코드입니다.")
+            elif req.purpose == "register" and admin_code:
+                cfg = get_settings()
+                if cfg.ADMIN_ALLOWED_IPS and not is_ip_in_allowlist(client_ip, cfg.ADMIN_ALLOWED_IPS):
+                    await record_audit_log(
+                        conn,
+                        actor={"uuid": None, "id": email, "role": "anonymous"},
+                        action_type=AuditAction.ADMIN_IP_DENIED,
+                        target_type="admin_access",
+                        target_id=request.url.path,
+                        ip_address=client_ip,
+                        details={"path": request.url.path, "method": request.method},
+                    )
+                    raise AppException(
+                        ErrorCode.FORBIDDEN,
+                        "허용되지 않은 IP 주소에서는 관리자 기능에 접근할 수 없습니다.",
+                    )
+                expected_admin_code = (cfg.ADMIN_REGISTRATION_CODE or "").strip()
+                if not expected_admin_code or not constant_time_equals(admin_code, expected_admin_code):
+                    await record_audit_log(
+                        conn,
+                        actor={"uuid": None, "id": email, "role": "anonymous"},
+                        action_type=AuditAction.ADMIN_REGISTER_FAILED,
+                        target_type="admin_register",
+                        target_id=email,
+                        ip_address=client_ip,
+                        details={"reason": "invalid_admin_registration_code"},
+                    )
+                    raise AppException(
+                        ErrorCode.FORBIDDEN,
+                        "관리자 계정 가입에는 유효한 관리자 등록 코드가 필요합니다.",
+                    )
+                async with conn.cursor(**_cursor_kwargs()) as cur:
+                    await cur.execute(
+                        "SELECT uuid FROM users WHERE LOWER(email) = %s AND is_deleted = FALSE LIMIT 1",
+                        (email,),
+                    )
+                    if await cur.fetchone():
+                        raise AppException(ErrorCode.DUPLICATE_LOGIN_ID, "이미 사용 중인 이메일 주소입니다.")
+                user_name = req_name or "관리자"
+            elif req.purpose == "register" and has_student_fields:
+                if req.grade is None or req.class_no is None or req.number is None:
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "학생 명단 가입에는 학번(또는 학년·반·번호)이 필요합니다.")
+                async with conn.cursor(**_cursor_kwargs()) as cur:
+                    await cur.execute(
+                        """
+                        SELECT s.student_id, s.uuid, s.name,
+                               u.password AS user_password, u.is_deleted AS user_deleted
+                        FROM students s
+                        JOIN student_academic_records sar ON s.student_id = sar.student_id
+                        JOIN academic_years ay ON ay.year_id = sar.year_id
+                        LEFT JOIN users u ON u.uuid = s.uuid
+                        WHERE ay.status = 'ACTIVE'
+                          AND LOWER(s.email) = %s
+                          AND sar.grade = %s AND sar.class = %s AND sar.number = %s
+                          AND COALESCE(s.is_deleted, 0) = 0
+                          AND (%s = '' OR s.name = %s)
+                        LIMIT 1
+                        """,
+                        (email, req.grade, req.class_no, req.number, req_name, req_name),
+                    )
+                    s_row = await cur.fetchone()
+                if not s_row:
+                    raise AppException(ErrorCode.NOT_FOUND, "사전 등록된 학생 명단과 일치하는 정보를 찾을 수 없습니다.")
+                if s_row["uuid"] is not None and (
+                    bool(s_row.get("user_deleted")) or s_row.get("user_password") != INVITE_ONLY_MARKER
+                ):
+                    raise AppException(ErrorCode.CONFLICT, "이미 가입이 완료된 학생 계정입니다.")
+                user_name = s_row["name"]
+            elif req.purpose == "register" and has_teacher_fields:
+                async with conn.cursor(**_cursor_kwargs()) as cur:
+                    await cur.execute(
+                        """
+                        SELECT t.teachers_id, t.uuid, t.name,
+                               u.password AS user_password, u.is_deleted AS user_deleted
+                        FROM teachers t
+                        LEFT JOIN users u ON u.uuid = t.uuid
+                        WHERE LOWER(t.email) = %s
+                          AND COALESCE(t.is_deleted, 0) = 0
+                          AND (%s = '' OR t.name = %s)
+                        LIMIT 1
+                        """,
+                        (email, req_name, req_name),
+                    )
+                    t_row = await cur.fetchone()
+                if not t_row:
+                    raise AppException(ErrorCode.NOT_FOUND, "사전 등록된 교사 명단과 일치하는 정보를 찾을 수 없습니다.")
+                if t_row["uuid"] is not None and (
+                    bool(t_row.get("user_deleted")) or t_row.get("user_password") != INVITE_ONLY_MARKER
+                ):
+                    raise AppException(ErrorCode.CONFLICT, "이미 가입이 완료된 교사 계정입니다.")
+                user_name = t_row["name"]
+            elif req.purpose == "forgot_password":
+                async with conn.cursor(**_cursor_kwargs()) as cur:
+                    await cur.execute(
+                        "SELECT uuid, id FROM users WHERE email = %s AND is_deleted = FALSE LIMIT 1",
+                        (email,),
+                    )
+                    u_row = await cur.fetchone()
+                if not u_row:
+                    # SEC-06: 계정 존재 여부 열거(404) 방지를 위해 성공과 동일한 200 응답 반환
+                    should_dispatch = False
+                else:
+                    user_name = u_row["id"]
 
-    # SEC-06: purpose별 쿨다운 키 격리 + SET NX EX 원자적 선점 (TOCTOU 차단)
-    cooldown_key = f"otp_cooldown:{req.purpose}:{email}"
+    # SEC-06 / VULN-09: purpose별 및 email_change 시 actor.uuid 격리 + SET NX EX 원자적 선점
+    key_scope = f"{req.purpose}:{email_change_actor.uuid}:{email}" if email_change_actor is not None else f"{req.purpose}:{email}"
+    cooldown_key = f"otp_cooldown:{key_scope}"
     acquired = await redis.set(cooldown_key, "1", nx=True, ex=60)
     if not acquired:
         raise AppException(ErrorCode.EMAIL_COOLDOWN_ACTIVE)
 
+    # 인증 및 쿨다운 선점 성공 이후에만 목적·행위자 격리 일일 쿼터를 차감하며 초과 시 선점 쿨다운 해제
+    try:
+        await check_rate_limit(redis, f"otp_daily:{key_scope}", limit=20, window_seconds=86400)
+    except Exception:
+        with contextlib.suppress(Exception):
+            await redis.delete(cooldown_key)
+        raise
+
     if should_dispatch:
         otp_code = f"{secrets.randbelow(1_000_000):06d}"
-        otp_key = f"otp:{req.purpose}:{email}"
-        attempts_key = f"otp_attempts:{req.purpose}:{email}"
+        otp_key = f"otp:{key_scope}"
+        attempts_key = f"otp_attempts:{key_scope}"
 
         await redis.setex(otp_key, 300, otp_code)
         await redis.delete(attempts_key)
@@ -452,6 +781,10 @@ async def send_otp(
             # 발송 실패 시 쿨다운 및 OTP 롤백
             await redis.delete(cooldown_key, otp_key, attempts_key)
             raise
+    else:
+        # 타이밍 기반 계정 열거 방어 (실제 외부 메일 발송 공급자 사용 시 균일 지연 패딩)
+        if get_settings().EMAIL_PROVIDER.strip().lower() in ("smtp", "brevo"):
+            await asyncio.sleep(0.15 + secrets.randbelow(50) / 1000.0)
 
     return SrFormat.ok(
         data={"cooldown_seconds": 60, "expires_in": 300, "masked_email": mask_email(email)},
@@ -463,10 +796,10 @@ async def send_otp(
 async def verify_otp_code(
     req: VerifyOtpRequest,
     request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-06] 이메일 OTP 검증 (최대 5회 제한) 및 10분 1회성 토큰 발급."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:otp_verify:{client_ip}", limit=10, window_seconds=60)
@@ -474,7 +807,7 @@ async def verify_otp_code(
     email = req.email.strip().lower()
 
     # SEC-06: email_change OTP 검증은 로그인 인증 필수 및 actor.uuid(sub) 바인딩
-    email_change_actor: Optional[Actor] = None
+    email_change_actor: Actor | None = None
     if req.purpose == "email_change":
         if not credentials or not credentials.credentials:
             raise AppException(ErrorCode.UNAUTHORIZED, "이메일 변경 인증에는 로그인이 필요합니다.")
@@ -486,8 +819,9 @@ async def verify_otp_code(
             allow_must_change=False,
         )
 
-    otp_key = f"otp:{req.purpose}:{email}"
-    attempts_key = f"otp_attempts:{req.purpose}:{email}"
+    key_scope = f"{req.purpose}:{email_change_actor.uuid}:{email}" if email_change_actor is not None else f"{req.purpose}:{email}"
+    otp_key = f"otp:{key_scope}"
+    attempts_key = f"otp_attempts:{key_scope}"
 
     await verify_and_track_otp_attempt(redis, otp_key, attempts_key, req.code, max_attempts=5)
 
@@ -533,13 +867,20 @@ async def verify_otp_code(
     ).model_dump()
 
 
+def _is_duplicate_key_error(exc: BaseException) -> bool:
+    if type(exc).__name__ != "IntegrityError":
+        return False
+    args = getattr(exc, "args", ())
+    return bool(args) and args[0] == 1062
+
+
 @auth_router.post("/forgot-password")
 async def forgot_password(
     req: ForgotPasswordRequest,
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-07] 1회성 reset_token 기반 비밀번호 재설정 및 전체 세션 무효화."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:forgot_pw:{client_ip}", limit=10, window_seconds=60)
@@ -550,17 +891,45 @@ async def forgot_password(
     if token_email != email:
         raise AppException(ErrorCode.UNAUTHORIZED, "재설정 토큰과 이메일 정보가 일치하지 않습니다.")
 
-    ensure_password_complexity(req.new_password)
+    user_uuid = str(payload["sub"])
+    one_time_key = f"one_time_token:{TokenPurpose.RESET_PASSWORD.value}:{payload['jti']}"
+    if not await redis.get(one_time_key):
+        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 재설정 토큰입니다.")
 
-    consumed = await consume_one_time_key(
-        redis,
-        f"one_time_token:{TokenPurpose.RESET_PASSWORD.value}:{payload['jti']}",
-    )
+    async with conn.cursor(**_cursor_kwargs()) as cur:
+        await cur.execute(
+            "SELECT uuid, id, role FROM users WHERE uuid = %s AND is_deleted = FALSE LIMIT 1",
+            (user_uuid,),
+        )
+        u_row = await cur.fetchone()
+    if u_row:
+        cfg = get_settings()
+        if (
+            normalize_role(u_row["role"]) == "admin"
+            and cfg.ADMIN_ALLOWED_IPS
+            and not is_ip_in_allowlist(client_ip, cfg.ADMIN_ALLOWED_IPS)
+        ):
+            await record_audit_log(
+                conn,
+                actor={"uuid": u_row["uuid"], "id": u_row["id"], "role": "admin"},
+                action_type=AuditAction.ADMIN_IP_DENIED,
+                target_type="admin_access",
+                target_id=request.url.path,
+                ip_address=client_ip,
+                details={"path": request.url.path, "method": request.method},
+            )
+            raise AppException(
+                ErrorCode.FORBIDDEN,
+                "허용되지 않은 IP 주소에서는 관리자 기능에 접근할 수 없습니다.",
+            )
+    user_login_id = str(u_row["id"]) if u_row and u_row.get("id") else None
+    ensure_password_complexity(req.new_password, username=user_login_id, email=email)
+
+    consumed = await consume_one_time_key(redis, one_time_key)
     if not consumed:
         raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 재설정 토큰입니다.")
 
     new_hash = await hash_password(req.new_password)
-    user_uuid = str(payload["sub"])
 
     await redis.ping()
     await conn.autocommit(False)
@@ -589,14 +958,20 @@ async def forgot_password(
         )
         await revoke_all_user_tokens(redis, user_uuid)
         await conn.commit()
-    except Exception:
-        await conn.rollback()
+    except BaseException:
+        await rollback_or_close(conn)
         raise
     finally:
-        try:
-            await conn.autocommit(True)
-        except Exception:
-            pass
+        await restore_autocommit_or_close(conn)
+
+    try:
+        await redis.delete(f"login_lockout:{user_uuid}", f"login_fail:{user_uuid}")
+    except (RedisUnavailableError, OSError, TimeoutError, RuntimeError) as exc:
+        logger.warning(
+            "비밀번호 재설정 후 로그인 잠금 해제 실패 (user_uuid=%s, exc=%s)",
+            user_uuid,
+            type(exc).__name__,
+        )
 
     return SrFormat.ok(
         data=None,
@@ -610,172 +985,459 @@ async def register_with_invitation(
     request: Request,
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-08] 초대 코드 기반 회원가입 (Rate Limit, 1회성 가입 토큰 검증, 단일 MySQL 트랜잭션)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:register:{client_ip}", limit=10, window_seconds=60)
 
-    ensure_password_complexity(req.password)
+    ensure_password_complexity(req.password, username=req.id, email=req.email)
     email = req.email.strip().lower()
     if not validate_email_format(email):
         raise AppException(ErrorCode.VALIDATION_ERROR, "올바른 이메일 형식이 아닙니다.")
+
+    terms_version = req.terms_version.strip()
+    privacy_version = req.privacy_version.strip()
+    if not terms_version or not privacy_version:
+        raise AppException(ErrorCode.VALIDATION_ERROR, "이용약관 및 개인정보처리방침 버전 정보는 필수입니다.")
 
     reg_payload = decode_token(req.register_token, TokenPurpose.REGISTER)
     token_email = str(reg_payload.get("email") or "").strip().lower()
     if token_email != email:
         raise AppException(ErrorCode.UNAUTHORIZED, "가입 인증 토큰과 이메일 정보가 일치하지 않습니다.")
 
-    reg_token_key = f"one_time_token:{TokenPurpose.REGISTER.value}:{reg_payload['jti']}"
+    reg_jti = str(reg_payload["jti"])
+    reg_token_key = f"one_time_token:{TokenPurpose.REGISTER.value}:{reg_jti}"
     if not await redis.get(reg_token_key):
         raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
 
     login_id = req.id.strip()
-    inv_code = req.invitation_code.strip().upper()
+    clean_name = req.name.strip()
+    inv_code = (req.invitation_code or "").strip().upper()
+    admin_code = (req.admin_registration_code or "").strip()
     new_uuid = str(uuid.uuid4())
+    registered_uuid = new_uuid
+    reg_fail_ttl = get_settings().PURPOSE_TOKEN_EXPIRE_MINUTES * 60
+
+    # VULN-05: FOR UPDATE DB 락 보유 시간 최소화를 위해 트랜잭션 진입 전 bcrypt 해싱 완료
+    pw_hash = await hash_password(req.password)
+
+    post_rollback_audit: dict[str, Any] | None = None
+    mark_token_failure = False
 
     await conn.autocommit(False)
     try:
         async with conn.cursor(**_cursor_kwargs()) as cur:
-            await cur.execute(
-                """
-                SELECT invitation_id, code, role, target_year, max_uses, used_count, is_used,
-                       expires_at, revoked_at,
-                       (expires_at <= NOW()) AS is_expired
-                FROM invitations
-                WHERE code = %s
-                LIMIT 1
-                FOR UPDATE
-                """,
-                (inv_code,),
-            )
-            inv = await cur.fetchone()
-            if (
-                not inv
-                or bool(inv.get("is_used"))
-                or bool(inv.get("is_expired"))
-                or inv.get("revoked_at") is not None
-                or int(inv.get("used_count", 0)) >= int(inv.get("max_uses", 1))
-            ):
-                raise AppException(ErrorCode.NOT_FOUND, "유효하지 않거나 만료된 초대 코드입니다.")
-
-            await cur.execute(
-                "SELECT uuid FROM users WHERE id = %s OR email = %s LIMIT 1",
-                (login_id, email),
-            )
-            if await cur.fetchone():
-                raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
-
-            role_str = normalize_role(inv["role"])
-            role_code = role_to_code(role_str)
-            raw_target_year = inv.get("target_year")
-            if raw_target_year is not None:
-                target_year = int(raw_target_year)
-            else:
+            if inv_code:
                 await cur.execute(
                     """
-                    SELECT year_id, year
-                    FROM academic_years
-                    WHERE is_activated = TRUE OR status = 'ACTIVE'
-                    ORDER BY is_activated DESC, year DESC
+                    SELECT invitation_id, code, role, target_year, max_uses, used_count, is_used,
+                           expires_at, revoked_at,
+                           (expires_at <= NOW()) AS is_expired
+                    FROM invitations
+                    WHERE code = %s
                     LIMIT 1
-                    """
-                )
-                active_yr = await cur.fetchone()
-                if not active_yr:
-                    raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 가입을 처리할 수 없습니다.")
-                target_year = int(active_yr["year"])
-
-            yr_row: Optional[Dict[str, Any]] = None
-            if role_str == "student":
-                await cur.execute(
-                    """
-                    SELECT year_id
-                    FROM academic_years
-                    WHERE year = %s OR is_activated = TRUE OR status = 'ACTIVE'
-                    ORDER BY (year = %s) DESC, is_activated DESC
-                    LIMIT 1
+                    FOR UPDATE
                     """,
-                    (target_year, target_year),
+                    (inv_code,),
                 )
-                yr_row = await cur.fetchone()
-                if not yr_row:
-                    raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
+                inv = await cur.fetchone()
+                if (
+                    not inv
+                    or bool(inv.get("is_used"))
+                    or bool(inv.get("is_expired"))
+                    or inv.get("revoked_at") is not None
+                    or int(inv.get("used_count", 0)) >= int(inv.get("max_uses", 1))
+                ):
+                    mark_token_failure = True
+                    raise AppException(ErrorCode.NOT_FOUND, "유효하지 않거나 만료된 초대 코드입니다.")
 
-            consumed = await consume_one_time_key(redis, reg_token_key)
-            if not consumed:
-                raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+                role_str = normalize_role(inv["role"])
+                role_code = role_to_code(role_str)
 
-            pw_hash = await hash_password(req.password)
+                # H-02 & VULN-01: 중복 ID/이메일 조회(409)보다 먼저 관리자(role=2) IP 화이트리스트 + 2차 등록코드 검증
+                if role_str == "admin":
+                    cfg = get_settings()
+                    if cfg.ADMIN_ALLOWED_IPS and not is_ip_in_allowlist(client_ip, cfg.ADMIN_ALLOWED_IPS):
+                        mark_token_failure = True
+                        post_rollback_audit = {
+                            "actor": {"uuid": None, "id": login_id, "role": "anonymous"},
+                            "action_type": AuditAction.ADMIN_IP_DENIED,
+                            "target_type": "admin_access",
+                            "target_id": request.url.path,
+                            "ip_address": client_ip,
+                            "details": {"path": request.url.path, "method": request.method},
+                        }
+                        raise AppException(
+                            ErrorCode.FORBIDDEN,
+                            "허용되지 않은 IP 주소에서는 관리자 기능에 접근할 수 없습니다.",
+                        )
 
-            next_used = int(inv.get("used_count", 0)) + 1
-            max_uses = int(inv.get("max_uses", 1))
-            await cur.execute(
-                """
-                UPDATE invitations
-                SET used_count = %s,
-                    is_used = %s
-                WHERE invitation_id = %s
-                """,
-                (next_used, next_used >= max_uses, inv["invitation_id"]),
-            )
-
-            await cur.execute(
-                """
-                INSERT INTO users (uuid, id, password, email, role, must_change_password)
-                VALUES (%s, %s, %s, %s, %s, FALSE)
-                """,
-                (new_uuid, login_id, pw_hash, email, role_code),
-            )
-
-            if role_str == "student":
-                assert yr_row is not None
-                student_uid = f"S{target_year}-{new_uuid[:8].upper()}"
-                await cur.execute(
-                    """
-                    INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)
-                    VALUES (%s, %s, %s, %s, %s, 'ENROLLED', FALSE)
-                    """,
-                    (new_uuid, student_uid, target_year, req.name.strip(), email),
-                )
-                student_id = cur.lastrowid
+                    expected_admin_code = (cfg.ADMIN_REGISTRATION_CODE or "").strip()
+                    if not expected_admin_code or not admin_code or not constant_time_equals(
+                        admin_code, expected_admin_code
+                    ):
+                        mark_token_failure = True
+                        post_rollback_audit = {
+                            "actor": {"uuid": None, "id": login_id, "role": "anonymous"},
+                            "action_type": AuditAction.ADMIN_REGISTER_FAILED,
+                            "target_type": "invitations",
+                            "target_id": inv_code,
+                            "ip_address": client_ip,
+                            "details": {"reason": "invalid_admin_registration_code"},
+                        }
+                        raise AppException(
+                            ErrorCode.FORBIDDEN,
+                            "관리자 계정 가입에는 유효한 2차 관리자 등록 코드가 필요합니다.",
+                        )
 
                 await cur.execute(
+                    "SELECT uuid FROM users WHERE id = %s OR email = %s LIMIT 1",
+                    (login_id, email),
+                )
+                if await cur.fetchone():
+                    mark_token_failure = True
+                    raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
+
+                raw_target_year = inv.get("target_year")
+                if raw_target_year is not None:
+                    target_year = int(raw_target_year)
+                else:
+                    await cur.execute(
+                        """
+                        SELECT year_id, year
+                        FROM academic_years
+                        WHERE is_activated = TRUE OR status = 'ACTIVE'
+                        ORDER BY is_activated DESC, year DESC
+                        LIMIT 1
+                        """
+                    )
+                    active_yr = await cur.fetchone()
+                    if not active_yr:
+                        raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 가입을 처리할 수 없습니다.")
+                    target_year = int(active_yr["year"])
+
+                yr_row: dict[str, Any] | None = None
+                if role_str == "student":
+                    await cur.execute(
+                        """
+                        SELECT year_id
+                        FROM academic_years
+                        WHERE year = %s OR is_activated = TRUE OR status = 'ACTIVE'
+                        ORDER BY (year = %s) DESC, is_activated DESC
+                        LIMIT 1
+                        """,
+                        (target_year, target_year),
+                    )
+                    yr_row = await cur.fetchone()
+                    if not yr_row:
+                        raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
+
+                consumed = await consume_one_time_key(redis, reg_token_key)
+                if not consumed:
+                    raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+
+                next_used = int(inv.get("used_count", 0)) + 1
+                max_uses = int(inv.get("max_uses", 1))
+                await cur.execute(
                     """
-                    INSERT INTO student_academic_records (student_id, year_id, grade, class, number, record_status)
-                    VALUES (%s, %s, 0, 0, 0, 'ACTIVE')
+                    UPDATE invitations
+                    SET used_count = %s,
+                        is_used = %s
+                    WHERE invitation_id = %s
                     """,
-                    (student_id, yr_row["year_id"]),
+                    (next_used, next_used >= max_uses, inv["invitation_id"]),
+                )
+
+                if role_str == "admin":
+                    await cur.execute(
+                        """
+                        INSERT INTO users (uuid, id, password, email, role, must_change_password)
+                        VALUES (%s, %s, %s, %s, %s, TRUE)
+                        """,
+                        (new_uuid, login_id, pw_hash, email, role_code),
+                    )
+                else:
+                    await cur.execute(
+                        """
+                        INSERT INTO users (uuid, id, password, email, role, must_change_password)
+                        VALUES (%s, %s, %s, %s, %s, FALSE)
+                        """,
+                        (new_uuid, login_id, pw_hash, email, role_code),
+                    )
+
+                await cur.execute(
+                    """
+                    INSERT INTO user_policy_consents (user_uuid, policy_type, policy_version, agreed)
+                    VALUES (%s, 'TERMS', %s, TRUE), (%s, 'PRIVACY', %s, TRUE)
+                    """,
+                    (new_uuid, terms_version, new_uuid, privacy_version),
+                )
+
+                if role_str == "student":
+                    if yr_row is None:
+                        raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
+                    student_uid = f"S{target_year}-{new_uuid[:8].upper()}"
+                    await cur.execute(
+                        """
+                        INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)
+                        VALUES (%s, %s, %s, %s, %s, 'ENROLLED', FALSE)
+                        """,
+                        (new_uuid, student_uid, target_year, clean_name, email),
+                    )
+                    student_id = cur.lastrowid
+
+                    await cur.execute(
+                        """
+                        INSERT INTO student_academic_records (student_id, year_id, grade, class, number, record_status)
+                        VALUES (%s, %s, 0, 0, 0, 'ACTIVE')
+                        """,
+                        (student_id, yr_row["year_id"]),
+                    )
+                elif role_str == "teacher":
+                    await cur.execute(
+                        """
+                        INSERT INTO teachers (uuid, name, position, grade, class, email, is_deleted)
+                        VALUES (%s, %s, '일반교사', NULL, NULL, %s, FALSE)
+                        """,
+                        (new_uuid, clean_name, email),
+                    )
+            elif admin_code:
+                role_str = "admin"
+                role_code = role_to_code(role_str)
+                cfg = get_settings()
+                if cfg.ADMIN_ALLOWED_IPS and not is_ip_in_allowlist(client_ip, cfg.ADMIN_ALLOWED_IPS):
+                    mark_token_failure = True
+                    post_rollback_audit = {
+                        "actor": {"uuid": None, "id": login_id, "role": "anonymous"},
+                        "action_type": AuditAction.ADMIN_IP_DENIED,
+                        "target_type": "admin_access",
+                        "target_id": request.url.path,
+                        "ip_address": client_ip,
+                        "details": {"path": request.url.path, "method": request.method},
+                    }
+                    raise AppException(
+                        ErrorCode.FORBIDDEN,
+                        "허용되지 않은 IP 주소에서는 관리자 기능에 접근할 수 없습니다.",
+                    )
+                expected_admin_code = (cfg.ADMIN_REGISTRATION_CODE or "").strip()
+                if not expected_admin_code or not constant_time_equals(admin_code, expected_admin_code):
+                    mark_token_failure = True
+                    post_rollback_audit = {
+                        "actor": {"uuid": None, "id": login_id, "role": "anonymous"},
+                        "action_type": AuditAction.ADMIN_REGISTER_FAILED,
+                        "target_type": "admin_register",
+                        "target_id": login_id,
+                        "ip_address": client_ip,
+                        "details": {"reason": "invalid_admin_registration_code"},
+                    }
+                    raise AppException(
+                        ErrorCode.FORBIDDEN,
+                        "관리자 계정 가입에는 유효한 관리자 등록 코드가 필요합니다.",
+                    )
+                await cur.execute(
+                    "SELECT uuid FROM users WHERE id = %s OR LOWER(email) = %s LIMIT 1",
+                    (login_id, email),
+                )
+                if await cur.fetchone():
+                    mark_token_failure = True
+                    raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
+
+                consumed = await consume_one_time_key(redis, reg_token_key)
+                if not consumed:
+                    raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+
+                await cur.execute(
+                    """
+                    INSERT INTO users (uuid, id, password, email, role, must_change_password)
+                    VALUES (%s, %s, %s, %s, %s, FALSE)
+                    """,
+                    (new_uuid, login_id, pw_hash, email, role_code),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO user_policy_consents (user_uuid, policy_type, policy_version, agreed)
+                    VALUES (%s, 'TERMS', %s, TRUE), (%s, 'PRIVACY', %s, TRUE)
+                    """,
+                    (new_uuid, terms_version, new_uuid, privacy_version),
                 )
             else:
-                await cur.execute(
-                    """
-                    INSERT INTO teachers (uuid, name, position, grade, class, email, is_deleted)
-                    VALUES (%s, %s, '일반교사', NULL, NULL, %s, FALSE)
-                    """,
-                    (new_uuid, req.name.strip(), email),
+                is_student = req.roster_role == "student" or (
+                    req.grade is not None and req.class_no is not None and req.number is not None
                 )
+                if is_student:
+                    if req.grade is None or req.class_no is None or req.number is None:
+                        mark_token_failure = True
+                        raise AppException(
+                            ErrorCode.VALIDATION_ERROR,
+                            "학생 명단 가입에는 학번(또는 학년·반·번호)이 필요합니다.",
+                        )
+                    await cur.execute(
+                        """
+                        SELECT s.student_id AS roster_pk, s.uuid, s.name,
+                               u.password AS user_password, u.is_deleted AS user_deleted
+                        FROM students s
+                        JOIN student_academic_records sar ON s.student_id = sar.student_id
+                        JOIN academic_years ay ON ay.year_id = sar.year_id
+                        LEFT JOIN users u ON u.uuid = s.uuid
+                        WHERE ay.status = 'ACTIVE'
+                          AND LOWER(s.email) = %s
+                          AND s.name = %s
+                          AND sar.grade = %s AND sar.class = %s AND sar.number = %s
+                          AND COALESCE(s.is_deleted, 0) = 0
+                        LIMIT 1
+                        FOR UPDATE
+                        """,
+                        (email, clean_name, req.grade, req.class_no, req.number),
+                    )
+                    roster_row = await cur.fetchone()
+                    if not roster_row:
+                        mark_token_failure = True
+                        raise AppException(
+                            ErrorCode.NOT_FOUND,
+                            "사전 등록된 학생 명단과 일치하는 정보를 찾을 수 없습니다.",
+                        )
+                    role_str = "student"
+                    role_code = 0
+                else:
+                    await cur.execute(
+                        """
+                        SELECT t.teachers_id AS roster_pk, t.uuid, t.name,
+                               u.password AS user_password, u.is_deleted AS user_deleted
+                        FROM teachers t
+                        LEFT JOIN users u ON u.uuid = t.uuid
+                        WHERE LOWER(t.email) = %s
+                          AND t.name = %s
+                          AND COALESCE(t.is_deleted, 0) = 0
+                        LIMIT 1
+                        FOR UPDATE
+                        """,
+                        (email, clean_name),
+                    )
+                    roster_row = await cur.fetchone()
+                    if not roster_row:
+                        mark_token_failure = True
+                        raise AppException(
+                            ErrorCode.NOT_FOUND,
+                            "사전 등록된 교사 명단과 일치하는 정보를 찾을 수 없습니다.",
+                        )
+                    role_str = "teacher"
+                    role_code = 1
+
+                existing_uuid = roster_row["uuid"]
+                roster_pk = roster_row["roster_pk"]
+                if existing_uuid is None:
+                    await cur.execute(
+                        "SELECT uuid FROM users WHERE id = %s OR LOWER(email) = %s LIMIT 1",
+                        (login_id, email),
+                    )
+                    if await cur.fetchone():
+                        mark_token_failure = True
+                        raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
+
+                    consumed = await consume_one_time_key(redis, reg_token_key)
+                    if not consumed:
+                        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+
+                    await cur.execute(
+                        """
+                        INSERT INTO users (uuid, id, password, email, role, must_change_password)
+                        VALUES (%s, %s, %s, %s, %s, FALSE)
+                        """,
+                        (new_uuid, login_id, pw_hash, email, role_code),
+                    )
+                    if is_student:
+                        await cur.execute(
+                            "UPDATE students SET uuid = %s WHERE student_id = %s AND uuid IS NULL",
+                            (new_uuid, roster_pk),
+                        )
+                    else:
+                        await cur.execute(
+                            "UPDATE teachers SET uuid = %s WHERE teachers_id = %s AND uuid IS NULL",
+                            (new_uuid, roster_pk),
+                        )
+                    if getattr(cur, "rowcount", 0) != 1:
+                        raise AppException(ErrorCode.CONFLICT, "이미 가입이 완료된 계정입니다.")
+
+                    await cur.execute(
+                        """
+                        INSERT INTO user_policy_consents (user_uuid, policy_type, policy_version, agreed)
+                        VALUES (%s, 'TERMS', %s, TRUE), (%s, 'PRIVACY', %s, TRUE)
+                        """,
+                        (new_uuid, terms_version, new_uuid, privacy_version),
+                    )
+                    registered_uuid = new_uuid
+                elif (
+                    not bool(roster_row.get("user_deleted"))
+                    and roster_row.get("user_password") == INVITE_ONLY_MARKER
+                ):
+                    await cur.execute(
+                        "SELECT uuid FROM users WHERE id = %s AND uuid <> %s LIMIT 1",
+                        (login_id, existing_uuid),
+                    )
+                    if await cur.fetchone():
+                        mark_token_failure = True
+                        raise AppException(ErrorCode.DUPLICATE_LOGIN_ID)
+
+                    consumed = await consume_one_time_key(redis, reg_token_key)
+                    if not consumed:
+                        raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 이미 사용된 가입 인증 토큰입니다.")
+
+                    await cur.execute(
+                        """
+                        UPDATE users
+                        SET id = %s, password = %s, must_change_password = FALSE, password_changed_at = NOW()
+                        WHERE uuid = %s AND password = %s AND is_deleted = FALSE
+                        """,
+                        (login_id, pw_hash, existing_uuid, INVITE_ONLY_MARKER),
+                    )
+                    if getattr(cur, "rowcount", 0) != 1:
+                        raise AppException(ErrorCode.CONFLICT, "이미 가입이 완료된 계정입니다.")
+
+                    await cur.execute(
+                        """
+                        INSERT INTO user_policy_consents (user_uuid, policy_type, policy_version, agreed)
+                        VALUES (%s, 'TERMS', %s, TRUE), (%s, 'PRIVACY', %s, TRUE)
+                        ON DUPLICATE KEY UPDATE agreed = TRUE, agreed_at = CURRENT_TIMESTAMP
+                        """,
+                        (existing_uuid, terms_version, existing_uuid, privacy_version),
+                    )
+                    registered_uuid = str(existing_uuid)
+                else:
+                    mark_token_failure = True
+                    raise AppException(ErrorCode.CONFLICT, "이미 가입이 완료된 계정입니다.")
 
         await record_audit_log(
             conn,
-            actor={"uuid": new_uuid, "id": login_id, "name": req.name.strip(), "role": role_str},
+            actor={"uuid": registered_uuid, "id": login_id, "name": clean_name, "role": role_str},
             action_type=AuditAction.REGISTER,
             target_type="users",
-            target_id=new_uuid,
-            target_name=req.name.strip(),
+            target_id=registered_uuid,
+            target_name=clean_name,
             ip_address=client_ip,
         )
         await conn.commit()
-    except Exception:
-        await conn.rollback()
+    except BaseException as exc:
+        await rollback_or_close(conn)
+        await restore_autocommit_or_close(conn)
+        if mark_token_failure:
+            # L-03: 동일 register_token으로 404/409/403 오라클 반복 탐색 차단 (3회 실패 시 즉시 소각)
+            reg_fail_key = f"reg_token_fail:{reg_jti}"
+            fail_cnt = await increment_counter_with_ttl(redis, reg_fail_key, reg_fail_ttl)
+            if fail_cnt >= 3:
+                await redis.delete(reg_token_key, reg_fail_key)
+        if post_rollback_audit is not None:
+            await record_audit_log(conn, **post_rollback_audit)
+        if _is_duplicate_key_error(exc):
+            raise AppException(
+                ErrorCode.DUPLICATE_LOGIN_ID,
+                "이미 사용 중인 계정 ID 또는 이메일 주소입니다.",
+            ) from exc
         raise
     finally:
-        try:
-            await conn.autocommit(True)
-        except Exception:
-            pass
+        await restore_autocommit_or_close(conn)
 
     return SrFormat.ok(
-        data={"uuid": new_uuid, "id": login_id, "email": email},
+        data={"uuid": registered_uuid, "id": login_id, "email": email},
         message="회원가입이 완료되었습니다. 로그인해주세요.",
         status_code=201,
     ).model_dump()
@@ -788,12 +1450,12 @@ async def force_change_password(
     actor: Actor = Depends(get_current_user_allow_must_change),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-09] must_change_password 강제 변경 완료 및 세션 갱신."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:force_change_pw:{actor.uuid}", limit=5, window_seconds=60)
 
-    ensure_password_complexity(req.new_password)
+    ensure_password_complexity(req.new_password, username=actor.id, email=actor.email)
     if req.current_password == req.new_password:
         raise AppException(ErrorCode.VALIDATION_ERROR, "새 비밀번호는 현재 비밀번호와 달라야 합니다.")
 
@@ -807,22 +1469,18 @@ async def force_change_password(
         raise AppException(ErrorCode.USER_NOT_FOUND)
 
     if not await verify_password(req.current_password, u_row.get("password")):
-        await record_audit_log(
+        await _handle_password_verify_failure(
             conn,
-            actor=actor,
+            redis,
+            actor,
             action_type=AuditAction.FORCE_CHANGE_PASSWORD_FAILED,
-            target_type="users",
-            target_id=actor.uuid,
-            target_name=actor.name,
-            ip_address=client_ip,
+            client_ip=client_ip,
         )
-        raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+    await redis.delete(f"pw_verify_fail:{actor.uuid}")
 
     new_hash = await hash_password(req.new_password)
     new_access_jti = str(uuid.uuid4())
-    new_access = create_access_token(actor.uuid, login_id=actor.id, role=actor.role, jti=new_access_jti)
     new_refresh_jti = str(uuid.uuid4())
-    new_refresh = create_refresh_token(actor.uuid, jti=new_refresh_jti)
 
     await redis.ping()
     await conn.autocommit(False)
@@ -848,17 +1506,26 @@ async def force_change_password(
             target_name=actor.name,
             ip_address=client_ip,
         )
-        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti, exempt_jti=new_access_jti)
+        # VULN-13: 기존 세션 전역 무효화 이후 신규 Access/Refresh 발급(iat > user_token_revoked_at 보장, token_exempt 미부여)
+        await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
+        await asyncio.sleep(0.001)
+        new_sid = str(uuid.uuid4())
+        new_access = create_access_token(
+            actor.uuid,
+            login_id=actor.id,
+            role=actor.role,
+            jti=new_access_jti,
+            extra_claims={"sid": new_sid},
+        )
+        new_refresh = create_refresh_token(actor.uuid, jti=new_refresh_jti, extra_claims={"sid": new_sid})
         await store_refresh_token(redis, actor.uuid, new_refresh_jti)
+        await touch_session_activity(redis, new_access_jti, get_settings().ACCESS_TOKEN_EXPIRE_MINUTES * 60, sid=new_sid)
         await conn.commit()
-    except Exception:
-        await conn.rollback()
+    except BaseException:
+        await rollback_or_close(conn)
         raise
     finally:
-        try:
-            await conn.autocommit(True)
-        except Exception:
-            pass
+        await restore_autocommit_or_close(conn)
 
     return SrFormat.ok(
         data={
@@ -877,7 +1544,7 @@ async def change_email(
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-10] 내 이메일 변경 (비밀번호 + 1회성 OTP 토큰 검증 후 전역 세션 무효화)."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:change_email:{actor.uuid}", limit=5, window_seconds=60)
@@ -893,16 +1560,14 @@ async def change_email(
         )
         u_row = await cur.fetchone()
     if not u_row or not await verify_password(req.password, u_row.get("password")):
-        await record_audit_log(
+        await _handle_password_verify_failure(
             conn,
-            actor=actor,
+            redis,
+            actor,
             action_type=AuditAction.EMAIL_CHANGE_FAILED,
-            target_type="users",
-            target_id=actor.uuid,
-            target_name=actor.name,
-            ip_address=client_ip,
+            client_ip=client_ip,
         )
-        raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+    await redis.delete(f"pw_verify_fail:{actor.uuid}")
 
     payload = decode_token(req.email_change_token, TokenPurpose.EMAIL_CHANGE)
     # SEC-06: 토큰 소유자(sub)가 현재 로그인 사용자(actor.uuid)와 일치하는지 강제 검증
@@ -924,6 +1589,18 @@ async def change_email(
                 "SELECT uuid FROM users WHERE email = %s AND uuid != %s LIMIT 1",
                 (new_email, actor.uuid),
             )
+            if await cur.fetchone():
+                raise AppException(ErrorCode.DUPLICATE_LOGIN_ID, "이미 사용 중인 이메일 주소입니다.")
+            if actor.role == "student":
+                await cur.execute(
+                    "SELECT uuid FROM students WHERE email = %s AND uuid != %s LIMIT 1",
+                    (new_email, actor.uuid),
+                )
+            else:
+                await cur.execute(
+                    "SELECT uuid FROM teachers WHERE email = %s AND uuid != %s LIMIT 1",
+                    (new_email, actor.uuid),
+                )
             if await cur.fetchone():
                 raise AppException(ErrorCode.DUPLICATE_LOGIN_ID, "이미 사용 중인 이메일 주소입니다.")
 
@@ -952,14 +1629,13 @@ async def change_email(
         )
         await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
         await conn.commit()
-    except Exception:
-        await conn.rollback()
+    except BaseException as exc:
+        await rollback_or_close(conn)
+        if _is_duplicate_key_error(exc):
+            raise AppException(ErrorCode.DUPLICATE_LOGIN_ID, "이미 사용 중인 이메일 주소입니다.") from exc
         raise
     finally:
-        try:
-            await conn.autocommit(True)
-        except Exception:
-            pass
+        await restore_autocommit_or_close(conn)
 
     return SrFormat.ok(
         data=None,
@@ -974,12 +1650,12 @@ async def change_password(
     actor: Actor = Depends(get_current_user),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """[AUTH-11] 마이페이지 일반 비밀번호 변경 및 전체 기기 세션 무효화."""
     client_ip = get_client_ip(request)
     await check_rate_limit(redis, f"rate_limit:change_pw:{actor.uuid}", limit=5, window_seconds=60)
 
-    ensure_password_complexity(req.new_password)
+    ensure_password_complexity(req.new_password, username=actor.id, email=actor.email)
     if req.current_password == req.new_password:
         raise AppException(ErrorCode.VALIDATION_ERROR, "새 비밀번호는 현재 비밀번호와 달라야 합니다.")
 
@@ -990,16 +1666,14 @@ async def change_password(
         )
         u_row = await cur.fetchone()
     if not u_row or not await verify_password(req.current_password, u_row.get("password")):
-        await record_audit_log(
+        await _handle_password_verify_failure(
             conn,
-            actor=actor,
+            redis,
+            actor,
             action_type=AuditAction.PASSWORD_CHANGE_FAILED,
-            target_type="users",
-            target_id=actor.uuid,
-            target_name=actor.name,
-            ip_address=client_ip,
+            client_ip=client_ip,
         )
-        raise AppException(ErrorCode.UNAUTHORIZED, "현재 비밀번호가 일치하지 않습니다.")
+    await redis.delete(f"pw_verify_fail:{actor.uuid}")
 
     new_hash = await hash_password(req.new_password)
     await redis.ping()
@@ -1027,14 +1701,11 @@ async def change_password(
         )
         await revoke_all_user_tokens(redis, actor.uuid, current_jti=actor.jti)
         await conn.commit()
-    except Exception:
-        await conn.rollback()
+    except BaseException:
+        await rollback_or_close(conn)
         raise
     finally:
-        try:
-            await conn.autocommit(True)
-        except Exception:
-            pass
+        await restore_autocommit_or_close(conn)
 
     return SrFormat.ok(
         data=None,

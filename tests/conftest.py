@@ -7,30 +7,30 @@ tests/conftest.py - Part A & Frozen Core 결정론적 테스트 픽스처.
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timedelta, timezone
 import fnmatch
+import hmac
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
-import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any, Self
 
 import pytest
 
 os.environ.setdefault("TESTING", "1")
 os.environ.setdefault("ENVIRONMENT", "development")
 
-from core.circuit_breaker import CircuitBreaker, StrictRedisWrapper  # noqa: E402
-from core.security import hash_password_sync  # noqa: E402
+from core.circuit_breaker import CircuitBreaker, StrictRedisWrapper
+from core.security import hash_password_sync
 
 
 class InMemoryRawRedis:
     """StrictRedisWrapper 하부에서 동작하는 인메모리 + Lua 시뮬레이션 Raw Redis."""
 
     def __init__(self) -> None:
-        self._store: Dict[str, Tuple[str, Optional[float]]] = {}
-        self._sets: Dict[str, Tuple[set[str], Optional[float]]] = {}
-        self.fail_with: Optional[BaseException] = None
+        self._store: dict[str, tuple[str, float | None]] = {}
+        self._sets: dict[str, tuple[set[str], float | None]] = {}
+        self.fail_with: BaseException | None = None
 
     def _purge_if_expired(self, key: str) -> None:
         if key in self._store:
@@ -46,15 +46,15 @@ class InMemoryRawRedis:
         if self.fail_with is not None:
             raise self.fail_with
 
-    async def get(self, key: str) -> Optional[str]:
+    async def get(self, key: str) -> str | None:
         self._maybe_fail()
         self._purge_if_expired(key)
         item = self._store.get(key)
         return item[0] if item else None
 
-    async def mget(self, *keys: str) -> List[Optional[str]]:
+    async def mget(self, *keys: str) -> list[str | None]:
         self._maybe_fail()
-        out: List[Optional[str]] = []
+        out: list[str | None] = []
         for k in keys:
             self._purge_if_expired(k)
             item = self._store.get(k)
@@ -66,14 +66,14 @@ class InMemoryRawRedis:
         key: str,
         value: Any,
         nx: bool = False,
-        ex: Optional[int] = None,
-        px: Optional[int] = None,
+        ex: int | None = None,
+        px: int | None = None,
     ) -> bool:
         self._maybe_fail()
         self._purge_if_expired(key)
         if nx and key in self._store:
             return False
-        exp: Optional[float] = None
+        exp: float | None = None
         if ex is not None:
             exp = time.time() + float(ex)
         elif px is not None:
@@ -164,13 +164,13 @@ class InMemoryRawRedis:
         self._maybe_fail()
         return True
 
-    async def getdel(self, key: str) -> Optional[str]:
+    async def getdel(self, key: str) -> str | None:
         self._maybe_fail()
         self._purge_if_expired(key)
         item = self._store.pop(key, None)
         return item[0] if item else None
 
-    async def scan_iter(self, match: Optional[str] = "*", count: Optional[int] = None) -> Any:
+    async def scan_iter(self, match: str | None = "*", count: int | None = None) -> Any:
         self._maybe_fail()
         pattern = match or "*"
         for k in list(self._store.keys()):
@@ -189,10 +189,9 @@ class InMemoryRawRedis:
             refresh_key, revoked_key, used_key = keys[0], keys[1], keys[2]
             now_ts, rev_ttl, iat_arg, used_ttl = args[0], int(args[1]), args[2], int(args[3])
             revoked_raw = await self.get(revoked_key)
-            if revoked_raw is not None and iat_arg:
-                if float(iat_arg) <= float(revoked_raw):
-                    await self.delete(refresh_key)
-                    return "REVOKED"
+            if revoked_raw is not None and iat_arg and float(iat_arg) <= float(revoked_raw):
+                await self.delete(refresh_key)
+                return "REVOKED"
             if await self.get(used_key):
                 await self.setex(revoked_key, rev_ttl, now_ts)
                 await self.delete(refresh_key)
@@ -214,39 +213,61 @@ class InMemoryRawRedis:
             await self.delete(t_key)
             try:
                 data = json.loads(raw)
-            except Exception:
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return "INVALID"
             if not isinstance(data, dict):
                 return "INVALID"
             expected = str(data.get("file_path") or "").replace("\\", "/").lstrip("/")
-            if expected.startswith("uploads/"):
-                expected = expected[8:]
+            expected = expected.removeprefix("uploads/")
             if expected == req_path:
                 return raw
             return "PATH_MISMATCH"
 
-        # 3) OTP attempt tracker script
+        # 2b) Atomic upload byte quota script
+        if "INCRBY" in script and "TTL" in script:
+            q_key = keys[0]
+            inc_val, lim_val, ttl_sec = int(args[0]), int(args[1]), int(args[2])
+            self._purge_if_expired(q_key)
+            cur_raw, exp = self._store.get(q_key, ("0", None))
+            cur_val = int(cur_raw)
+            if cur_val + inc_val > lim_val:
+                return -1
+            nxt_val = cur_val + inc_val
+            if exp is None:
+                exp = time.time() + float(ttl_sec)
+            self._store[q_key] = (str(nxt_val), exp)
+            return nxt_val
+
+        # 3) OTP attempt tracker script (atomic compare + DEL inside Lua)
         if "MAX_ATTEMPTS" in script:
             otp_key, attempts_key = keys[0], keys[1]
             max_attempts = int(args[0])
+            submitted = args[1] if len(args) > 1 else ""
             otp = await self.get(otp_key)
             if not otp:
-                return ["MISSING", 0, ""]
+                return ["MISSING", 0]
+            otp_clean = otp.strip()
             attempts = await self.incr(attempts_key)
             otp_ttl = await self.ttl(otp_key)
-            if attempts == 1 and otp_ttl > 0:
+            if otp_ttl > 0 and (attempts == 1 or await self.ttl(attempts_key) < 0):
                 await self.expire(attempts_key, otp_ttl)
             if attempts > max_attempts:
                 await self.delete(otp_key, attempts_key)
-                return ["MAX_ATTEMPTS", attempts, ""]
-            return ["OK", attempts, otp]
+                return ["MAX_ATTEMPTS", attempts]
+            if otp_clean and hmac.compare_digest(otp_clean.encode("utf-8"), submitted.encode("utf-8")):
+                await self.delete(otp_key, attempts_key)
+                return ["MATCH", attempts]
+            if attempts >= max_attempts:
+                await self.delete(otp_key, attempts_key)
+                return ["MAX_ATTEMPTS", attempts]
+            return ["MISMATCH", attempts]
 
         # 4) Rate limit script
         if "INCR" in script and "EXPIRE" in script:
             rl_key = keys[0]
             win_sec = int(args[0])
             cur = await self.incr(rl_key)
-            if cur == 1:
+            if cur == 1 or await self.ttl(rl_key) < 0:
                 await self.expire(rl_key, win_sec)
             return cur
 
@@ -264,12 +285,12 @@ class InMemoryDBState:
         self.reset()
 
     def reset(self) -> None:
-        now = datetime.now(timezone.utc)
-        self.academic_years: List[Dict[str, Any]] = [
+        now = datetime.now(UTC)
+        self.academic_years: list[dict[str, Any]] = [
             {"year_id": 1, "year": 2026, "is_activated": True, "status": "ACTIVE"},
             {"year_id": 2, "year": 2025, "is_activated": False, "status": "CLOSED"},
         ]
-        self.users: List[Dict[str, Any]] = [
+        self.users: list[dict[str, Any]] = [
             {
                 "uuid": "00000000-0000-0000-0000-000000000001",
                 "id": "admin01",
@@ -343,7 +364,7 @@ class InMemoryDBState:
                 "is_deleted": True,
             },
         ]
-        self.teachers: List[Dict[str, Any]] = [
+        self.teachers: list[dict[str, Any]] = [
             {
                 "teachers_id": 1,
                 "uuid": "00000000-0000-0000-0000-000000000001",
@@ -385,7 +406,7 @@ class InMemoryDBState:
                 "is_deleted": True,
             },
         ]
-        self.teacher_yearly_assignments: List[Dict[str, Any]] = [
+        self.teacher_yearly_assignments: list[dict[str, Any]] = [
             {
                 "assignment_id": 1,
                 "teacher_id": 11,
@@ -396,7 +417,7 @@ class InMemoryDBState:
                 "is_active": True,
             }
         ]
-        self.teacher_delegated_permissions: List[Dict[str, Any]] = [
+        self.teacher_delegated_permissions: list[dict[str, Any]] = [
             {
                 "delegation_id": 1,
                 "teacher_id": 11,
@@ -404,7 +425,7 @@ class InMemoryDBState:
                 "granted_by_uuid": "00000000-0000-0000-0000-000000000001",
             }
         ]
-        self.students: List[Dict[str, Any]] = [
+        self.students: list[dict[str, Any]] = [
             {
                 "student_id": 101,
                 "uuid": "33333333-3333-3333-3333-333333333333",
@@ -428,11 +449,11 @@ class InMemoryDBState:
                 "is_deleted": False,
             },
         ]
-        self.student_academic_records: List[Dict[str, Any]] = [
+        self.student_academic_records: list[dict[str, Any]] = [
             {"record_id": 1, "student_id": 101, "year_id": 1, "grade": 2, "class": 1, "number": 5, "record_status": "ACTIVE"},
             {"record_id": 2, "student_id": 102, "year_id": 1, "grade": 2, "class": 2, "number": 3, "record_status": "ACTIVE"},
         ]
-        self.invitations: List[Dict[str, Any]] = [
+        self.invitations: list[dict[str, Any]] = [
             {
                 "invitation_id": 1,
                 "code": "STU-07EA-VALID1",
@@ -456,11 +477,11 @@ class InMemoryDBState:
                 "revoked_at": None,
             },
         ]
-        self.submissions: List[Dict[str, Any]] = []
-        self.submissions_logs: List[Dict[str, Any]] = []
-        self.volunteer_plans: List[Dict[str, Any]] = []
-        self.volunteer_records: List[Dict[str, Any]] = []
-        self.merit_rules: List[Dict[str, Any]] = [
+        self.submissions: list[dict[str, Any]] = []
+        self.submissions_logs: list[dict[str, Any]] = []
+        self.volunteer_plans: list[dict[str, Any]] = []
+        self.volunteer_records: list[dict[str, Any]] = []
+        self.merit_rules: list[dict[str, Any]] = [
             {
                 "rule_id": 1,
                 "year_id": 1,
@@ -482,19 +503,22 @@ class InMemoryDBState:
                 "display_order": 2,
             },
         ]
-        self.merits: List[Dict[str, Any]] = []
-        self.merits_log: List[Dict[str, Any]] = []
-        self.notifications: List[Dict[str, Any]] = [
+        self.merits: list[dict[str, Any]] = []
+        self.merits_log: list[dict[str, Any]] = []
+        self.notifications: list[dict[str, Any]] = [
             {"notification_id": 1, "recipient_uuid": "33333333-3333-3333-3333-333333333333", "is_read": False},
             {"notification_id": 2, "recipient_uuid": "33333333-3333-3333-3333-333333333333", "is_read": True},
         ]
-        self.system_audit_logs: List[Dict[str, Any]] = []
+        self.system_audit_logs: list[dict[str, Any]] = []
+        self.user_policy_consents: list[dict[str, Any]] = []
+        self.certification_awards: list[dict[str, Any]] = []
         self.fail_on_academic_record_insert: bool = False
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(
             {
                 "users": self.users,
+                "user_policy_consents": self.user_policy_consents,
                 "teachers": self.teachers,
                 "students": self.students,
                 "student_academic_records": self.student_academic_records,
@@ -503,33 +527,105 @@ class InMemoryDBState:
                 "volunteer_plans": self.volunteer_plans,
                 "volunteer_records": self.volunteer_records,
                 "merits": self.merits,
+                "notifications": self.notifications,
             }
         )
 
-    def restore(self, snap: Dict[str, Any]) -> None:
+    def restore(self, snap: dict[str, Any]) -> None:
         for k, v in snap.items():
             setattr(self, k, v)
 
 
 class FakeCursor:
-    def __init__(self, conn: "FakeConn") -> None:
+    def __init__(self, conn: FakeConn) -> None:
         self.conn = conn
-        self._results: List[Dict[str, Any]] = []
+        self._results: list[dict[str, Any]] = []
         self.rowcount: int = 0
         self.lastrowid: int = 0
 
-    async def __aenter__(self) -> "FakeCursor":
+    async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         return None
 
-    async def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         db = self.conn.state
         norm = " ".join(sql.split())
         norm_upper = norm.upper()
         self.rowcount = 0
         self._results = []
+
+        if "FROM VOLUNTEER_CRITERIA" in norm_upper:
+            return
+
+        # notifications unread count (contains EXISTS subqueries referencing teachers/assignments, so match first)
+        if (
+            "FROM NOTIFICATIONS WHERE RECIPIENT_UUID = %S AND IS_READ = FALSE" in norm_upper
+            or "FROM NOTIFICATIONS N WHERE N.RECIPIENT_UUID = %S AND N.IS_READ = FALSE" in norm_upper
+        ):
+            u_uuid = params[0]
+            today_str = str(params[1])[:10] if len(params) > 1 else datetime.now(UTC).strftime("%Y-%m-%d")
+            teacher_row = next(
+                (t for t in db.teachers if t.get("uuid") == u_uuid and not t.get("is_deleted")),
+                None,
+            )
+            has_demerit_perm = bool(
+                teacher_row
+                and any(
+                    dp["teacher_id"] == teacher_row["teachers_id"]
+                    and dp["permission_code"] == "DEMERIT_ALERT_RECEIVER"
+                    for dp in db.teacher_delegated_permissions
+                )
+            )
+            cnt = 0
+            for n in db.notifications:
+                if n.get("recipient_uuid") != u_uuid or n.get("is_read"):
+                    continue
+                if n.get("category") != "DEMERIT_ALERT":
+                    cnt += 1
+                    continue
+                if n.get("target_type") != "MERIT_THRESHOLD" or not teacher_row:
+                    continue
+                parts = str(n.get("target_id") or "").split(":")
+                if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                    continue
+                sid_n, yid_n = int(parts[0]), int(parts[1])
+                stu_row = next(
+                    (
+                        s
+                        for s in db.students
+                        if s["student_id"] == sid_n
+                        and not s.get("is_deleted")
+                        and (not s.get("retention_until") or str(s["retention_until"])[:10] >= today_str)
+                    ),
+                    None,
+                )
+                if not stu_row:
+                    continue
+                sar_row = next(
+                    (
+                        r
+                        for r in db.student_academic_records
+                        if r["student_id"] == sid_n and r["year_id"] == yid_n
+                    ),
+                    None,
+                )
+                if not sar_row:
+                    continue
+                is_homeroom = any(
+                    a["teacher_id"] == teacher_row["teachers_id"]
+                    and a.get("is_active")
+                    and a["year_id"] == yid_n
+                    and a.get("position") in ("정담임", "부담임")
+                    and a.get("grade") == sar_row.get("grade")
+                    and a.get("class") == sar_row.get("class")
+                    for a in db.teacher_yearly_assignments
+                )
+                if is_homeroom or has_demerit_perm:
+                    cnt += 1
+            self._results = [{"cnt": cnt}]
+            return
 
         # system_audit_logs INSERT
         if "INSERT INTO SYSTEM_AUDIT_LOGS" in norm_upper:
@@ -547,7 +643,7 @@ class FakeCursor:
                     "target_name": params[7],
                     "ip_address": params[8],
                     "details": params[9],
-                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "created_at": params[10] if len(params) > 10 else datetime.now(UTC).isoformat(),
                 }
             )
             self.rowcount = 1
@@ -573,6 +669,33 @@ class FakeCursor:
             self._results = [dict(u) for u in db.users if u["uuid"] == u_uuid and not u["is_deleted"]][:1]
             return
 
+        if "SELECT UUID, ID, EMAIL, ROLE FROM USERS WHERE UUID = %S AND IS_DELETED = FALSE" in norm_upper:
+            u_uuid = params[0]
+            self._results = [
+                {"uuid": u["uuid"], "id": u["id"], "email": u.get("email"), "role": u["role"]}
+                for u in db.users
+                if u["uuid"] == u_uuid and not u["is_deleted"]
+            ][:1]
+            return
+
+        if "SELECT UUID, ID, EMAIL FROM USERS WHERE UUID = %S AND IS_DELETED = FALSE" in norm_upper:
+            u_uuid = params[0]
+            self._results = [
+                {"uuid": u["uuid"], "id": u["id"], "email": u.get("email")}
+                for u in db.users
+                if u["uuid"] == u_uuid and not u["is_deleted"]
+            ][:1]
+            return
+
+        if "SELECT UUID, ID, ROLE FROM USERS WHERE UUID = %S AND IS_DELETED = FALSE" in norm_upper:
+            u_uuid = params[0]
+            self._results = [
+                {"uuid": u["uuid"], "id": u["id"], "role": u["role"]}
+                for u in db.users
+                if u["uuid"] == u_uuid and not u["is_deleted"]
+            ][:1]
+            return
+
         if "SELECT UUID, ID FROM USERS WHERE UUID = %S AND IS_DELETED = FALSE" in norm_upper:
             u_uuid = params[0]
             self._results = [{"uuid": u["uuid"], "id": u["id"]} for u in db.users if u["uuid"] == u_uuid and not u["is_deleted"]][:1]
@@ -593,6 +716,16 @@ class FakeCursor:
             self._results = [{"uuid": u["uuid"]} for u in db.users if (u.get("email") or "").lower() == em and u["uuid"] != u_uuid][:1]
             return
 
+        if "SELECT UUID FROM STUDENTS WHERE EMAIL = %S AND UUID != %S" in norm_upper:
+            em, u_uuid = params[0], params[1]
+            self._results = [{"uuid": s["uuid"]} for s in db.students if (s.get("email") or "").lower() == em and s["uuid"] != u_uuid][:1]
+            return
+
+        if "SELECT UUID FROM TEACHERS WHERE EMAIL = %S AND UUID != %S" in norm_upper:
+            em, u_uuid = params[0], params[1]
+            self._results = [{"uuid": t["uuid"]} for t in db.teachers if (t.get("email") or "").lower() == em and t["uuid"] != u_uuid][:1]
+            return
+
         if "SELECT UUID FROM USERS WHERE EMAIL = %S AND IS_DELETED = FALSE" in norm_upper:
             em = params[0]
             self._results = [{"uuid": u["uuid"]} for u in db.users if (u.get("email") or "").lower() == em and not u["is_deleted"]][:1]
@@ -607,7 +740,7 @@ class FakeCursor:
             u_uuid = params[0]
             for u in db.users:
                 if u["uuid"] == u_uuid:
-                    u["last_login_at"] = datetime.now(timezone.utc)
+                    u["last_login_at"] = datetime.now(UTC)
                     self.rowcount = 1
             return
 
@@ -628,7 +761,7 @@ class FakeCursor:
                 if u["uuid"] == u_uuid and not u["is_deleted"] and (extra_email is None or (u.get("email") or "").lower() == extra_email):
                     u["password"] = pw_hash
                     u["must_change_password"] = False
-                    u["password_changed_at"] = datetime.now(timezone.utc)
+                    u["password_changed_at"] = datetime.now(UTC)
                     self.rowcount = 1
             return
 
@@ -637,7 +770,7 @@ class FakeCursor:
             for u in db.users:
                 if u["uuid"] == u_uuid and not u["is_deleted"]:
                     u["password"] = pw_hash
-                    u["password_changed_at"] = datetime.now(timezone.utc)
+                    u["password_changed_at"] = datetime.now(UTC)
                     self.rowcount = 1
             return
 
@@ -668,7 +801,7 @@ class FakeCursor:
         # invitations & register
         if "FROM INVITATIONS WHERE CODE = %S" in norm_upper:
             code = params[0]
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             out = []
             for inv in db.invitations:
                 if inv["code"] == code:
@@ -706,6 +839,29 @@ class FakeCursor:
                 }
             )
             self.rowcount = 1
+            return
+
+        if norm_upper.startswith("INSERT INTO USER_POLICY_CONSENTS"):
+            next_id = max([c["consent_id"] for c in db.user_policy_consents], default=0) + 1
+            db.user_policy_consents.append(
+                {
+                    "consent_id": next_id,
+                    "user_uuid": params[0],
+                    "policy_type": "TERMS",
+                    "policy_version": params[1],
+                    "agreed": True,
+                }
+            )
+            db.user_policy_consents.append(
+                {
+                    "consent_id": next_id + 1,
+                    "user_uuid": params[2],
+                    "policy_type": "PRIVACY",
+                    "policy_version": params[3],
+                    "agreed": True,
+                }
+            )
+            self.rowcount = 2
             return
 
         if norm_upper.startswith("INSERT INTO STUDENTS"):
@@ -947,6 +1103,11 @@ class FakeCursor:
             self._results = [{"year": y["year"]} for y in sorted(db.academic_years, key=lambda x: x["year"], reverse=True)]
             return
 
+        if "FROM MERIT_RULES MR JOIN ACADEMIC_YEARS AY" in norm_upper:
+            active_yids = {y["year_id"] for y in db.academic_years if y.get("status") == "ACTIVE"}
+            self._results = [dict(r) for r in db.merit_rules if r["is_active"] and r.get("year_id") in active_yids]
+            return
+
         if "FROM MERIT_RULES WHERE IS_ACTIVE = TRUE" in norm_upper:
             self._results = [dict(r) for r in db.merit_rules if r["is_active"]]
             return
@@ -963,11 +1124,21 @@ class FakeCursor:
 
         if "FROM SUBMISSIONS S JOIN STUDENTS ST ON S.STUDENT_ID = ST.STUDENT_ID" in norm_upper:
             sub_id = int(params[0])
+            cutoff = str(params[1]) if len(params) > 1 else None
             st_map = {s["student_id"]: s for s in db.students}
+            u_map = {u["uuid"]: u for u in db.users}
             for sub in db.submissions:
                 if sub["submission_id"] == sub_id and not sub.get("is_deleted"):
-                    row = dict(sub)
                     st = st_map.get(sub["student_id"], {})
+                    if st.get("is_deleted"):
+                        continue
+                    u = u_map.get(st.get("uuid") or "", {})
+                    if u and u.get("is_deleted"):
+                        continue
+                    ret = st.get("retention_until")
+                    if cutoff and ret is not None and str(ret) < cutoff:
+                        continue
+                    row = dict(sub)
                     row["student_uuid"] = st.get("uuid")
                     row["student_name"] = st.get("name")
                     self._results = [row]
@@ -984,19 +1155,19 @@ class FakeCursor:
             ][:1]
             return
 
-        if "SELECT STUDENT_ID FROM VOLUNTEER_PLANS" in norm_upper:
+        if "SELECT STUDENT_ID, YEAR_ID FROM VOLUNTEER_PLANS" in norm_upper or "SELECT STUDENT_ID FROM VOLUNTEER_PLANS" in norm_upper:
             p1, p2 = params[0], params[1]
             self._results = [
-                {"student_id": vp["student_id"]}
+                {"student_id": vp["student_id"], "year_id": vp.get("year_id")}
                 for vp in db.volunteer_plans
                 if vp.get("file_path") in (p1, p2) and not vp.get("is_deleted")
             ][:1]
             return
 
-        if "SELECT STUDENT_ID FROM VOLUNTEER_RECORDS" in norm_upper:
+        if "SELECT STUDENT_ID, YEAR_ID FROM VOLUNTEER_RECORDS" in norm_upper or "SELECT STUDENT_ID FROM VOLUNTEER_RECORDS" in norm_upper:
             p1, p2 = params[0], params[1]
             self._results = [
-                {"student_id": vr["student_id"]}
+                {"student_id": vr["student_id"], "year_id": vr.get("year_id")}
                 for vr in db.volunteer_records
                 if vr.get("file_path") in (p1, p2) and not vr.get("is_deleted")
             ][:1]
@@ -1029,13 +1200,6 @@ class FakeCursor:
             ]
             return
 
-        # notifications unread count
-        if "FROM NOTIFICATIONS WHERE RECIPIENT_UUID = %S AND IS_READ = FALSE" in norm_upper:
-            u_uuid = params[0]
-            cnt = sum(1 for n in db.notifications if n["recipient_uuid"] == u_uuid and not n["is_read"])
-            self._results = [{"cnt": cnt}]
-            return
-
         if norm_upper == "SELECT 1":
             self._results = [{"1": 1}]
             return
@@ -1054,9 +1218,12 @@ class FakeCursor:
                 kw_f = params[p_idx]
                 p_idx += 2
             if "CREATED_AT >= %S" in norm_upper:
-                start_f = str(params[p_idx])[:10]
+                start_f = str(params[p_idx])[:19].replace("T", " ")
                 p_idx += 1
-            if "CREATED_AT < DATE_ADD(%S, INTERVAL 1 DAY)" in norm_upper:
+            if "CREATED_AT < %S" in norm_upper:
+                end_f = str(params[p_idx])[:19].replace("T", " ")
+                p_idx += 1
+            elif "CREATED_AT < DATE_ADD(%S, INTERVAL 1 DAY)" in norm_upper:
                 end_f = str(params[p_idx])[:10]
                 p_idx += 1
 
@@ -1067,13 +1234,18 @@ class FakeCursor:
                 if role_f and row["actor_role"] != role_f:
                     continue
                 if kw_f:
-                    kw = kw_f.strip("%").lower()
+                    raw_kw = kw_f[1:-1] if kw_f.startswith("%") and kw_f.endswith("%") else kw_f
+                    kw = raw_kw.replace("\\%", "%").replace("\\_", "_").replace("\\\\", "\\").lower()
                     if kw not in str(row.get("actor_id") or "").lower() and kw not in str(row.get("actor_name") or "").lower():
                         continue
-                created_day = str(row["created_at"])[:10]
-                if start_f and created_day < start_f:
+                raw_ts = row["created_at"]
+                if isinstance(raw_ts, datetime):
+                    created_ts = (raw_ts.astimezone(UTC) if raw_ts.tzinfo else raw_ts).strftime("%Y-%m-%d %H:%M:%S")
+                else:
+                    created_ts = str(raw_ts)[:19].replace("T", " ")
+                if start_f and created_ts < start_f:
                     continue
-                if end_f and created_day > end_f:
+                if end_f and created_ts >= end_f:
                     continue
                 filtered.append(dict(row))
 
@@ -1086,15 +1258,15 @@ class FakeCursor:
 
         # purge counts / expired students / deletes
         if "SELECT STUDENT_ID, UUID FROM STUDENTS WHERE RETENTION_UNTIL IS NOT NULL" in norm_upper:
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            cutoff_str = str(params[0])[:10] if params else datetime.now(UTC).strftime("%Y-%m-%d")
             self._results = [
                 {"student_id": s["student_id"], "uuid": s["uuid"]}
                 for s in db.students
-                if s.get("retention_until") and str(s["retention_until"])[:10] < today_str
+                if s.get("retention_until") and str(s["retention_until"])[:10] < cutoff_str
             ]
             return
         if "RETENTION_UNTIL IS NOT NULL" in norm_upper:
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            today_str = datetime.now(UTC).strftime("%Y-%m-%d")
             cnt = sum(
                 1 for s in db.students
                 if s.get("retention_until") and str(s["retention_until"])[:10] < today_str
@@ -1113,26 +1285,39 @@ class FakeCursor:
         if "SELECT COUNT(*) AS CNT FROM MERITS WHERE IS_DELETED = TRUE" in norm_upper:
             self._results = [{"cnt": sum(1 for x in db.merits if x.get("is_deleted"))}]
             return
-        if "UPDATE USERS SET EMAIL = NULL, IS_DELETED = TRUE WHERE UUID = %S" in norm_upper:
+        if "UPDATE USERS SET" in norm_upper and "EMAIL = NULL, IS_DELETED = TRUE WHERE UUID = %S" in norm_upper:
             target_uuid = params[0]
             for u in db.users:
                 if u["uuid"] == target_uuid:
+                    if "SET ID = CONCAT" in norm_upper:
+                        u["id"] = f"purged_{target_uuid}"
+                        u["password"] = "!PURGED!"
                     u["email"] = None
                     u["is_deleted"] = True
                     self.rowcount = 1
             return
-        if "UPDATE STUDENTS SET NAME = CONCAT" in norm_upper:
+        if "UPDATE STUDENTS SET" in norm_upper and "NAME = CONCAT" in norm_upper:
             sid = int(params[0])
             for s in db.students:
                 if s["student_id"] == sid:
+                    if "STUDENT_UID = CONCAT" in norm_upper:
+                        s["student_uid"] = f"PURGED-{sid}"
                     s["name"] = f"파기완료_{sid}"
                     s["email"] = f"purged_{sid}@deleted.invalid"
                     s["is_deleted"] = True
                     s["retention_until"] = None
                     self.rowcount = 1
             return
+        if "UPDATE PROMOTION_BATCH_ITEMS" in norm_upper:
+            self.rowcount = 0
+            return
         if norm_upper.startswith("DELETE "):
-            if "FROM SUBMISSIONS WHERE STUDENT_ID = %S" in norm_upper:
+            if "FROM STUDENT_ACADEMIC_RECORDS WHERE STUDENT_ID = %S" in norm_upper:
+                sid = int(params[0])
+                db.student_academic_records = [
+                    r for r in db.student_academic_records if r.get("student_id") != sid
+                ]
+            elif "FROM SUBMISSIONS WHERE STUDENT_ID = %S" in norm_upper:
                 sid = int(params[0])
                 db.submissions = [s for s in db.submissions if s.get("student_id") != sid]
             elif "FROM VOLUNTEER_RECORDS WHERE STUDENT_ID = %S" in norm_upper:
@@ -1147,23 +1332,51 @@ class FakeCursor:
             elif "FROM NOTIFICATIONS WHERE RECIPIENT_UUID = %S" in norm_upper:
                 suuid = params[0]
                 db.notifications = [n for n in db.notifications if n.get("recipient_uuid") != suuid]
+            elif "FROM NOTIFICATIONS WHERE TARGET_TYPE = 'MERIT_THRESHOLD' AND TARGET_ID LIKE %S" in norm_upper:
+                prefix = str(params[0]).rstrip("%")
+                db.notifications = [
+                    n
+                    for n in db.notifications
+                    if not (
+                        n.get("target_type") == "MERIT_THRESHOLD"
+                        and str(n.get("target_id") or "").startswith(prefix)
+                    )
+                ]
+            elif "FROM CERTIFICATION_AWARDS WHERE STUDENT_ID = %S" in norm_upper:
+                sid = int(params[0])
+                before = len(db.certification_awards)
+                db.certification_awards = [x for x in db.certification_awards if x.get("student_id") != sid]
+                self.rowcount = before - len(db.certification_awards)
+                return
             elif "FROM SUBMISSIONS WHERE" in norm_upper:
+                before = len(db.submissions)
                 db.submissions = [s for s in db.submissions if not s.get("is_deleted")]
+                self.rowcount = before - len(db.submissions)
+                return
             elif "FROM VOLUNTEER_RECORDS WHERE" in norm_upper:
+                before = len(db.volunteer_records)
                 db.volunteer_records = [x for x in db.volunteer_records if not x.get("is_deleted")]
+                self.rowcount = before - len(db.volunteer_records)
+                return
             elif "FROM VOLUNTEER_PLANS WHERE" in norm_upper:
+                before = len(db.volunteer_plans)
                 db.volunteer_plans = [x for x in db.volunteer_plans if not x.get("is_deleted")]
+                self.rowcount = before - len(db.volunteer_plans)
+                return
             elif "FROM MERITS WHERE" in norm_upper:
+                before = len(db.merits)
                 db.merits = [x for x in db.merits if not x.get("is_deleted")]
+                self.rowcount = before - len(db.merits)
+                return
             self.rowcount = 1
             return
 
         raise NotImplementedError(f"Unhandled SQL in FakeCursor: {norm}")
 
-    async def fetchone(self) -> Optional[Dict[str, Any]]:
+    async def fetchone(self) -> dict[str, Any] | None:
         return self._results[0] if self._results else None
 
-    async def fetchall(self) -> List[Dict[str, Any]]:
+    async def fetchall(self) -> list[dict[str, Any]]:
         return list(self._results)
 
 
@@ -1171,7 +1384,7 @@ class FakeConn:
     def __init__(self, state: InMemoryDBState) -> None:
         self.state = state
         self._autocommit = True
-        self._snapshot: Optional[Dict[str, Any]] = None
+        self._snapshot: dict[str, Any] | None = None
 
     def cursor(self, *_args: Any, **_kwargs: Any) -> FakeCursor:
         return FakeCursor(self)

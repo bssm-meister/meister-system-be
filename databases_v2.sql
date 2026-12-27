@@ -1,3 +1,5 @@
+SET NAMES utf8mb4;
+
 -- ============================================================================
 -- 마이스터 역량인증제 데이터베이스 스키마 v2.0 (MySQL 8.0+)
 -- V2 계약서(5대 영역·동적 급간·봉사시간 통합·상벌점·교사 위임 권한·일회용 임시 항목·낙관적 락·비동기 배치) 동기화
@@ -11,6 +13,8 @@ CREATE TABLE academic_years
   status              ENUM('ACTIVE', 'GRACE_PERIOD', 'CLOSED') NOT NULL DEFAULT 'CLOSED' COMMENT '학년도 운영 상태',
   copied_from_year_id INT  NULL     COMMENT '기준 복제 원본 학년도 ID',
   archived_at         DATETIME NULL COMMENT '학년도 마감/보관 시각',
+  created_at DATETIME NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX uq_single_active ((CASE WHEN status='ACTIVE' THEN 1 ELSE NULL END)),
   PRIMARY KEY (year_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '학년도 관리 테이블';
 
@@ -22,9 +26,9 @@ CREATE TABLE certification_policies
   policy_id               INT          NOT NULL AUTO_INCREMENT COMMENT '인증 판정 정책 ID',
   year_id                 INT          NOT NULL COMMENT '대상 학년도(기수) ID',
   min_total_score         DECIMAL(6,2) NULL     COMMENT '졸업 인증 최소 총점 (NULL이면 총점 하한 미적용)',
-  required_min_area_grade VARCHAR(10)  NOT NULL DEFAULT 'A' COMMENT '전 영역 최소 요구 등급 (예: A, B)',
-  min_achieved_area_count TINYINT      NULL     COMMENT '최소 달성 영역 수 (NULL이면 전 영역 필수)',
-  pass_grades_json        JSON         NULL     COMMENT '인정 통과 등급 목록 (예: ["S","A"])',
+  required_min_area_grade VARCHAR(10)  NOT NULL DEFAULT 'B' COMMENT '전 영역 최소 요구 등급 (예: B, A)',
+  min_achieved_area_count TINYINT      NULL     COMMENT '전 영역 달성 기준 (NULL 또는 5만 허용, 계산기 검증)',
+  pass_grades_json        JSON         NULL     COMMENT '인정 통과 등급 목록 (예: ["S","A","B"])',
   rule_description        TEXT         NULL     COMMENT '관리자용 판정 기준 설명 메모',
   updated_at              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (policy_id),
@@ -37,6 +41,7 @@ CREATE TABLE certification_areas
   year_id       INT          NOT NULL COMMENT '대상 학년도(기수) ID',
   grade         TINYINT      NOT NULL DEFAULT 0 COMMENT '대상 학년 (0: 3년 누적 공통, 1~3: 학년별 영역 — Bug 5 학년 분리 집계 지원)',
   name          VARCHAR(60)  NOT NULL COMMENT '인증 영역',
+  description   TEXT         NULL COMMENT '영역 설명',
   ratio_pct     DECIMAL(5,2) NULL     COMMENT '영역 배점 비율 (%)',
   max_score     DECIMAL(6,2) NOT NULL COMMENT '영역 3년 누적 최대 배점',
   display_order TINYINT      NOT NULL DEFAULT 0 COMMENT '화면 표시 순서',
@@ -158,6 +163,19 @@ CREATE TABLE password_reset_tokens
   PRIMARY KEY (token_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '비밀번호 찾기/재설정 토큰 관리 테이블';
 
+CREATE TABLE user_policy_consents
+(
+  consent_id     BIGINT                   NOT NULL AUTO_INCREMENT COMMENT '동의 이력 ID',
+  user_uuid      VARCHAR(36)              NOT NULL COMMENT '유저 UUID',
+  policy_type    ENUM('TERMS', 'PRIVACY') NOT NULL COMMENT '문서 유형 (이용약관 / 개인정보처리방침)',
+  policy_version VARCHAR(20)              NOT NULL COMMENT '동의한 문서 버전 또는 시행일',
+  agreed         BOOL                     NOT NULL DEFAULT TRUE COMMENT '동의 여부',
+  agreed_at      DATETIME                 NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '동의 시각',
+  PRIMARY KEY (consent_id),
+  UNIQUE KEY uq_user_policy_version (user_uuid, policy_type, policy_version),
+  KEY idx_user_policy_consents_user (user_uuid)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '사용자 약관·개인정보 동의 이력 테이블';
+
 CREATE TABLE invitations
 (
   invitation_id   INT          NOT NULL AUTO_INCREMENT COMMENT '초대 코드 고유 ID',
@@ -263,6 +281,10 @@ CREATE TABLE promotion_batches
   source_year_id    INT          NOT NULL COMMENT '이전 학년도 ID',
   target_year_id    INT          NOT NULL COMMENT '신규 학년도 ID',
   status            ENUM('PREVIEW', 'CONFIRMED', 'CANCELLED') NOT NULL DEFAULT 'PREVIEW' COMMENT '미리보기/확정/취소 상태',
+  roster_hash       BINARY(32)   NULL UNIQUE,
+  source_hash       BINARY(32)   NULL,
+  previewed_at      DATETIME     NULL,
+  teacher_mappings  JSON         NULL,
   uploaded_filename VARCHAR(255) NULL     COMMENT '업로드한 반편성 파일명',
   created_by        VARCHAR(36)  NULL     COMMENT '배치 생성 관리자 UUID',
   confirmed_by      VARCHAR(36)  NULL     COMMENT '최종 진급 확정 관리자 UUID',
@@ -308,6 +330,24 @@ CREATE TABLE student_certification_snapshots
   PRIMARY KEY (snapshot_id),
   CONSTRAINT UQ_student_snapshot_type UNIQUE (student_id, snapshot_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '학생 3년 누적 및 졸업 최종 인증 스냅샷 테이블';
+
+CREATE TABLE certification_awards
+(
+  award_id        BIGINT       NOT NULL AUTO_INCREMENT,
+  student_id      INT          NOT NULL,
+  year_id         INT          NOT NULL,
+  serial_no       VARCHAR(100) NULL,
+  award_date      DATE         NOT NULL,
+  awarded_by_uuid VARCHAR(36)  NOT NULL,
+  assessment_json JSON         NOT NULL,
+  created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (award_id),
+  CONSTRAINT uq_certification_awards_student UNIQUE (student_id),
+  CONSTRAINT uq_certification_awards_serial UNIQUE (serial_no),
+  CONSTRAINT fk_certification_award_student FOREIGN KEY (student_id) REFERENCES students(student_id),
+  CONSTRAINT fk_certification_award_year FOREIGN KEY (year_id) REFERENCES academic_years(year_id),
+  CONSTRAINT fk_certification_award_actor FOREIGN KEY (awarded_by_uuid) REFERENCES users(uuid)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '공식 인증서 수여 및 사정 스냅샷';
 
 CREATE TABLE submissions_status
 (
@@ -414,6 +454,22 @@ CREATE TABLE batch_tasks
   PRIMARY KEY (task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '대용량 Excel 비동기 배치 및 SSE 진행률 관리 테이블';
 
+CREATE TABLE volunteer_criteria
+(
+ year_id INT NOT NULL PRIMARY KEY,
+ graduation_goal_hours DECIMAL(5,2) NOT NULL DEFAULT 85.00,
+ weekday_daily_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 2.00,
+ weekday_max_special_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 8.00,
+ holiday_daily_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 8.00,
+ assistant_semester_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 20.00,
+ CONSTRAINT fk_volunteer_criteria_year FOREIGN KEY(year_id) REFERENCES academic_years(year_id) ON DELETE CASCADE,
+ CONSTRAINT ck_volunteer_criteria_bounds CHECK (
+ graduation_goal_hours>0 AND graduation_goal_hours<=999.5 AND weekday_daily_cap_hours>0 AND weekday_daily_cap_hours<=2
+ AND weekday_max_special_cap_hours>=weekday_daily_cap_hours AND weekday_max_special_cap_hours<=8
+ AND holiday_daily_cap_hours>=weekday_daily_cap_hours AND holiday_daily_cap_hours<=8
+ AND assistant_semester_cap_hours>0 AND assistant_semester_cap_hours<=20)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE volunteer_plans
 (
   plan_id           INT          NOT NULL AUTO_INCREMENT COMMENT '봉사 사전 계획서 고유 ID',
@@ -480,6 +536,15 @@ CREATE TABLE volunteer_records
   PRIMARY KEY (volunteer_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '봉사활동 실적 원장 테이블 (징계 봉사 격리 포함)';
 
+CREATE TABLE volunteer_import_entries
+(
+ fingerprint CHAR(64) NOT NULL PRIMARY KEY,
+ year_id INT NOT NULL,
+ volunteer_id INT NULL,
+ CONSTRAINT fk_volunteer_import_year FOREIGN KEY(year_id) REFERENCES academic_years(year_id),
+ CONSTRAINT fk_volunteer_import_record FOREIGN KEY(volunteer_id) REFERENCES volunteer_records(volunteer_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE merit_rules
 (
   rule_id        INT          NOT NULL AUTO_INCREMENT COMMENT '생활규정 상벌점 항목 ID',
@@ -488,6 +553,7 @@ CREATE TABLE merit_rules
   type           ENUM('MERIT', 'DEMERIT') NOT NULL COMMENT '상점(MERIT) / 벌점(DEMERIT) 구분',
   category       VARCHAR(50)  NOT NULL COMMENT '규정 분류 (예: 출결, 기숙사, 교칙, 선행)',
   title          VARCHAR(150) NOT NULL COMMENT '생활규정 사유 항목명',
+  description TEXT NULL,
   default_points DECIMAL(5,2) NOT NULL COMMENT '자동 부여 기본 점수',
   related_area   VARCHAR(100) NULL     COMMENT '연계 인증 영역 (예: 인성/직업의식)',
   is_active      BOOL         NOT NULL DEFAULT TRUE COMMENT '사용 여부',
@@ -514,6 +580,7 @@ CREATE TABLE merits
   is_reflected    BOOL         NOT NULL DEFAULT TRUE,
   is_deleted      BOOL         NULL     DEFAULT FALSE COMMENT 'Soft Delete',
   deleted_at      DATETIME     NULL     COMMENT 'Soft Delete 시각 (UTC)',
+  version          INT NOT NULL DEFAULT 1,
   PRIMARY KEY (merits_point_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT '상/벌점 테이블';
 
@@ -674,6 +741,12 @@ ALTER TABLE users
 
 ALTER TABLE password_reset_tokens
   ADD CONSTRAINT FK_users_TO_password_reset_tokens
+    FOREIGN KEY (user_uuid)
+    REFERENCES users (uuid)
+    ON DELETE CASCADE;
+
+ALTER TABLE user_policy_consents
+  ADD CONSTRAINT FK_users_TO_user_policy_consents
     FOREIGN KEY (user_uuid)
     REFERENCES users (uuid)
     ON DELETE CASCADE;
@@ -1060,6 +1133,18 @@ CREATE INDEX idx_batch_tasks_creator
 CREATE INDEX idx_notifications_recipient
   ON notifications (recipient_uuid, is_read, created_at DESC);
 
+CREATE INDEX idx_notifications_sse_poll
+  ON notifications (recipient_uuid, notification_id);
+
+CREATE INDEX idx_notifications_target
+  ON notifications (recipient_uuid, target_type, target_id(64));
+
+CREATE INDEX idx_audit_batch_target
+  ON system_audit_logs (action_type, target_type, target_id, created_at);
+
+CREATE INDEX idx_submissions_purge
+  ON submissions (is_deleted, updated_at);
+
 -- 제출 내역 정렬 최적화 복합 인덱스
 CREATE INDEX idx_submissions_history
   ON submissions (student_id, is_deleted, created_at DESC, submission_id DESC);
@@ -1078,6 +1163,12 @@ CREATE INDEX idx_submissions_logs_sort
 
 CREATE INDEX idx_merits_log_sort
   ON merits_log (created_at DESC, log_id DESC);
+
+-- 졸업 연도 범위 및 사용자 목록·이름 검색
+CREATE INDEX idx_partd_graduates ON students (enrollment_status, graduated_at);
+CREATE INDEX idx_partd_student_name ON students (name);
+CREATE INDEX idx_partd_teacher_name ON teachers (name);
+CREATE INDEX idx_partd_user_list ON users (is_deleted, created_at DESC, uuid);
 
 -- AI 챗봇 대화 세션 및 메시지 조회 최적화 인덱스
 CREATE INDEX idx_chat_conversations_user
@@ -1125,6 +1216,19 @@ ON DUPLICATE KEY UPDATE description = VALUES(description);
 -- ============================================================================
 
 -- ============================================================================
+-- 감사 로그 테이블(system_audit_logs) 최소권한(Append-Only) 운영 가이드 (VULN-08)
+-- 운영 DB에서는 앱 계정(meister_app)의 감사 로그 위변조/삭제를 차단하기 위해
+-- 스키마 전역 권한 대신 테이블별 최소권한을 부여하고 system_audit_logs에는
+-- SELECT, INSERT 권한만 허용(UPDATE, DELETE, DROP, TRUNCATE 금지)하십시오:
+--
+--   -- 주의: DB 전역 권한(swMeister.*)을 먼저 회수해야 테이블별 최소권한이 적용됩니다.
+--   REVOKE ALL PRIVILEGES ON swMeister.* FROM 'meister_app'@'%';
+--   -- 일반 업무 테이블에 SELECT, INSERT, UPDATE, DELETE 부여 후 감사 로그만 Append-Only 제한:
+--   GRANT SELECT, INSERT ON swMeister.system_audit_logs TO 'meister_app'@'%';
+--   FLUSH PRIVILEGES;
+-- ============================================================================
+
+-- ============================================================================
 -- [참고] 2026학년도 공식 5대 영역(총 900점 만점), 동적 급간 및 벌점 알림 정책 예시
 -- ============================================================================
 /*
@@ -1149,3 +1253,33 @@ INSERT INTO merit_alert_thresholds (year_id, threshold_points, alert_level, targ
   (@y2026, 10.00, 'WARNING', JSON_ARRAY('HOMEROOM'), '{student_name} 학생의 누적 벌점이 {points}점에 도달했습니다 (1단계 주의).'),
   (@y2026, 20.00, 'CRITICAL', JSON_ARRAY('HOMEROOM'), '{student_name} 학생의 누적 벌점이 {points}점을 초과했습니다 (2단계 경고).');
 */
+
+CREATE TABLE student_attendance (
+  attendance_id INT NOT NULL AUTO_INCREMENT,
+  student_id INT NOT NULL,
+  year_id INT NOT NULL,
+  semester TINYINT NOT NULL DEFAULT 1,
+  school_days SMALLINT NOT NULL DEFAULT 0,
+  absence_illness SMALLINT NOT NULL DEFAULT 0,
+  absence_unexcused SMALLINT NOT NULL DEFAULT 0,
+  absence_other SMALLINT NOT NULL DEFAULT 0,
+  tardy_illness SMALLINT NOT NULL DEFAULT 0,
+  tardy_unexcused SMALLINT NOT NULL DEFAULT 0,
+  tardy_other SMALLINT NOT NULL DEFAULT 0,
+  early_leave_illness SMALLINT NOT NULL DEFAULT 0,
+  early_leave_unexcused SMALLINT NOT NULL DEFAULT 0,
+  early_leave_other SMALLINT NOT NULL DEFAULT 0,
+  result_illness SMALLINT NOT NULL DEFAULT 0,
+  result_unexcused SMALLINT NOT NULL DEFAULT 0,
+  result_other SMALLINT NOT NULL DEFAULT 0,
+  remarks VARCHAR(500) NULL,
+  uploaded_by_uuid VARCHAR(36) NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (attendance_id),
+  UNIQUE KEY uq_student_attendance_period (student_id, year_id, semester),
+  KEY idx_student_attendance_year (year_id, semester),
+  CONSTRAINT fk_student_attendance_student FOREIGN KEY (student_id)
+    REFERENCES students(student_id) ON DELETE CASCADE,
+  CONSTRAINT fk_student_attendance_year FOREIGN KEY (year_id)
+    REFERENCES academic_years(year_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

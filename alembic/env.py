@@ -10,12 +10,13 @@ import asyncio
 from logging.config import fileConfig
 from urllib.parse import quote_plus
 
-from alembic import context
 from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from alembic import context
 from core.config import get_settings
+from core.database import _build_db_ssl_context
 
 config = context.config
 
@@ -55,6 +56,8 @@ def do_run_migrations(connection: Connection) -> None:
     connection.execute(
         text("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
     )
+    # SQLAlchemy의 자동 트랜잭션을 종료해 Alembic이 버전 기록을 직접 커밋하게 한다.
+    connection.commit()
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -66,9 +69,14 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """온라인 비동기 마이그레이션 실행 (`asyncmy` 드라이버 재사용)."""
+    cfg = get_settings()
+    cfg.validate_production_secrets()
+    ssl_ctx = _build_db_ssl_context(cfg)
+    connect_args = {"ssl": ssl_ctx} if ssl_ctx is not None else {}
     connectable = create_async_engine(
         _build_database_url(),
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
     try:
         async with connectable.connect() as connection:

@@ -7,7 +7,7 @@ core/optimistic_lock.py - 낙관적 락(Optimistic Lock) 버전 충돌 검증 �
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 from core.exceptions import AppException, ErrorCode
 
@@ -16,7 +16,7 @@ try:
 except (ImportError, ModuleNotFoundError):  # pragma: no cover
     DictCursor = None  # type: ignore
 
-_LOCK_CHECK_QUERIES: Dict[Tuple[str, str], Tuple[str, ErrorCode]] = {
+_LOCK_CHECK_QUERIES: dict[tuple[str, str], tuple[str, ErrorCode]] = {
     ("submissions", "submission_id"): (
         "SELECT version, COALESCE(is_deleted, FALSE) AS is_deleted FROM submissions WHERE submission_id = %s LIMIT 1",
         ErrorCode.SUBMISSION_NOT_FOUND,
@@ -39,7 +39,7 @@ async def assert_optimistic_lock(
     pk_val: int,
     expected_version: int,
     rowcount: int,
-    not_found_code: Optional[ErrorCode] = None,
+    not_found_code: ErrorCode | None = None,
 ) -> None:
     """
     `UPDATE ... SET version = version + 1 WHERE <pk> = %s AND version = %s AND is_deleted = FALSE`
