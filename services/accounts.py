@@ -66,7 +66,7 @@ async def graduates(cur, year, search, page):
     return total, rows
 
 
-async def users(cur, role, deleted, search, page):
+async def users(cur, role, deleted, search, page, *, unmask: bool = False):
     filters = (deleted, role, role_to_code(role) if role else None, kst_today())
     if search:
         # Deduplicate matches before looking up accounts. A correlated UNION scans every active user.
@@ -153,10 +153,11 @@ async def users(cur, role, deleted, search, page):
         else:
             position = None
             delegated = []
+        clean_name = strip_homonym_suffix(row["name"])
         row.update(
-            name=mask_name(strip_homonym_suffix(row["name"])),
-            id=mask_login_id(row["id"]),
-            email=mask_email(row["email"]) if row["email"] else None,
+            name=clean_name if unmask else mask_name(clean_name),
+            id=row["id"] if unmask else mask_login_id(row["id"]),
+            email=row["email"] if (unmask or not row["email"]) else mask_email(row["email"]),
             role=normalized_role,
             is_deleted=bool(row["is_deleted"]),
             must_change_password=bool(row["must_change_password"]),
