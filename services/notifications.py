@@ -39,12 +39,10 @@ async def visible_notifications(cur, actor, paging, *, unread_only=False, catego
                   AND r.student_id=CAST(SUBSTRING_INDEX(n.target_id,':',1) AS UNSIGNED)
                 JOIN students s ON s.student_id=r.student_id AND COALESCE(s.is_deleted,FALSE)=FALSE
                   AND (s.retention_until IS NULL OR s.retention_until>=%s)
-                WHERE u.role=1 AND t.uuid=u.uuid AND COALESCE(t.is_deleted,FALSE)=FALSE AND (
-                    EXISTS (SELECT 1 FROM teacher_yearly_assignments a
-                        WHERE a.teacher_id=t.teachers_id AND a.is_active=TRUE AND a.year_id=r.year_id
-                          AND a.position IN ('정담임','부담임') AND a.grade=r.grade AND a.class=r.class)
-                    OR EXISTS (SELECT 1 FROM teacher_delegated_permissions dp
-                        WHERE dp.teacher_id=t.teachers_id AND dp.permission_code='DEMERIT_ALERT_RECEIVER')
+                WHERE u.role=1 AND t.uuid=u.uuid AND COALESCE(t.is_deleted,FALSE)=FALSE AND EXISTS (
+                    SELECT 1 FROM teacher_yearly_assignments a
+                    WHERE a.teacher_id=t.teachers_id AND a.is_active=TRUE AND a.year_id=r.year_id
+                      AND a.position IN ('정담임','부담임') AND a.grade=r.grade AND a.class=r.class
                 )
               ))
         ), page AS (
@@ -147,12 +145,10 @@ async def mark_all(conn: Any, actor: Actor, *, request: Request | None = None) -
                   AND r.student_id=CAST(SUBSTRING_INDEX(n.target_id,':',1) AS UNSIGNED)
                 JOIN students s ON s.student_id=r.student_id AND COALESCE(s.is_deleted,FALSE)=FALSE
                   AND (s.retention_until IS NULL OR s.retention_until>=%s)
-                WHERE u.role=1 AND t.uuid=u.uuid AND COALESCE(t.is_deleted,FALSE)=FALSE AND (
-                    EXISTS (SELECT 1 FROM teacher_yearly_assignments a
-                        WHERE a.teacher_id=t.teachers_id AND a.is_active=TRUE AND a.year_id=r.year_id
-                          AND a.position IN ('정담임','부담임') AND a.grade=r.grade AND a.class=r.class)
-                    OR EXISTS (SELECT 1 FROM teacher_delegated_permissions dp
-                        WHERE dp.teacher_id=t.teachers_id AND dp.permission_code='DEMERIT_ALERT_RECEIVER')
+                WHERE u.role=1 AND t.uuid=u.uuid AND COALESCE(t.is_deleted,FALSE)=FALSE AND EXISTS (
+                    SELECT 1 FROM teacher_yearly_assignments a
+                    WHERE a.teacher_id=t.teachers_id AND a.is_active=TRUE AND a.year_id=r.year_id
+                      AND a.position IN ('정담임','부담임') AND a.grade=r.grade AND a.class=r.class
                 )
               ))""",
                 (actor.uuid, actor.role_code, kst_today()),

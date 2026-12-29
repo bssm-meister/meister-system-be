@@ -1,6 +1,6 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 
 from core.authorization import Actor, authorize_student_access, authorize_submission_review, resolve_teacher_scope
 from core.database import get_redis
@@ -8,9 +8,14 @@ from core.exceptions import AppException, ErrorCode
 from core.security import get_client_ip
 from schemas import advice as views
 from schemas.advice import AnomalyAudit, Chat, ClassChat, Classification, Recommendation, ReviewDraft
+from schemas.ai_criteria import (
+    ApplyGeneratedCriteriaRequest,
+    ApplyGeneratedCriteriaResponse,
+    GeneratedCriteriaDraft,
+)
 from schemas.common import SrFormat
 from schemas.school import YearGrade
-from services import advice, anomalies, school_stats
+from services import advice, ai_criteria_generator, anomalies, school_stats
 from services.advice_provider import advise, topics
 from services.operations import (
     get_current_operator,
@@ -18,6 +23,7 @@ from services.operations import (
     require_educator,
     require_manager,
     require_pupil,
+    require_school_staff,
     school_year,
     throttle,
 )
@@ -228,3 +234,44 @@ async def audit_anomalies(
         uid=actor.uuid,
     )
     return SrFormat.ok(data=data, message="이상 징후 검토를 완료했습니다.")
+
+
+@router.post("/criteria/generate-from-pdf")
+async def generate_criteria_from_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    year: int | None = Form(default=None, ge=1000, le=9998),
+    grade: int | None = Form(default=None, ge=0, le=3),
+    actor: Actor = Depends(require_school_staff),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[GeneratedCriteriaDraft]:
+    await throttle(request, actor, redis, 10)
+    filename = file.filename
+    if not (filename or "").strip().lower().endswith(".pdf"):
+        raise AppException(ErrorCode.INVALID_FILE_TYPE, "PDF 파일(.pdf)만 업로드할 수 있습니다.")
+    if file.size is not None and file.size > ai_criteria_generator.MAX_PDF_BYTES:
+        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
+    data = await file.read(ai_criteria_generator.MAX_PDF_BYTES + 1)
+    if len(data) > ai_criteria_generator.MAX_PDF_BYTES:
+        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
+    result = await ai_criteria_generator.generate_from_pdf(
+        actor,
+        get_client_ip(request),
+        file_bytes=data,
+        filename=filename,
+        year=year,
+        grade=grade,
+    )
+    return SrFormat.ok(data=result, message="운영계획 PDF 기반 세부 기준 초안을 생성했습니다.")
+
+
+@router.post("/criteria/apply")
+async def apply_generated_criteria(
+    request: Request,
+    body: ApplyGeneratedCriteriaRequest,
+    actor: Actor = Depends(require_manager),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[ApplyGeneratedCriteriaResponse]:
+    await throttle(request, actor, redis, 20)
+    result = await ai_criteria_generator.apply_criteria(actor, get_client_ip(request), body)
+    return SrFormat.ok(data=result, message="AI가 생성한 세부 기준을 반영했습니다.")

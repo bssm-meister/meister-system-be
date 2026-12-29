@@ -4,7 +4,7 @@ import pytest
 from test_volunteer_plans import headers
 from test_volunteer_records import client as record_client
 from test_volunteer_records import plan_conn as record_conn
-from test_volunteer_records import submit
+from test_volunteer_records import seed_record
 
 client = record_client
 plan_conn = record_conn
@@ -13,7 +13,7 @@ BASE = "/api/v2/volunteer/records"
 
 
 async def test_closed_year_read_is_consistent_but_review_is_denied(client, db_state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+    rid = seed_record(db_state, student_id=101)
     db_state.academic_years[0]["status"] = "CLOSED"
     t = headers(db_state, "homeroom21")
     assert (await client.get(f"{BASE}/{rid}", headers=t)).status_code == 200

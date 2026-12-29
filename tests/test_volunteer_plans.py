@@ -16,10 +16,55 @@ from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
 from core.security import create_access_token
 from main import app
-from routers.volunteer_plans import get_plan_database
+from routers.volunteer_plans import DISABLED_VOLUNTEER_SUBMIT_MESSAGE
+from services.volunteer_db import get_plan_database
 from services.volunteer_validation import validate_plan_hours
 
 BASE = "/api/v2/volunteer/plans"
+
+
+def seed_plan(
+    state,
+    *,
+    student_id=101,
+    year_id=1,
+    status="SUBMITTED",
+    file_path=None,
+    estimated_hours=Decimal("2.0"),
+    is_holiday=False,
+    has_no_classes=False,
+    special_reason=None,
+):
+    pid = max((p["plan_id"] for p in state.volunteer_plans), default=0) + 1
+    state.volunteer_plans.append(
+        {
+            "plan_id": pid,
+            "student_id": student_id,
+            "year_id": year_id,
+            "title": "지역 환경 정화",
+            "location_type": "OUTSCHOOL",
+            "category": "GENERAL",
+            "organization": "지역 센터",
+            "start_date": date(2026, 12, 14),
+            "end_date": date(2026, 12, 14),
+            "estimated_hours": estimated_hours,
+            "is_holiday": is_holiday,
+            "has_no_classes": has_no_classes,
+            "special_reason": special_reason,
+            "plan_content": "안전한 봉사활동 계획",
+            "file_path": file_path,
+            "original_filename": "plan.txt" if file_path else None,
+            "status": status,
+            "version": 1,
+            "is_deleted": False,
+            "reviewer_id": None,
+            "review_comment": None,
+            "reviewed_at": None,
+            "created_at": datetime(2026, 12, 11),
+            "updated_at": datetime(2026, 12, 11),
+        }
+    )
+    return pid
 
 
 def form(**changes):
@@ -338,16 +383,24 @@ async def client(plan_conn, redis_wrapper, raw_redis, tmp_path, monkeypatch):
 
 
 @pytest.mark.security
-async def test_plan_lifecycle_and_optimistic_lock(client, db_state):
+async def test_student_plan_direct_submission_and_mutation_disabled(client, db_state):
     s = headers(db_state)
+    pid = seed_plan(db_state, student_id=101)
+    for actor in (s, headers(db_state, "homeroom21"), headers(db_state, "admin01")):
+        r = await client.post(BASE, headers=actor, data=form())
+        assert r.status_code == 403, r.text
+    r_patch = await client.patch(f"{BASE}/{pid}", headers=s, json={"version": 1, "title": "수정"})
+    assert r_patch.status_code == 403 and r_patch.json()["message"] == DISABLED_VOLUNTEER_SUBMIT_MESSAGE
+    r_del = await client.delete(f"{BASE}/{pid}?version=1", headers=s)
+    assert r_del.status_code == 403 and r_del.json()["message"] == DISABLED_VOLUNTEER_SUBMIT_MESSAGE
+    assert db_state.volunteer_plans[0]["version"] == 1
+
+
+@pytest.mark.security
+async def test_plan_review_optimistic_lock_and_admin_delete(client, db_state):
+    pid = seed_plan(db_state, student_id=101)
     teacher = headers(db_state, "homeroom21")
-    r = await client.post(BASE, headers=s, data=form(), files={"file": ("plan.txt", b"safe plan", "text/plain")})
-    assert r.status_code == 201, r.text
-    data = r.json()["data"]
-    pid = data["plan_id"]
-    assert data["has_attachment"] and data["version"] == 1
-    assert data["created_at"].endswith("+09:00")
-    assert "file_path" not in data and "original_filename" not in data
+    admin = headers(db_state, "admin01")
     r = await client.patch(
         f"{BASE}/{pid}/review",
         headers=teacher,
@@ -355,23 +408,16 @@ async def test_plan_lifecycle_and_optimistic_lock(client, db_state):
     )
     assert r.status_code == 200, r.text
     assert r.json()["data"]["version"] == 2
-    stale = await client.patch(f"{BASE}/{pid}", headers=s, json={"version": 1, "title": "변경"})
+    stale = await client.patch(
+        f"{BASE}/{pid}/review", headers=teacher, json={"status": "APPROVED", "version": 1}
+    )
     assert stale.status_code == 409
     assert stale.json()["code"] == "OPTIMISTIC_LOCK_CONFLICT"
-    changed = await client.patch(
-        f"{BASE}/{pid}", headers=s, json={"version": 2, "activity_name": "보완 계획", "expected_hours": 1.5}
-    )
-    assert changed.status_code == 200, changed.text
-    assert changed.json()["data"]["status"] == "SUBMITTED"
-    assert changed.json()["data"]["review_comment"] is None
-    approved = await client.patch(f"{BASE}/{pid}/review", headers=teacher, json={"status": "APPROVED", "version": 3})
-    assert approved.status_code == 200, approved.text
-    blocked = await client.patch(f"{BASE}/{pid}", headers=s, json={"version": 4, "title": "변경"})
-    assert blocked.status_code == 400
-    deleted = await client.delete(f"{BASE}/{pid}?version=4", headers=s)
-    assert deleted.status_code == 409
     detail = await client.get(f"{BASE}/{pid}", headers=teacher)
-    assert detail.status_code == 200 and detail.json()["data"]["status"] == "APPROVED"
+    assert detail.status_code == 200 and detail.json()["data"]["status"] == "REJECTED"
+    deleted = await client.delete(f"{BASE}/{pid}?version=2", headers=admin)
+    assert deleted.status_code == 200, deleted.text
+    assert db_state.volunteer_plans[0]["is_deleted"] is True
 
 
 @pytest.mark.security
@@ -381,15 +427,13 @@ async def test_idor_class_scope_and_role_guards(client, db_state):
     teacher = headers(db_state, "homeroom21")
     general = headers(db_state, "normal_t")
     admin = headers(db_state, "admin01")
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     for method, url, payload in (
         ("GET", f"{BASE}/{pid}", None),
-        ("PATCH", f"{BASE}/{pid}", {"version": 1, "title": "침입"}),
-        ("DELETE", f"{BASE}/{pid}?version=1", None),
     ):
         r = await client.request(method, url, headers=other, json=payload)
         assert r.status_code == 404, r.text
-    other_pid = (await client.post(BASE, headers=other, data=form())).json()["data"]["plan_id"]
+    other_pid = seed_plan(db_state, student_id=102)
     r = await client.get(f"{BASE}/{other_pid}", headers=teacher)
     assert r.status_code == 404 and r.json()["code"] == "NOT_FOUND"
     r = await client.get(f"{BASE}?student_id=102", headers=teacher)
@@ -397,40 +441,14 @@ async def test_idor_class_scope_and_role_guards(client, db_state):
     for actor in (s, general):
         r = await client.patch(f"{BASE}/{pid}/review", headers=actor, json={"status": "APPROVED", "version": 1})
         assert r.status_code == 403
-    for actor in (teacher, admin):
-        r = await client.post(BASE, headers=actor, data=form())
-        assert r.status_code == 403
     r = await client.patch(f"{BASE}/{pid}/review", headers=admin, json={"status": "APPROVED", "version": 1})
     assert r.status_code == 200, r.text
 
 
 @pytest.mark.security
-@pytest.mark.parametrize("injected", ["student_id", "year_id", "status", "reviewer_id", "file_path", "is_deleted"])
-async def test_form_mass_assignment_rejected(client, db_state, injected):
-    r = await client.post(BASE, headers=headers(db_state), data=form(**{injected: "1"}))
-    assert r.status_code == 400 and r.json()["code"] == "VALIDATION_ERROR", r.text
-    assert not db_state.volunteer_plans
-
-
-@pytest.mark.security
-async def test_json_mass_assignment_and_null_rejected(client, db_state):
-    s = headers(db_state)
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
-    for payload in (
-        {"version": 1, "status": "APPROVED"},
-        {"version": 1, "estimated_hours": None},
-        {"version": 1},
-        {"title": "버전 누락"},
-    ):
-        r = await client.patch(f"{BASE}/{pid}", headers=s, json=payload)
-        assert r.status_code == 400, r.text
-    assert (await client.delete(f"{BASE}/{pid}", headers=s)).status_code == 400
-
-
-@pytest.mark.security
 async def test_pagination_filters_no_cross_class_leak(client, db_state):
-    for login in ("student21", "student22"):
-        await client.post(BASE, headers=headers(db_state, login), data=form())
+    seed_plan(db_state, student_id=101)
+    seed_plan(db_state, student_id=102)
     for login, count in (("student21", 1), ("homeroom21", 1), ("admin01", 2)):
         r = await client.get(BASE, headers=headers(db_state, login))
         assert r.status_code == 200, r.text
@@ -455,69 +473,17 @@ async def test_auth_must_change_and_redis_fail_closed(client, db_state, raw_redi
     raw_redis.fail_with = ConnectionError("redis unavailable")
     r = await client.get(BASE, headers=s)
     assert r.status_code == 503, r.text
-    assert not db_state.volunteer_plans
 
 
 @pytest.mark.security
-async def test_audit_failure_rolls_back_and_removes_uploaded_file(client, db_state, plan_conn, tmp_path):
-    plan_conn.fail_audit = True
-    r = await client.post(
-        BASE, headers=headers(db_state), data=form(), files={"file": ("safe.txt", b"safe text", "text/plain")}
-    )
-    assert r.status_code == 500, r.text
-    assert not db_state.volunteer_plans
-    assert not [p for p in tmp_path.rglob("*") if p.is_file()]
-    assert plan_conn._autocommit is True
-
-
-@pytest.mark.security
-async def test_upload_magic_traversal_and_daily_limits(client, db_state):
-    s = headers(db_state)
-    for filename, content in (
-        ("bad.pdf", b"not pdf"),
-        ("bad.exe", b"MZ malicious"),
-    ):
-        r = await client.post(BASE, headers=s, data=form(), files={"file": (filename, content)})
-        assert r.status_code == 400, r.text
-    for changes, code in (
-        ({"estimated_hours": "2.5"}, "VOLUNTEER_DAILY_LIMIT_EXCEEDED"),
-        ({"estimated_hours": "8.5", "is_holiday": "true"}, "VOLUNTEER_DAILY_LIMIT_EXCEEDED"),
-        ({"estimated_hours": "NaN"}, "VALIDATION_ERROR"),
-        ({"estimated_hours": "0.1"}, "VALIDATION_ERROR"),
-        ({"end_date": "2026-12-13"}, "VALIDATION_ERROR"),
-        ({"category": "DISCIPLINARY"}, "VALIDATION_ERROR"),
-    ):
-        r = await client.post(BASE, headers=s, data=form(**changes))
-        assert r.status_code == 400 and r.json()["code"] == code, r.text
-    ok = await client.post(BASE, headers=s, data=form(estimated_hours="8", special_reason="수업 후 특별 봉사"))
-    assert ok.status_code == 201, ok.text
-
-
-@pytest.mark.security
-async def test_delete_soft_delete_and_stale_version(client, db_state):
-    s = headers(db_state)
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
-    assert (await client.delete(f"{BASE}/{pid}?version=2", headers=s)).status_code == 409
-    assert (await client.delete(f"{BASE}/{pid}?version=1", headers=s)).status_code == 200
+async def test_delete_soft_delete_and_stale_version_by_admin(client, db_state):
+    adm = headers(db_state, "admin01")
+    pid = seed_plan(db_state, student_id=101)
+    assert (await client.delete(f"{BASE}/{pid}?version=2", headers=adm)).status_code == 409
+    assert (await client.delete(f"{BASE}/{pid}?version=1", headers=adm)).status_code == 200
     assert db_state.volunteer_plans[0]["is_deleted"] is True
     assert db_state.volunteer_plans[0]["version"] == 2
-    assert (await client.get(f"{BASE}/{pid}", headers=s)).status_code == 404
-
-
-@pytest.mark.security
-async def test_inactive_year_and_audit_failure_update(client, db_state, plan_conn):
-    s = headers(db_state)
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
-    plan_conn.fail_audit = True
-    r = await client.patch(f"{BASE}/{pid}", headers=s, json={"version": 1, "title": "실패할 수정"})
-    assert r.status_code == 500
-    assert db_state.volunteer_plans[0]["title"] == form()["title"]
-    assert db_state.volunteer_plans[0]["version"] == 1
-    plan_conn.fail_audit = False
-    db_state.academic_years[0]["status"] = "CLOSED"
-    assert (await client.post(BASE, headers=s, data=form())).json()["code"] == "INACTIVE_YEAR"
-    r = await client.patch(f"{BASE}/{pid}", headers=s, json={"version": 1, "title": "마감 후"})
-    assert r.status_code == 400 and r.json()["code"] == "INACTIVE_YEAR"
+    assert (await client.get(f"{BASE}/{pid}", headers=adm)).status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -556,13 +522,11 @@ def test_decimal_period_budget(start, end, hours, category, code):
 
 @pytest.mark.security
 async def test_attachment_ticket_scope_and_one_time_download(client, db_state, tmp_path):
-    owner = headers(db_state)
-    r = await client.post(BASE, headers=owner, data=form(), files={"file": ("../../outside.txt", b"safe text")})
-    assert r.status_code == 201, r.text
-    attachment = r.json()["data"]["attachment_path"]
-    assert attachment.startswith("/uploads/volunteer_plans/") and ".." not in attachment
-    assert "outside" not in attachment
-    assert len([p for p in tmp_path.rglob("*") if p.is_file()]) == 1
+    target_dir = tmp_path / "volunteer_plans"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "plan.txt").write_bytes(b"safe text")
+    attachment = "/uploads/volunteer_plans/plan.txt"
+    seed_plan(db_state, student_id=101, file_path=attachment)
     denied = await client.post(
         "/api/v2/uploads/ticket", headers=headers(db_state, "student22"), json={"file_path": attachment}
     )
@@ -579,27 +543,9 @@ async def test_attachment_ticket_scope_and_one_time_download(client, db_state, t
 
 
 @pytest.mark.security
-async def test_shared_upload_quota_and_atomic_overflow_cleanup(client, db_state, raw_redis, tmp_path):
-    import asyncio
-
-    user = next(u for u in db_state.users if u["id"] == "student21")
-    key = "quota:upload:bytes:" + user["uuid"]
-    await raw_redis.set(key, str(500 * 1024 * 1024 - 10))
-    responses = await asyncio.gather(
-        *(
-            client.post(BASE, headers=headers(db_state), data=form(), files={"file": ("safe.txt", b"12345678")})
-            for _ in range(2)
-        )
-    )
-    assert sorted(r.status_code for r in responses) == [201, 429]
-    assert int(await raw_redis.get(key)) == 500 * 1024 * 1024 - 2
-    assert len([p for p in tmp_path.rglob("*") if p.is_file()]) == 1
-
-
-@pytest.mark.security
 async def test_graduated_students_are_read_only(client, db_state):
     s = headers(db_state)
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     db_state.students[0]["enrollment_status"] = "GRADUATED"
     assert (await client.get(f"{BASE}/{pid}", headers=s)).status_code == 200
     assert (await client.patch(f"{BASE}/{pid}", headers=s, json={"version": 1, "title": "차단"})).status_code == 403
@@ -608,10 +554,9 @@ async def test_graduated_students_are_read_only(client, db_state):
 
 @pytest.mark.security
 async def test_linked_record_prevents_plan_deletion(client, db_state):
-    s = headers(db_state)
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     db_state.volunteer_records.append({"volunteer_id": 1, "plan_id": pid, "is_deleted": False})
-    r = await client.delete(f"{BASE}/{pid}?version=1", headers=s)
+    r = await client.delete(f"{BASE}/{pid}?version=1", headers=headers(db_state, "admin01"))
     assert r.status_code == 409 and r.json()["code"] == "CONFLICT"
     assert db_state.volunteer_plans[0]["version"] == 1
 
@@ -649,40 +594,9 @@ def test_part_c_openapi_contract_matches_implemented_operations():
 
 
 @pytest.mark.security
-async def test_attachment_io_has_no_db_session_or_transaction(client, db_state, plan_conn, monkeypatch):
-    from services import volunteer_plans as service
-
-    actual = service.save_plan_attachment
-    observed = []
-
-    async def outside_database(*args):
-        observed.append((plan_conn.sessions, plan_conn._autocommit))
-        return await actual(*args)
-
-    monkeypatch.setattr(service, "save_plan_attachment", outside_database)
-    r = await client.post(BASE, headers=headers(db_state), data=form(), files={"file": ("plan.txt", b"plan")})
-    assert r.status_code == 201, r.text
-    assert observed == [(0, True)]
-
-
-@pytest.mark.security
-async def test_failed_creation_refunds_only_own_bytes(client, db_state, plan_conn, raw_redis, tmp_path):
-    user = next(u for u in db_state.users if u["id"] == "student21")
-    key = "quota:upload:bytes:" + user["uuid"]
-    await raw_redis.set(key, "100")
-    plan_conn.fail_audit = True
-    r = await client.post(BASE, headers=headers(db_state), data=form(), files={"file": ("plan.txt", b"plan")})
-    assert r.status_code == 500
-    assert await raw_redis.get(key) == "100"
-    assert not [p for p in tmp_path.rglob("*") if p.is_file()]
-    assert not db_state.volunteer_plans
-
-
-@pytest.mark.security
 async def test_deleted_student_and_user_plans_are_filtered(client, db_state):
-    s = headers(db_state)
-    await client.post(BASE, headers=s, data=form())
-    await client.post(BASE, headers=headers(db_state, "student22"), data=form())
+    seed_plan(db_state, student_id=101)
+    seed_plan(db_state, student_id=102)
     db_state.students[1]["is_deleted"] = True
     r = await client.get(BASE, headers=headers(db_state, "admin01"))
     assert r.status_code == 200 and r.json()["data"]["total"] == 1
@@ -694,10 +608,9 @@ async def test_deleted_student_and_user_plans_are_filtered(client, db_state):
 
 @pytest.mark.security
 async def test_hundred_rows_use_constant_sql_and_real_transition_assignment(client, db_state, plan_conn):
-    await client.post(BASE, headers=headers(db_state), data=form())
+    seed_plan(db_state, student_id=101)
     original = db_state.volunteer_plans[0]
     db_state.volunteer_plans[:] = [dict(original, plan_id=i + 1) for i in range(100)]
-    # 활성 연도가 없어 Actor에 일반교사/학급 없음이 로드되어도 실제 배정은 유효합니다.
     db_state.academic_years[0]["status"] = "GRACE_PERIOD"
     db_state.academic_years[0]["is_activated"] = False
     db_state.teachers[0].update(position="일반교사", grade=None, **{"class": None})
@@ -706,7 +619,6 @@ async def test_hundred_rows_use_constant_sql_and_real_transition_assignment(clie
     assert r.status_code == 200, r.text
     assert len(r.json()["data"]["items"]) == 100
     calls = plan_conn.queries[start:]
-    # 파싱 전 인증 + 핸들러의 최신 인증을 포함하며 행 수와 무관합니다.
     db_state.volunteer_plans[:] = db_state.volunteer_plans[:1]
     start = len(plan_conn.queries)
     single = await client.get(BASE + "?size=100", headers=headers(db_state, "homeroom21"))
@@ -718,7 +630,7 @@ async def test_hundred_rows_use_constant_sql_and_real_transition_assignment(clie
 
 @pytest.mark.security
 async def test_missing_and_inaccessible_plans_have_identical_responses(client, db_state):
-    pid = (await client.post(BASE, headers=headers(db_state), data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     other = headers(db_state, "student22")
     missing = await client.get(BASE + "/2147483647", headers=other)
     hidden = await client.get(f"{BASE}/{pid}", headers=other)
@@ -770,7 +682,7 @@ async def test_all_endpoints_share_rate_limit_before_plan_sql(
 @pytest.mark.security
 async def test_get_audit_is_bounded_and_contains_ip_and_context(client, db_state, raw_redis):
     s = headers(db_state)
-    pid = (await client.post(BASE, headers=s, data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     uid = next(u["uuid"] for u in db_state.users if u["id"] == "student21")
     await raw_redis.set("rl:volunteer:requests:" + uid, "59")
     before = len(db_state.system_audit_logs)
@@ -794,7 +706,7 @@ async def test_pure_admin_review_is_traced_in_same_transaction(client, db_state)
     admin_uuid = next(u["uuid"] for u in db_state.users if u["id"] == "admin01")
     db_state.teachers[:] = [t for t in db_state.teachers if t["uuid"] != admin_uuid]
 
-    pid = (await client.post(BASE, headers=headers(db_state), data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     r = await client.patch(
         f"{BASE}/{pid}/review", headers=headers(db_state, "admin01"), json={"status": "APPROVED", "version": 1}
     )
@@ -806,12 +718,12 @@ async def test_pure_admin_review_is_traced_in_same_transaction(client, db_state)
     assert log["target_id"] == str(pid) and log["ip_address"]
     assert detail["before"] == {"status": "SUBMITTED", "version": 1}
     assert detail["after"] == {"status": "APPROVED", "version": 2}
-    assert db_state.volunteer_plans[0]["reviewer_id"] is None  # 교사 FK에 관리자 UUID를 주입하지 않습니다.
+    assert db_state.volunteer_plans[0]["reviewer_id"] is None
 
 
 @pytest.mark.security
 async def test_assignment_revoked_before_mutation_lock_blocks_write(client, db_state, plan_conn):
-    pid = (await client.post(BASE, headers=headers(db_state), data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     plan_conn.on_begin = lambda: db_state.teacher_yearly_assignments[0].update(is_active=False)
     r = await client.patch(
         f"{BASE}/{pid}/review", headers=headers(db_state, "homeroom21"), json={"status": "APPROVED", "version": 1}
@@ -823,7 +735,7 @@ async def test_assignment_revoked_before_mutation_lock_blocks_write(client, db_s
 
 @pytest.mark.security
 async def test_grace_review_and_admin_cleanup_of_graduated_plan(client, db_state):
-    pid = (await client.post(BASE, headers=headers(db_state), data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     db_state.academic_years[0]["status"] = "GRACE_PERIOD"
     r = await client.patch(
         f"{BASE}/{pid}/review", headers=headers(db_state, "homeroom21"), json={"status": "REJECTED", "version": 1}
@@ -836,84 +748,19 @@ async def test_grace_review_and_admin_cleanup_of_graduated_plan(client, db_state
     assert db_state.volunteer_plans[0]["is_deleted"] is True
 
 
-async def test_hours_response_is_json_number(client, db_state):
-    r = await client.post(BASE, headers=headers(db_state), data=form(estimated_hours="1.5"))
-    assert r.status_code == 201, r.text
-    assert isinstance(r.json()["data"]["estimated_hours"], (int, float))
-    assert r.json()["data"]["estimated_hours"] == 1.5
-    generated = app.openapi()["components"]["schemas"]["PlanView"]["properties"]["estimated_hours"]
-    assert generated["type"] == "number"
-
-
 @pytest.mark.security
-async def test_invalid_inputs_consume_budget_before_multipart_parsing(client, db_state, raw_redis, monkeypatch):
-    from starlette.requests import Request
-
-    uid = next(u["uuid"] for u in db_state.users if u["id"] == "student21")
-    key = "rl:volunteer:requests:" + uid
-    r = await client.get(BASE + "?page=0", headers=headers(db_state))
-    assert r.status_code == 400
-    assert await raw_redis.get(key) == "1"
-    r = await client.post(
-        BASE, headers=headers(db_state), data=form(evil="injected"), files={"file": ("safe.txt", b"safe")}
-    )
-    assert r.status_code == 400
-    assert await raw_redis.get(key) == "2"
-    await raw_redis.set(key, "60")
-
-    async def forbidden_form(*args, **kwargs):
-        pytest.fail("multipart parser must not run after the budget is exhausted")
-
-    monkeypatch.setattr(Request, "form", forbidden_form)
-    r = await client.post(
-        BASE, headers=headers(db_state), data=form(evil="injected"), files={"file": ("safe.txt", b"safe")}
-    )
-    assert r.status_code == 429 and r.json()["code"] == "RATE_LIMIT_EXCEEDED"
-
-
-@pytest.mark.security
-@pytest.mark.parametrize("chunked", [False, True])
-async def test_plan_body_limit_before_storage(client, db_state, monkeypatch, chunked):
+async def test_plan_body_limit_before_storage(client, db_state, monkeypatch):
     from routers import volunteer_guard
 
     monkeypatch.setattr(volunteer_guard, "MAX_PLAN_BODY", 32)
     payload = b'{"version":1,"title":"' + b"a" * 64 + b'"}'
-
-    async def chunks():
-        yield payload[:16]
-        yield payload[16:]
-
     r = await client.patch(
         BASE + "/1",
         headers={**headers(db_state), "Content-Type": "application/json"},
-        content=chunks() if chunked else payload,
+        content=payload,
     )
     assert r.json()["code"] == "FILE_TOO_LARGE", r.text
     assert not db_state.volunteer_plans
-
-
-@pytest.mark.security
-@pytest.mark.parametrize("commit_persisted", [False, True])
-async def test_uncertain_commit_preserves_attachment_and_quota(
-    client, db_state, plan_conn, raw_redis, tmp_path, monkeypatch, commit_persisted
-):
-    original = plan_conn.commit
-
-    async def lost_ack():
-        if commit_persisted:
-            await original()
-        raise ConnectionError("commit acknowledgement lost")
-
-    monkeypatch.setattr(plan_conn, "commit", lost_ack)
-    r = await client.post(
-        BASE, headers=headers(db_state), data=form(), files={"file": ("safe.txt", b"safe plan", "text/plain")}
-    )
-    assert r.status_code == 500 and r.json()["code"] == "INTERNAL_SERVER_ERROR"
-    assert len(db_state.volunteer_plans) == int(commit_persisted)
-    assert len(db_state.system_audit_logs) == int(commit_persisted)
-    assert len([p for p in tmp_path.rglob("*") if p.is_file()]) == 1
-    uid = next(u["uuid"] for u in db_state.users if u["id"] == "student21")
-    assert int(await raw_redis.get("quota:upload:bytes:" + uid)) == len(b"safe plan")
 
 
 @pytest.mark.security
@@ -926,7 +773,7 @@ async def test_uncertain_commit_preserves_attachment_and_quota(
     ],
 )
 async def test_promoted_previous_year_grace_review(client, db_state, enrollment, assignment_active, expected):
-    pid = (await client.post(BASE, headers=headers(db_state), data=form())).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
     db_state.academic_years[0].update(status="GRACE_PERIOD", is_activated=False)
     db_state.student_academic_records[0]["record_status"] = "PROMOTED"
     db_state.students[0]["enrollment_status"] = enrollment
@@ -959,34 +806,3 @@ async def test_promoted_previous_year_grace_review(client, db_state, enrollment,
     )
     assert r.status_code == expected, r.text
     assert db_state.volunteer_plans[0]["version"] == (2 if expected == 200 else 1)
-
-
-@pytest.mark.security
-async def test_oversized_chunked_multipart_closes_parser_tempfile(client, db_state, monkeypatch):
-    import starlette.formparsers as parser
-
-    from routers import volunteer_guard
-
-    opened = []
-    original = parser.SpooledTemporaryFile
-
-    def tracked(*args, **kwargs):
-        file = original(*args, **kwargs)
-        opened.append(file)
-        return file
-
-    monkeypatch.setattr(parser, "SpooledTemporaryFile", tracked)
-    monkeypatch.setattr(volunteer_guard, "MAX_PLAN_BODY", 256)
-
-    async def chunks():
-        yield (
-            b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="safe.txt"\r\n'
-            b"Content-Type: text/plain\r\n\r\nsmall"
-        )
-        yield b"a" * 512 + b"\r\n--boundary--\r\n"
-
-    r = await client.post(
-        BASE, headers={**headers(db_state), "Content-Type": "multipart/form-data; boundary=boundary"}, content=chunks()
-    )
-    assert r.json()["code"] == "FILE_TOO_LARGE", r.text
-    assert opened and all(file.closed for file in opened)

@@ -7,10 +7,71 @@ import pytest
 from test_volunteer_plans import PlanConn, PlanCursor, headers
 from test_volunteer_plans import client as plan_client
 
+from routers.volunteer_plans import DISABLED_VOLUNTEER_SUBMIT_MESSAGE
+
 client = plan_client
 
 BASE = "/api/v2/volunteer/records"
 pytestmark = pytest.mark.security
+
+
+def seed_record(
+    state,
+    *,
+    student_id=101,
+    year_id=1,
+    semester=2,
+    source="EXCEL_1365",
+    status="SUBMITTED",
+    applied_hours=Decimal(1),
+    approved_hours=None,
+    is_holiday=False,
+    has_no_classes=False,
+    special_reason=None,
+    file_path=None,
+    plan_id=None,
+    category="GENERAL",
+    is_disciplinary=False,
+    is_counted_as_volunteer=True,
+):
+    rid = max((r["volunteer_id"] for r in state.volunteer_records), default=0) + 1
+    state.volunteer_records.append(
+        {
+            "volunteer_id": rid,
+            "student_id": student_id,
+            "year_id": year_id,
+            "semester": semester,
+            "plan_id": plan_id,
+            "title": "봉사 실적",
+            "location_type": "OUTSCHOOL",
+            "category": category,
+            "assistant_type": None,
+            "organization": "지역 센터",
+            "activity_date": date(2026, 12, 14),
+            "applied_hours": applied_hours,
+            "approved_hours": approved_hours,
+            "is_holiday": is_holiday,
+            "has_no_classes": has_no_classes,
+            "special_reason": special_reason,
+            "activity_content": "안전한 봉사 실적",
+            "confirmation_number": "1365-test",
+            "file_path": file_path,
+            "original_filename": "confirm.txt" if file_path else None,
+            "registered_by_uuid": None,
+            "source": source,
+            "status": status,
+            "is_counted_as_volunteer": is_counted_as_volunteer,
+            "is_disciplinary": is_disciplinary,
+            "version": 1,
+            "is_deleted": False,
+            "review_comment": None,
+            "reviewed_at": None,
+            "reviewer_id": None,
+            "created_at": datetime(2026, 12, 14),
+            "updated_at": datetime(2026, 12, 14),
+        }
+    )
+    return rid
 
 
 def form(**changes):
@@ -231,53 +292,28 @@ def plan_conn(db_state):
     return RecordConn(db_state)
 
 
-async def test_record_lifecycle_version_and_audit(client, db_state, tmp_path):
-    r = await submit(client, db_state)
-    assert r.status_code == 201, r.text
-    row = r.json()["data"]
-    rid = row["volunteer_id"]
-    assert row["status"] == "SUBMITTED" and row["semester"] == 2
-    assert row["source"] == "STUDENT" and row["applied_hours"] == 1
-    assert row["approved_hours"] is None and row["attachment_path"].startswith("/uploads/volunteer_records/")
-    assert "confirmation_number" not in row and "original_filename" not in row
-    assert len([p for p in tmp_path.rglob("*") if p.is_file()]) == 1
-    assert (await client.get(f"{BASE}/{rid}", headers=headers(db_state, "homeroom21"))).status_code == 200
-    listed = await client.get(BASE + "?status=PENDING&source=STUDENT&semester=2", headers=headers(db_state))
-    assert listed.json()["data"]["total"] == 1
-    r = await client.patch(
+async def test_student_record_direct_submission_and_mutation_disabled(client, db_state):
+    rid = seed_record(db_state, student_id=101, source="STUDENT", status="SUBMITTED")
+    r_post = await submit(client, db_state)
+    assert r_post.status_code == 403 and r_post.json()["message"] == DISABLED_VOLUNTEER_SUBMIT_MESSAGE
+    assert len(db_state.volunteer_records) == 1
+
+    r_patch = await client.patch(
         f"{BASE}/{rid}",
         headers=headers(db_state),
         json={"version": 1, "activity_name": "수정", "hours": 1.5, "content": "보완"},
     )
-    assert r.status_code == 200 and r.json()["data"]["version"] == 2, r.text
-    stale = await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "title": "충돌"})
-    assert stale.status_code == 409
-    assert (await client.delete(f"{BASE}/{rid}?version=2", headers=headers(db_state))).status_code == 200
-    assert (await client.get(f"{BASE}/{rid}", headers=headers(db_state))).status_code == 404
-    logs = [a for a in db_state.system_audit_logs if a["target_type"] == "VOLUNTEER_RECORD"]
-    assert len(logs) == 5
-    assert all(a["ip_address"] and a["details"] for a in logs)
+    assert r_patch.status_code == 403 and r_patch.json()["message"] == DISABLED_VOLUNTEER_SUBMIT_MESSAGE
 
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("student_id", "102"),
-        ("approved_hours", "8"),
-        ("source", "TEACHER"),
-        ("is_disciplinary", "true"),
-        ("file_path", "../evil"),
-        ("status", "APPROVED"),
-    ],
-)
-async def test_mass_assignment_is_rejected(client, db_state, field, value):
-    r = await submit(client, db_state, **{field: value})
-    assert r.status_code == 400 and not db_state.volunteer_records, r.text
+    r_del = await client.delete(f"{BASE}/{rid}?version=1", headers=headers(db_state))
+    assert r_del.status_code == 403 and r_del.json()["message"] == DISABLED_VOLUNTEER_SUBMIT_MESSAGE
+    assert db_state.volunteer_records[0]["version"] == 1
 
 
 async def test_visibility_filters_general_teacher_and_oracle(client, db_state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    other_id = (await submit(client, db_state, "student22")).json()["data"]["volunteer_id"]
+    rid = seed_record(db_state, student_id=101, source="EXCEL_1365", status="APPROVED", approved_hours=Decimal(1))
+    other_id = seed_record(db_state, student_id=102, source="EXCEL_1365", status="APPROVED", approved_hours=Decimal(1))
+    assert (await client.get(f"{BASE}/{rid}", headers=headers(db_state, "homeroom21"))).status_code == 200
     for target_id, login in [(rid, "student22"), (other_id, "homeroom21")]:
         hidden = await client.get(f"{BASE}/{target_id}", headers=headers(db_state, login))
         missing = await client.get(f"{BASE}/2147483647", headers=headers(db_state, login))
@@ -290,95 +326,9 @@ async def test_visibility_filters_general_teacher_and_oracle(client, db_state):
     assert (await client.get(BASE, headers=headers(db_state, "admin01"))).json()["data"]["total"] == 1
 
 
-async def test_daily_budget_and_edit_excludes_self(client, db_state, tmp_path):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    assert (await submit(client, db_state)).status_code == 201
-    rejected = await submit(client, db_state, applied_hours="0.5")
-    assert rejected.status_code == 400 and rejected.json()["code"] == "VOLUNTEER_DAILY_LIMIT_EXCEEDED"
-    assert len([p for p in tmp_path.rglob("*") if p.is_file()]) == 2
-    r = await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "hours": 1})
-    assert r.status_code == 200, r.text
-    r = await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 2, "hours": 1.5})
-    assert r.status_code == 400 and db_state.volunteer_records[0]["version"] == 2
-
-
-async def test_assistant_semester_limit_excludes_disciplinary(client, db_state):
-    r = await submit(client, db_state, category="ASSISTANT", assistant_type="LIBRARY", location_type="INSCHOOL")
-    assert r.status_code == 201, r.text
-    original = db_state.volunteer_records[0]
-    old = dict(original, volunteer_id=50, activity_date=date(2026, 10, 1), applied_hours=Decimal(19))
-    db_state.volunteer_records.append(old)
-    r = await submit(client, db_state, category="ASSISTANT", assistant_type="LIBRARY", location_type="INSCHOOL")
-    assert r.status_code == 400 and r.json()["code"] == "VOLUNTEER_ASSISTANT_SEMESTER_LIMIT_EXCEEDED"
-    next(r for r in db_state.volunteer_records if r["volunteer_id"] == 50).update(
-        is_disciplinary=True, is_counted_as_volunteer=False
-    )
-    assert (
-        await submit(client, db_state, category="ASSISTANT", assistant_type="LIBRARY", location_type="INSCHOOL")
-    ).status_code == 201
-
-
-async def test_plan_owner_state_and_dates_are_checked(client, db_state):
-    from test_volunteer_plans import form as plan_form
-
-    r = await client.post("/api/v2/volunteer/plans", headers=headers(db_state), data=plan_form())
-    pid = r.json()["data"]["plan_id"]
-    assert (await submit(client, db_state, plan_id=str(pid))).json()["code"] == "INVALID_PLAN_STATE"
-    db_state.volunteer_plans[0]["status"] = "APPROVED"
-    assert (await submit(client, db_state, "student22", plan_id=str(pid))).json()["code"] == "INVALID_PLAN_STATE"
-    assert (await submit(client, db_state, plan_id=str(pid), activity_date="2026-12-13")).json()[
-        "code"
-    ] == "INVALID_PLAN_STATE"
-    assert (await submit(client, db_state, plan_id=str(pid))).status_code == 201
-
-
-async def test_audit_failure_rolls_back_and_refunds(client, db_state, plan_conn, raw_redis, tmp_path):
-    plan_conn.fail_audit = True
-    r = await submit(client, db_state)
-    assert r.status_code == 500 and not db_state.volunteer_records and not db_state.system_audit_logs
-    assert not [p for p in tmp_path.rglob("*") if p.is_file()]
-    uid = next(u["uuid"] for u in db_state.users if u["id"] == "student21")
-    assert int(await raw_redis.get("quota:upload:bytes:" + uid)) == 0
-
-
-async def test_upload_has_no_db_session_and_uncertain_commit_keeps_file(
-    client, db_state, plan_conn, monkeypatch, tmp_path
-):
-    from services import volunteer_records as service
-
-    original = service.save_plan_attachment
-
-    async def checked(*args, **kwargs):
-        assert plan_conn.sessions == 0 and plan_conn._autocommit
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(service, "save_plan_attachment", checked)
-    commit = plan_conn.commit
-
-    async def lost_ack():
-        await commit()
-        raise ConnectionError("commit response lost")
-
-    monkeypatch.setattr(plan_conn, "commit", lost_ack)
-    assert (await submit(client, db_state)).status_code == 500
-    assert len(db_state.volunteer_records) == 1
-    assert len([p for p in tmp_path.rglob("*") if p.is_file()]) == 1
-
-
-@pytest.mark.parametrize("state", ["APPROVED", "CANCELLED"])
-async def test_closed_record_is_immutable(client, db_state, state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    db_state.volunteer_records[0]["status"] = state
-    assert (
-        await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "hours": 1})
-    ).status_code == 400
-    assert (await client.delete(f"{BASE}/{rid}?version=1", headers=headers(db_state))).status_code == 409
-    assert db_state.volunteer_records[0]["version"] == 1
-
-
 async def test_admin_can_correct_and_delete_approved_record(client, db_state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    # 관리자는 SUBMITTED 상태에서 approved_hours/review_comment 단독 정정 불가 (조용한 드롭 방지)
+    rid = seed_record(db_state, student_id=101, source="STUDENT", status="SUBMITTED")
+    # 관리자는 SUBMITTED 상태에서 approved_hours/review_comment 단독 정정 불가
     rejected_pending = await client.patch(
         f"{BASE}/{rid}",
         headers=headers(db_state, "admin01"),
@@ -389,7 +339,7 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
     assert db_state.volunteer_records[0]["approved_hours"] is None
 
     db_state.volunteer_records[0].update(status="APPROVED", approved_hours=Decimal(1), reviewer_id=10)
-    # 학생은 승인된 실적에 approved_hours/review_comment 정정 불가
+    # 학생은 403
     assert (
         await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "approved_hours": 2})
     ).status_code == 403
@@ -399,7 +349,7 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
             f"{BASE}/{rid}", headers=headers(db_state, "homeroom21"), json={"version": 1, "approved_hours": 2}
         )
     ).status_code == 403
-    # 관리자는 승인 완료 건의 인정 시간/사유 정정 가능 (상태 APPROVED 유지)
+    # 관리자는 승인 완료 건의 인정 시간/사유 정정 가능
     patched = await client.patch(
         f"{BASE}/{rid}",
         headers=headers(db_state, "admin01"),
@@ -411,7 +361,7 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
     assert data["approved_hours"] == 2.0
     assert data["review_comment"] == "시간 오기재 정정"
     assert data["version"] == 2
-    # 감사 로그에 admin_override: True 기록 확인
+
     import json
 
     update_audit = next(
@@ -423,7 +373,7 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
     assert audit_details["after"]["admin_override"] is True
     assert "activity_content" in audit_details["before"]
     assert "activity_content" in audit_details["after"]
-    # 오래된 버전 충돌 409 확인
+
     assert (
         await client.patch(
             f"{BASE}/{rid}",
@@ -431,7 +381,7 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
             json={"version": 1, "review_comment": "stale"},
         )
     ).status_code == 409
-    # review_comment null 초기화 가능
+
     cleared = await client.patch(
         f"{BASE}/{rid}",
         headers=headers(db_state, "admin01"),
@@ -440,7 +390,7 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["data"]["review_comment"] is None
     assert cleared.json()["data"]["version"] == 3
-    # 관리자는 승인 완료 건 삭제 가능
+
     deleted = await client.delete(f"{BASE}/{rid}?version=3", headers=headers(db_state, "admin01"))
     assert deleted.status_code == 200, deleted.text
     assert db_state.volunteer_records[0]["status"] == "CANCELLED"
@@ -455,51 +405,15 @@ async def test_rate_limit_precedes_invalid_form_and_redis_is_fail_closed(client,
     assert (await client.get(BASE, headers=headers(db_state))).status_code == 503
 
 
-async def test_missing_file_and_untrusted_path_rejected(client, db_state):
-    r = await client.post(BASE, headers=headers(db_state), data=form())
-    assert r.status_code == 400
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    r = await client.patch(
-        f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "file_path": "/uploads/other.txt"}
-    )
-    assert r.status_code == 400 and db_state.volunteer_records[0]["version"] == 1
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"applied_hours": "0.25"},
-        {"applied_hours": "9"},
-        {"category": "DISCIPLINARY"},
-        {"category": "ASSISTANT", "location_type": "OUTSCHOOL"},
-        {"confirmation_number": ""},
-        {"activity_date": "2025-03-01"},
-    ],
-)
-async def test_invalid_business_input_is_rejected(client, db_state, changes):
-    assert (await submit(client, db_state, **changes)).status_code == 400
-    assert not db_state.volunteer_records
-
-
-async def test_forbidden_actor_and_malicious_file(client, db_state):
+async def test_forbidden_actor_and_must_change(client, db_state):
     assert (await client.get(BASE)).status_code == 401
     assert (await submit(client, db_state, "homeroom21")).status_code == 403
-    h = headers(db_state)
-    r = await client.post(BASE, headers=h, data=form(), files={"file": ("evil.exe", b"MZbad")})
-    assert r.status_code == 400 and not db_state.volunteer_records
     next(u for u in db_state.users if u["id"] == "student21")["must_change_password"] = True
     assert (await submit(client, db_state)).json()["code"] == "MUST_CHANGE_PASSWORD"
 
 
-async def test_mutation_rechecks_enrollment_under_lock_and_rolls_back(client, db_state, plan_conn):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    plan_conn.on_begin = lambda: db_state.students[0].update(enrollment_status="TRANSFERRED_OUT")
-    r = await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "title": "수정"})
-    assert r.status_code == 403 and db_state.volunteer_records[0]["version"] == 1
-
-
 async def test_list_has_constant_sql_and_filters_user_soft_delete(client, db_state, plan_conn):
-    await submit(client, db_state)
+    seed_record(db_state, student_id=101, source="EXCEL_1365", status="APPROVED", approved_hours=Decimal(1))
     original = db_state.volunteer_records[0]
     start = len(plan_conn.queries)
     assert (await client.get(BASE, headers=headers(db_state, "homeroom21"))).status_code == 200
@@ -514,9 +428,12 @@ async def test_list_has_constant_sql_and_filters_user_soft_delete(client, db_sta
     assert r.json()["data"]["total"] == 0
 
 
-async def test_record_download_uses_ownership_and_one_time_ticket(client, db_state):
-    row = (await submit(client, db_state)).json()["data"]
-    attachment = row["attachment_path"]
+async def test_record_download_uses_ownership_and_one_time_ticket(client, db_state, tmp_path):
+    target_dir = tmp_path / "volunteer_records"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "confirm.txt").write_bytes(b"safe confirmation")
+    attachment = "/uploads/volunteer_records/confirm.txt"
+    seed_record(db_state, student_id=101, source="EXCEL_1365", status="APPROVED", approved_hours=Decimal(1), file_path=attachment)
     denied = await client.post(
         "/api/v2/uploads/ticket", headers=headers(db_state, "student22"), json={"file_path": attachment}
     )
@@ -532,23 +449,11 @@ async def test_record_download_uses_ownership_and_one_time_ticket(client, db_sta
     assert (await client.get(url)).status_code == 401
 
 
-async def test_rejected_resubmit_foreign_mutation_and_admin_cleanup(client, db_state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    db_state.volunteer_records[0].update(status="REJECTED", review_comment="보완 요청")
-    r = await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "hours": 1})
-    assert r.status_code == 200 and r.json()["data"]["status"] == "SUBMITTED"
-    assert r.json()["data"]["review_comment"] is None
-    assert (await client.delete(f"{BASE}/{rid}?version=2", headers=headers(db_state, "student22"))).status_code == 404
+async def test_admin_cleanup_in_closed_year(client, db_state):
+    rid = seed_record(db_state, student_id=101, source="STUDENT", status="REJECTED")
     db_state.academic_years[0]["status"] = "CLOSED"
     db_state.students[0]["enrollment_status"] = "GRADUATED"
-    assert (await client.delete(f"{BASE}/{rid}?version=2", headers=headers(db_state, "admin01"))).status_code == 200
-
-
-@pytest.mark.parametrize("exception", [{"is_holiday": "true"}, {"has_no_classes": "true"}, {"special_reason": "방학"}])
-async def test_daily_exception_is_bounded_at_eight_hours(client, db_state, exception):
-    assert (await submit(client, db_state, applied_hours="8", **exception)).status_code == 201
-    r = await submit(client, db_state, applied_hours="0.5", **exception)
-    assert r.status_code == 400 and r.json()["code"] == "VOLUNTEER_DAILY_LIMIT_EXCEEDED"
+    assert (await client.delete(f"{BASE}/{rid}?version=1", headers=headers(db_state, "admin01"))).status_code == 200
 
 
 def test_record_openapi_matches_strict_runtime_contract():

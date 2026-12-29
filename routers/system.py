@@ -886,23 +886,15 @@ async def get_unread_notification_count(
                          AND (s.retention_until IS NULL OR s.retention_until >= %s)
                         WHERE t.uuid = %s
                           AND COALESCE(t.is_deleted, FALSE) = FALSE
-                          AND (
-                            EXISTS (
-                              SELECT 1
-                              FROM teacher_yearly_assignments tya
-                              WHERE tya.teacher_id = t.teachers_id
-                                AND tya.is_active = TRUE
-                                AND tya.year_id = sar.year_id
-                                AND tya.position IN ('정담임', '부담임')
-                                AND tya.grade = sar.grade
-                                AND tya.class = sar.class
-                            )
-                            OR EXISTS (
-                              SELECT 1
-                              FROM teacher_delegated_permissions dp
-                              WHERE dp.teacher_id = t.teachers_id
-                                AND dp.permission_code = 'DEMERIT_ALERT_RECEIVER'
-                            )
+                          AND EXISTS (
+                            SELECT 1
+                            FROM teacher_yearly_assignments tya
+                            WHERE tya.teacher_id = t.teachers_id
+                              AND tya.is_active = TRUE
+                              AND tya.year_id = sar.year_id
+                              AND tya.position IN ('정담임', '부담임')
+                              AND tya.grade = sar.grade
+                              AND tya.class = sar.class
                           )
                       )
                     )

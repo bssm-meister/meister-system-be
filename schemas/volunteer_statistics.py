@@ -1,7 +1,7 @@
 """봉사 통계·연도별 상한의 공개 계약."""
 
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, computed_field, model_validator
 
@@ -83,3 +83,21 @@ class SummaryRow(StrictBaseModel):
 class SummaryPage(StrictBaseModel):
     total: int
     items: list[SummaryRow]
+
+
+class VolunteerSimulateRequest(StrictBaseModel):
+    additional_hours: Decimal = Field(ge=0, le=Decimal("999.5"), max_digits=5, decimal_places=2)
+
+
+class VolunteerSimulateResult(StrictBaseModel):
+    current_hours: float
+    additional_hours: float
+    projected_hours: float
+    recognized_hours_cap: float = 80.0
+    current_recognized_hours: float
+    projected_recognized_hours: float
+    current_score: float
+    projected_score: float
+    score_delta: float
+    max_cert_score: float = 24.0
+    is_saved: Literal[False] = False

@@ -43,6 +43,7 @@ async def create_submission(
     actor: Actor = Depends(require_roles("student")),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
+    achieved_value: str | None = Form(None, max_length=100),
 ) -> SrFormat[CreatedSubmission]:
     await check_rate_limit(redis, f"rl:submission-create:{actor.uuid}", limit=30, window_seconds=60)
     if actor.student_id is None or not detail.strip() or activity_date > datetime.now(KST).date():
@@ -78,6 +79,7 @@ async def create_submission(
                     raise AppException(ErrorCode.FORBIDDEN)
                 await cur.execute(
                     """SELECT i.is_active,i.is_temporary,i.requires_evidence,
+                    i.scoring_type,i.name,a.name AS area_name,
                     COALESCE(i.target_grade,0) AS target_grade,a.grade AS area_grade
                     FROM evaluation_items i JOIN certification_areas a ON a.area_id=i.area_id
                     WHERE i.item_id=%s AND a.year_id=%s FOR SHARE""",
@@ -86,6 +88,13 @@ async def create_submission(
                 item = await cur.fetchone()
                 if not item or not item["is_active"] or item["is_temporary"]:
                     raise AppException(ErrorCode.NOT_FOUND)
+                if item.get("scoring_type") == 4 or (
+                    item.get("area_name") == "인성/직업의식" and "봉사" in str(item.get("name") or "")
+                ):
+                    raise AppException(
+                        ErrorCode.FORBIDDEN,
+                        "봉사활동은 1365 및 NEIS 연계로 반영되므로 학생 직접 신청이 비활성화되었습니다.",
+                    )
                 if item["target_grade"] not in (0, record["grade"]) or item["area_grade"] not in (0, record["grade"]):
                     raise AppException(ErrorCode.VALIDATION_ERROR)
                 if item["requires_evidence"] and not (saved or link_url):
@@ -98,13 +107,14 @@ async def create_submission(
                     closure = await cur.fetchone()
                     if closure and closure["is_closed"]:
                         raise AppException(ErrorCode.EVALUATION_PERIOD_CLOSED)
+                clean_achieved = achieved_value.strip() or None if isinstance(achieved_value, str) else None
                 await cur.execute(
                     """INSERT INTO submissions
                     (student_id,item_id,activity_year_id,activity_grade,activity_semester,activity_date,detail,
-                    description,link_url,file_path,original_filename,status_code,granted_score,data_source,approval_stage)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1,0,'STUDENT_SUBMISSION','SUBMITTED')""",
+                    achieved_value,description,link_url,file_path,original_filename,status_code,granted_score,data_source,approval_stage)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1,0,'STUDENT_SUBMISSION','SUBMITTED')""",
                     (actor.student_id, item_id, year["year_id"], record["grade"], semester, activity_date,
-                     detail.strip(), description, link_url, saved["file_path"] if saved else None,
+                     detail.strip(), clean_achieved, description, link_url, saved["file_path"] if saved else None,
                      saved["original_filename"] if saved else None),
                 )
                 submission_id = cur.lastrowid

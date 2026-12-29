@@ -66,6 +66,19 @@ def test_invalid_review_and_mapping():
         Reassign(target_year=2027, mappings=[{"teacher_id": 1, "position": "정담임"}])
     with pytest.raises(ValidationError):
         Reassign(target_year=2027, mappings=[{"teacher_id": 1, "position": "일반교사"}] * 2)
+    with pytest.raises(ValidationError):
+        Reassign(
+            target_year=2027,
+            mappings=[
+                {
+                    "teacher_id": 1,
+                    "grade": 2,
+                    "class_num": 1,
+                    "position": "정담임",
+                    "delegated_permissions": ["BATCH_CONFIRM"],
+                }
+            ],
+        )
     with pytest.raises(AppException):
         reviewed_change({"prev_grade": 1, "next_grade": None}, "GRADUATED")
     with pytest.raises(AppException):
@@ -82,7 +95,7 @@ async def test_admin_routes(monkeypatch, db_conn, redis_wrapper, login):
     monkeypatch.setitem(app.dependency_overrides, get_db, session)
     monkeypatch.setitem(app.dependency_overrides, get_redis, lambda: redis_wrapper)
     paths = {k: v for k, v in app.openapi()["paths"].items() if k.startswith("/api/v2/admin/promotions/")}
-    assert len(paths) == 6
+    assert len(paths) == 9
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         for path, operations in paths.items():
             response = await client.request(
@@ -291,6 +304,9 @@ def test_promotion_migration_chain():
 
 def test_promotion_routes_registered_once():
     expected = {
+        ("GET", "/api/v2/admin/promotions/roster-template"),
+        ("GET", "/api/v2/admin/promotions/source-roster"),
+        ("POST", "/api/v2/admin/promotions/assignments/connected"),
         ("POST", "/api/v2/admin/promotions/assignments/upload"),
         ("POST", "/api/v2/admin/promotions/confirm"),
         ("POST", "/api/v2/admin/promotions/prepare"),

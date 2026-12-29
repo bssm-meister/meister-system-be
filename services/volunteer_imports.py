@@ -81,9 +81,11 @@ async def require_import_permission(conn, actor):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
             """SELECT t.teachers_id FROM teachers t
-            JOIN teacher_delegated_permissions dp ON dp.teacher_id=t.teachers_id
+            JOIN teacher_yearly_assignments tya ON tya.teacher_id=t.teachers_id
+            JOIN academic_years ay ON ay.year_id=tya.year_id
             WHERE t.uuid=%s AND t.teachers_id=%s AND COALESCE(t.is_deleted,FALSE)=FALSE
-              AND dp.permission_code='EXCEL_UPLOAD' FOR SHARE""",
+              AND ay.status='ACTIVE' AND tya.is_active=TRUE
+              AND tya.position IN ('정담임','부담임') FOR SHARE""",
             (actor.uuid, actor.teachers_id),
         )
         if await cur.fetchone() is None:

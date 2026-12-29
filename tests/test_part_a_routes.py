@@ -77,7 +77,12 @@ async def test_auth_login_refresh_rtr_logout_me(api_client: httpx.AsyncClient) -
     assert r_ok.status_code == 200
     data = r_ok.json()["data"]
     assert data["user"]["position"] == "정담임"
-    assert data["user"]["delegated_permissions"] == ["BATCH_CONFIRM"]
+    assert data["user"]["delegated_permissions"] == [
+        "EXCEL_UPLOAD",
+        "BATCH_CONFIRM",
+        "COMMITTEE_DELIBERATE",
+        "DEMERIT_ALERT_RECEIVER",
+    ]
     access = data["access_token"]
     refresh = data["refresh_token"]
 

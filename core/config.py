@@ -145,6 +145,7 @@ class Settings(BaseModel):
     NEIS_API_KEY: str = ""
     AI_PROVIDER: str = "none"
     OPENAI_API_KEY: str = ""
+    OPENAI_MODEL: str = "gpt-6.1-sol"
     GEMINI_API_KEY: str = ""
     AI_MODEL: str = ""
     AI_TIMEOUT_SECONDS: float = 30.0
@@ -352,6 +353,7 @@ def load_settings(env: Mapping[str, str] | None = None, *, validate: bool = True
         NEIS_API_KEY=(source.get("NEIS_API_KEY") or "").strip(),
         AI_PROVIDER=(source.get("AI_PROVIDER") or "none").strip().lower(),
         OPENAI_API_KEY=(source.get("OPENAI_API_KEY") or "").strip(),
+        OPENAI_MODEL=(source.get("OPENAI_MODEL") or "").strip() or "gpt-6.1-sol",
         GEMINI_API_KEY=(source.get("GEMINI_API_KEY") or "").strip(),
         AI_MODEL=(source.get("AI_MODEL") or "").strip(),
         AI_TIMEOUT_SECONDS=_parse_float(source.get("AI_TIMEOUT_SECONDS"), 30.0),

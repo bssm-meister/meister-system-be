@@ -2,17 +2,17 @@
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Form, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from core.authorization import Actor
+from core.exceptions import AppException, ErrorCode
 from core.pagination import PaginationParams, build_page_metadata
 from routers.volunteer_guard import PlanGuardRoute
-from routers.volunteer_plans import Db, PlanId, Redis, require_plan_submitter
+from routers.volunteer_plans import DISABLED_VOLUNTEER_SUBMIT_MESSAGE, Db, PlanId, Redis, require_plan_submitter
 from schemas.common import SrFormat
-from schemas.volunteer_records import RecordCreate, RecordDeleted, RecordList, RecordSource, RecordUpdate, RecordView
+from schemas.volunteer_records import RecordDeleted, RecordList, RecordSource, RecordUpdate, RecordView
 from services import volunteer_records as service
 from services.volunteer_auth import require_roles
-from services.volunteer_db import PlanDatabase, get_plan_database
 
 volunteer_records_router = APIRouter(
     prefix="/volunteer/records", tags=["Part C - Volunteer & Points"], route_class=PlanGuardRoute
@@ -23,12 +23,8 @@ volunteer_records_router = APIRouter(
 async def create_record(
     request: Request,
     actor: Annotated[Actor, Depends(require_plan_submitter)],
-    database: Annotated[PlanDatabase, Depends(get_plan_database)],
-    redis: Redis,
-    payload: Annotated[RecordCreate, Form(media_type="multipart/form-data")],
 ) -> SrFormat[RecordView]:
-    data = await service.create_record(database, actor, payload, redis, request=request)
-    return SrFormat[RecordView].ok(data=data, status_code=201, message="봉사활동 확인서가 제출되었습니다.")
+    raise AppException(ErrorCode.FORBIDDEN, DISABLED_VOLUNTEER_SUBMIT_MESSAGE)
 
 
 @volunteer_records_router.get("", response_model=SrFormat[RecordList])
@@ -76,11 +72,15 @@ async def get_record(
 async def update_record(
     request: Request,
     record_id: PlanId,
-    payload: RecordUpdate,
     actor: Annotated[Actor, Depends(require_roles("student", "admin"))],
     conn: Db,
     redis: Redis,
+    payload: RecordUpdate | None = None,
 ) -> SrFormat[RecordView]:
+    if actor.role == "student":
+        raise AppException(ErrorCode.FORBIDDEN, DISABLED_VOLUNTEER_SUBMIT_MESSAGE)
+    if payload is None:
+        raise AppException(ErrorCode.VALIDATION_ERROR)
     data = await service.mutate_record(conn, actor, record_id, version=payload.version, update=payload, request=request)
     return SrFormat[RecordView].ok(data=data, message="봉사 실적 신청 내용이 수정되었습니다.")
 
@@ -92,7 +92,11 @@ async def delete_record(
     actor: Annotated[Actor, Depends(require_roles("student", "admin"))],
     conn: Db,
     redis: Redis,
-    version: Annotated[int, Query(ge=1, le=2147483647)],
+    version: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
 ) -> SrFormat[RecordDeleted]:
+    if actor.role == "student":
+        raise AppException(ErrorCode.FORBIDDEN, DISABLED_VOLUNTEER_SUBMIT_MESSAGE)
+    if version is None:
+        raise AppException(ErrorCode.VALIDATION_ERROR)
     data = await service.mutate_record(conn, actor, record_id, version=version, delete=True, request=request)
     return SrFormat[RecordDeleted].ok(data=data, message="봉사 실적이 삭제되었습니다.")

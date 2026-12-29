@@ -255,6 +255,105 @@ def _match_range_condition(val: Decimal, condition: str) -> bool:
         return False
 
 
+def is_designated_hourly_item(area_name: str | None, item_name: str | None) -> bool:
+    """시간비례 누적(HOURLY_ACCUMULATED)은 봉사시간 등 지정된 항목에만 허용합니다."""
+    item_norm = str(item_name or "").strip()
+    area_norm = str(area_name or "").strip()
+    return "봉사" in item_norm or (area_norm == "인성/직업의식" and "봉사" in item_norm)
+
+
+def extract_fixed_item_score(item_row: dict[str, Any] | None) -> Decimal | None:
+    """고정점수형(scoring_type=1) 항목의 rule_config에 고정 점수가 명시된 경우 Decimal로 반환합니다."""
+    if not item_row or item_row.get("scoring_type") != SCORING_TYPE_FIXED:
+        return None
+    config = parse_rule_config(item_row.get("rule_config"))
+    raw_val = config.get("score") if config.get("score") is not None else config.get("fixed_score")
+    if raw_val is None:
+        return None
+    fixed_d = to_decimal(raw_val, "-1")
+    if fixed_d < _ZERO:
+        return None
+    max_raw = item_row.get("max_score")
+    if max_raw is not None:
+        fixed_d = _clamp(fixed_d, to_decimal(max_raw))
+    return fixed_d
+
+
+def calculate_volunteer_certification_score(
+    hours: Any,
+    *,
+    max_hours: Any = "80",
+    rate_per_hour: Any = "0.3",
+) -> Decimal:
+    """2026 운영계획 봉사활동 환산: 시간당 0.3점, 최대 80시간(24.0점)."""
+    hours_d = max(_ZERO, to_decimal(hours, "0"))
+    cap_d = max(_ZERO, to_decimal(max_hours, "80"))
+    rate_d = max(_ZERO, to_decimal(rate_per_hour, "0.3"))
+    recognized = min(hours_d, cap_d)
+    return (recognized * rate_d).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def calculate_green_mileage_score(
+    merit_points: Any,
+    demerit_points: Any,
+    *,
+    grade: int | None = None,
+) -> Decimal:
+    """2026 운영계획 그린마일리지 상벌점 환산 (1·2학년 기준 / 3학년 1학기 기준)."""
+    net_merit = to_decimal(merit_points, "0") - to_decimal(demerit_points, "0")
+    if net_merit < _ZERO:
+        return _ZERO
+    if grade == 3:
+        if net_merit >= Decimal(6):
+            return Decimal(10)
+        if net_merit >= Decimal(5):
+            return Decimal(8)
+        if net_merit >= Decimal(4):
+            return Decimal(6)
+        if net_merit >= Decimal(3):
+            return Decimal(4)
+        return Decimal(2)
+    if net_merit >= Decimal(20):
+        return Decimal(10)
+    if net_merit >= Decimal(15):
+        return Decimal(8)
+    if net_merit >= Decimal(10):
+        return Decimal(6)
+    if net_merit >= Decimal(5):
+        return Decimal(4)
+    return Decimal(2)
+
+
+def calculate_attendance_score(
+    absence_unexcused: Any = 0,
+    tardy_unexcused: Any = 0,
+    early_leave_unexcused: Any = 0,
+    result_unexcused: Any = 0,
+    *,
+    attendance_records: Sequence[dict[str, Any]] | None = None,
+    base_score: Any = "10",
+    absence_penalty: Any = "1",
+    minor_penalty: Any = "0.2",
+) -> Decimal:
+    """2026 운영계획 출결사항 기본 10점 감점제: 미인정 결석 1점, 미인정 지각·조퇴·결과 각 0.2점 감점."""
+    if attendance_records is not None:
+        total_absence = sum((max(_ZERO, to_decimal(r.get("absence_unexcused"), "0")) for r in attendance_records), _ZERO)
+        total_tardy = sum((max(_ZERO, to_decimal(r.get("tardy_unexcused"), "0")) for r in attendance_records), _ZERO)
+        total_early = sum((max(_ZERO, to_decimal(r.get("early_leave_unexcused"), "0")) for r in attendance_records), _ZERO)
+        total_result = sum((max(_ZERO, to_decimal(r.get("result_unexcused"), "0")) for r in attendance_records), _ZERO)
+    else:
+        total_absence = max(_ZERO, to_decimal(absence_unexcused, "0"))
+        total_tardy = max(_ZERO, to_decimal(tardy_unexcused, "0"))
+        total_early = max(_ZERO, to_decimal(early_leave_unexcused, "0"))
+        total_result = max(_ZERO, to_decimal(result_unexcused, "0"))
+
+    base_d = to_decimal(base_score, "10")
+    abs_pen_d = max(_ZERO, to_decimal(absence_penalty, "1"))
+    min_pen_d = max(_ZERO, to_decimal(minor_penalty, "0.2"))
+    score = base_d - (total_absence * abs_pen_d) - ((total_tardy + total_early + total_result) * min_pen_d)
+    return max(_ZERO, score).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def _clamp(value: Decimal, max_limit: Decimal | None) -> Decimal:
     clamped = max(_ZERO, value)
     if max_limit is not None:
@@ -327,8 +426,27 @@ def calculate_recommended_score(
         return 0.0
 
     if rule_type == "LOOKUP_TABLE":
-        num_val = to_decimal(numeric_value) if numeric_value is not None else parse_numeric_score(text_input)
         table = config.get("table") or config.get("brackets") or []
+        norm_text = re.sub(r"\s+", "", text_input).lower() if text_input else ""
+        if numeric_value is None and norm_text and isinstance(table, list) and table:
+            for entry in table:
+                for key in ("label", "grade", "condition_value", "grade_label"):
+                    candidate = entry.get(key)
+                    if candidate is None:
+                        continue
+                    norm_cand = re.sub(r"\s+", "", str(candidate)).lower()
+                    if norm_cand and norm_cand == norm_text:
+                        return round_decimal(_clamp(to_decimal(entry.get("score"), "0"), max_score_d), 1)
+        if numeric_value is None and norm_text and rules:
+            for r in rules:
+                for key in ("condition_value", "grade_label", "label"):
+                    candidate = r.get(key)
+                    if candidate is None:
+                        continue
+                    norm_cand = re.sub(r"\s+", "", str(candidate)).lower()
+                    if norm_cand and norm_cand == norm_text:
+                        return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
+        num_val = to_decimal(numeric_value) if numeric_value is not None else parse_numeric_score(text_input)
         if num_val is not None and isinstance(table, list) and table:
             sorted_rows = sorted(
                 table,
@@ -375,6 +493,15 @@ def calculate_recommended_score(
                 if cond and _match_range_condition(num_val, cond):
                     return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
             return 0.0
+        if norm_text and rules:
+            for r in rules:
+                for key in ("condition_value", "grade_label", "label"):
+                    candidate = r.get(key)
+                    if candidate is None:
+                        continue
+                    norm_cand = re.sub(r"\s+", "", str(candidate)).lower()
+                    if norm_cand and norm_cand == norm_text:
+                        return round_decimal(_clamp(to_decimal(r.get("score"), "0"), max_score_d), 1)
         return 0.0
 
     if rule_type == "HOURLY_ACCUMULATED":
@@ -651,6 +778,9 @@ def calculate_student_certification(
     student_grade: int | None = None,
     is_cumulative: bool = False,
     strict_thresholds: bool = False,
+    volunteer_hours: Any = None,
+    attendance_records: Sequence[dict[str, Any]] | None = None,
+    apply_operating_plan_personality_rules: bool = False,
 ) -> dict[str, Any]:
     """
     학생 인증 영역, 제출물, 상벌점, 동적 급간, 정책을 단일 진실 공급원(SSOT)으로 집계합니다.
@@ -671,6 +801,7 @@ def calculate_student_certification(
 
     area_item_scores: dict[int, dict[Any, list[tuple[Any, Decimal]]]] = {}
     area_item_meta: dict[Any, dict[str, Any]] = {}
+    area_submitted_items_meta: dict[int, list[dict[str, Any]]] = {}
     area_pending_counts: dict[int, int] = {}
     total_pending_count = 0
 
@@ -769,6 +900,9 @@ def calculate_student_certification(
                 area_pending_counts[aid] = area_pending_counts.get(aid, 0) + 1
         elif st_code in (3, 7, 8) and aid and item_key:
             area_item_scores.setdefault(aid, {}).setdefault(item_key, []).append((bucket_key, g_score))
+            area_submitted_items_meta.setdefault(aid, []).append(
+                {"name": item_name_key, "scoring_type": sc_type}
+            )
 
     area_merit_points: dict[str, Decimal] = {}
     total_merit_score = _ZERO
@@ -915,7 +1049,69 @@ def calculate_student_certification(
             )
 
         area_raw_score = ungrouped_sum + grouped_sum
-        merit_adj = area_merit_points.get(aname, _ZERO)
+        if apply_operating_plan_personality_rules and str(aname).strip() == "인성/직업의식":
+            submitted_meta = area_submitted_items_meta.get(aid, [])
+            has_volunteer_sub = any(
+                "봉사" in str(m.get("name") or "") or m.get("scoring_type") == SCORING_TYPE_HOURLY_ACCUMULATED
+                for m in submitted_meta
+            )
+            has_green_sub = any(
+                "그린마일리지" in str(m.get("name") or "") or "상벌점" in str(m.get("name") or "")
+                for m in submitted_meta
+            )
+            has_attendance_sub = any("출결" in str(m.get("name") or "") for m in submitted_meta)
+
+            if not has_volunteer_sub and volunteer_hours is not None:
+                area_raw_score += calculate_volunteer_certification_score(volunteer_hours)
+
+            if not has_green_sub:
+                if is_cumulative:
+                    merit_buckets: dict[tuple[Any, int | None], list[Decimal]] = {}
+                    for m in merits:
+                        if m.get("is_deleted") or not m.get("is_reflected", True):
+                            continue
+                        raw_grade = m.get("grade")
+                        b_grade = int(raw_grade) if raw_grade is not None else student_grade
+                        b_key = (m.get("year_id"), b_grade)
+                        bucket = merit_buckets.setdefault(b_key, [_ZERO, _ZERO])
+                        pts = abs(to_decimal(m.get("points"), "0"))
+                        m_type_norm = str(m.get("type") or "-").strip().upper()
+                        if m_type_norm in ("-", "벌점", "DEMERIT"):
+                            bucket[1] += pts
+                        else:
+                            bucket[0] += pts
+                    if merit_buckets:
+                        green_total = sum(
+                            (
+                                calculate_green_mileage_score(
+                                    vals[0],
+                                    vals[1],
+                                    grade=b_key[1] if b_key[1] is not None else (student_grade if student_grade is not None else 1),
+                                )
+                                for b_key, vals in merit_buckets.items()
+                            ),
+                            _ZERO,
+                        )
+                        area_raw_score += min(green_total, Decimal(30))
+                    else:
+                        area_raw_score += calculate_green_mileage_score(
+                            _ZERO,
+                            _ZERO,
+                            grade=student_grade if student_grade is not None else 1,
+                        )
+                else:
+                    area_raw_score += calculate_green_mileage_score(
+                        active_merits,
+                        active_demerits,
+                        grade=student_grade,
+                    )
+
+            if not has_attendance_sub and attendance_records:
+                area_raw_score += calculate_attendance_score(attendance_records=attendance_records)
+
+            merit_adj = _ZERO
+        else:
+            merit_adj = area_merit_points.get(aname, _ZERO)
         final_score_d = round_decimal_raw(_clamp(area_raw_score + merit_adj, amax), 1)
         final_score = float(final_score_d)
 
@@ -1039,6 +1235,9 @@ def calculate_cumulative_certification(
     item_groups: dict[int, dict[str, Any]] | None = None,
     required_volunteer_hours: Any = "85.0",
     strict_thresholds: bool = False,
+    student_grade: int | None = None,
+    attendance_records: Sequence[dict[str, Any]] | None = None,
+    apply_operating_plan_personality_rules: bool = False,
 ) -> dict[str, Any]:
     """
     3년 누적 졸업 인증 판정 (5대 영역 기준 + 3년 누적 봉사 85시간 + 순벌점 기준).
@@ -1046,18 +1245,6 @@ def calculate_cumulative_certification(
     - 기준 학년도 `certification_areas` + `area_grade_thresholds.grade = 0` 공통 급간을 우선 적용합니다.
     - 학년도별 상이한 `area_id`/`item_id`/`group_id`는 `area_name`/`canonical_item_key`/`item_name`/`group_name`으로 정규화해 합산합니다.
     """
-    normalized_thresholds = _normalize_cumulative_thresholds(thresholds_by_area, strict=strict_thresholds)
-    cert_result = calculate_student_certification(
-        areas=areas,
-        submissions=submissions,
-        merits=merits,
-        thresholds_by_area=normalized_thresholds,
-        policy=policy,
-        item_groups=item_groups,
-        is_cumulative=True,
-        strict_thresholds=strict_thresholds,
-    )
-
     cumulative_hours = _ZERO
     for vol in volunteer_records or []:
         if vol.get("is_deleted"):
@@ -1069,6 +1256,22 @@ def calculate_cumulative_certification(
         if vol.get("is_disciplinary", False):
             continue
         cumulative_hours += to_decimal(vol.get("approved_hours"), "0")
+
+    normalized_thresholds = _normalize_cumulative_thresholds(thresholds_by_area, strict=strict_thresholds)
+    cert_result = calculate_student_certification(
+        areas=areas,
+        submissions=submissions,
+        merits=merits,
+        thresholds_by_area=normalized_thresholds,
+        policy=policy,
+        item_groups=item_groups,
+        student_grade=student_grade,
+        is_cumulative=True,
+        strict_thresholds=strict_thresholds,
+        volunteer_hours=cumulative_hours if apply_operating_plan_personality_rules else None,
+        attendance_records=attendance_records if apply_operating_plan_personality_rules else None,
+        apply_operating_plan_personality_rules=apply_operating_plan_personality_rules,
+    )
 
     required_hours_d = to_decimal(required_volunteer_hours, "85.0")
     volunteer_ok = cumulative_hours >= required_hours_d

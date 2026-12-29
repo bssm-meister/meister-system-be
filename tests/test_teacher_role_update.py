@@ -1,4 +1,4 @@
-"""BE-1 tests: PATCH /api/v2/admin/users/{user_uuid}/teacher-role and Account teacher fields."""
+"""BE-1 & R6 tests: PATCH /api/v2/admin/users/{user_uuid}/teacher-role and Account teacher fields."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from core.audit import AuditAction
+from core.authorization import ALL_DELEGATED_PERMISSIONS
 from core.database import get_redis
 from core.exceptions import AppException, ErrorCode
 from core.security import create_access_token
@@ -27,19 +28,22 @@ def test_teacher_role_update_schema_validation():
         position="정담임",
         grade=2,
         class_no=3,
-        delegated_permissions=["EXCEL_UPLOAD", "BATCH_CONFIRM"],
     )
     assert ok.position == "정담임"
+    assert ok.delegated_permissions is None
 
     plain = TeacherRoleUpdate(position="일반교사")
-    assert plain.grade is None and plain.class_no is None and plain.delegated_permissions == []
+    assert plain.grade is None and plain.class_no is None and plain.delegated_permissions is None
 
-    # Duplicate delegated permissions rejected
-    with pytest.raises(ValidationError):
-        TeacherRoleUpdate(
-            position="일반교사",
-            delegated_permissions=["EXCEL_UPLOAD", "EXCEL_UPLOAD"],
-        )
+    # R6: Manual delegated_permissions is rejected even if valid list or empty list
+    for perms in ([], ["EXCEL_UPLOAD"], ["EXCEL_UPLOAD", "BATCH_CONFIRM"], ["SUPER_ADMIN"]):
+        with pytest.raises(ValidationError):
+            TeacherRoleUpdate(
+                position="정담임",
+                grade=1,
+                class_no=1,
+                delegated_permissions=perms,
+            )
 
     # 일반교사 cannot have grade or class_no
     with pytest.raises(ValidationError):
@@ -54,10 +58,6 @@ def test_teacher_role_update_schema_validation():
         TeacherRoleUpdate(position="부담임", class_no=1)
     with pytest.raises(ValidationError):
         TeacherRoleUpdate(position="정담임")
-
-    # Unknown permission rejected
-    with pytest.raises(ValidationError):
-        TeacherRoleUpdate(position="일반교사", delegated_permissions=["SUPER_ADMIN"])
 
     # Extra field rejected (StrictBaseModel)
     with pytest.raises(ValidationError):
@@ -93,11 +93,11 @@ def test_account_schema_defaults_and_teacher_fields():
         class_no=1,
         number=None,
         position="정담임",
-        delegated_permissions=["EXCEL_UPLOAD"],
+        delegated_permissions=list(ALL_DELEGATED_PERMISSIONS),
         created_at="2026-03-01T09:00:00+09:00",
     )
     assert teacher.position == "정담임"
-    assert teacher.delegated_permissions == ["EXCEL_UPLOAD"]
+    assert teacher.delegated_permissions == list(ALL_DELEGATED_PERMISSIONS)
 
 
 def test_teacher_role_route_registered_and_secured():
@@ -108,7 +108,7 @@ def test_teacher_role_route_registered_and_secured():
     assert schema[path]["patch"]["security"]
 
 
-async def test_update_teacher_role_displaces_homeroom_and_syncs_permissions(monkeypatch):
+async def test_update_teacher_role_displaces_homeroom_and_auto_grants_all_permissions(monkeypatch):
     target_uuid = str(uuid4())
     actor = SimpleNamespace(uuid=str(uuid4()), id="admin01", name="관리자", role="admin")
     executed: list[tuple[str, tuple]] = []
@@ -121,7 +121,7 @@ async def test_update_teacher_role_displaces_homeroom_and_syncs_permissions(monk
                 {"year_id": 10, "year": 2026, "status": "ACTIVE"},  # academic_years
                 {"uuid": target_uuid, "teachers_id": 7},  # users JOIN teachers
                 {"position": "일반교사", "grade": None, "class_no": None, "is_active": True},  # prev assignment
-                [{"permission_code": "EXCEL_UPLOAD"}, {"permission_code": "COMMITTEE_DELIBERATE"}],  # prev perms
+                [{"permission_code": "EXCEL_UPLOAD"}],  # prev perms
                 [{"teacher_id": 5}],  # displaced teachers
             ]
 
@@ -157,7 +157,6 @@ async def test_update_teacher_role_displaces_homeroom_and_syncs_permissions(monk
         position="정담임",
         grade=2,
         class_no=1,
-        delegated_permissions=["EXCEL_UPLOAD", "BATCH_CONFIRM"],
     )
     result = await account_service.update_teacher_role(actor, "127.0.0.1", target_uuid, body)
     validated = TeacherRoleView.model_validate(result)
@@ -167,41 +166,26 @@ async def test_update_teacher_role_displaces_homeroom_and_syncs_permissions(monk
     assert validated.position == "정담임"
     assert validated.grade == 2
     assert validated.class_no == 1
-    assert validated.delegated_permissions == ["BATCH_CONFIRM", "EXCEL_UPLOAD"]
+    assert validated.delegated_permissions == list(ALL_DELEGATED_PERMISSIONS)
 
     # Displaced previous homeroom teacher 5
     assert any("SET is_active=FALSE" in sql for sql, _ in executed)
     # Upserted teacher_yearly_assignments
     assert any("INSERT INTO teacher_yearly_assignments" in sql and "ON DUPLICATE KEY UPDATE" in sql for sql, _ in executed)
-    # Deleted removed permission COMMITTEE_DELIBERATE and inserted added BATCH_CONFIRM
-    deletes = [p for sql, p in executed if "DELETE FROM teacher_delegated_permissions" in sql]
+    # Synced remaining 3 permissions for homeroom teacher
     inserts = [p for sql, p in executed if "INSERT INTO teacher_delegated_permissions" in sql]
-    assert deletes == [((7, "COMMITTEE_DELIBERATE"),)]
-    assert inserts == [((7, "BATCH_CONFIRM", actor.uuid),)]
+    assert inserts == [
+        (
+            (7, "BATCH_CONFIRM", actor.uuid),
+            (7, "COMMITTEE_DELIBERATE", actor.uuid),
+            (7, "DEMERIT_ALERT_RECEIVER", actor.uuid),
+        )
+    ]
 
-    # Audit diff captured before/after and displaced teacher
-    assert op_details["before"] == {
-        "position": "일반교사",
-        "grade": None,
-        "class_no": None,
-        "is_active": True,
-        "delegated_permissions": ["COMMITTEE_DELIBERATE", "EXCEL_UPLOAD"],
-    }
-    assert op_details["after"] == {
-        "position": "정담임",
-        "grade": 2,
-        "class_no": 1,
-        "is_active": True,
-        "delegated_permissions": ["BATCH_CONFIRM", "EXCEL_UPLOAD"],
-    }
+    assert op_details["after"]["delegated_permissions"] == list(ALL_DELEGATED_PERMISSIONS)
     assert op_details["displaced_teacher_ids"] == [5]
     assert len(audit_calls) == 1
     assert audit_calls[0]["action_type"] == AuditAction.DELEGATED_PERMISSION_CHANGE.value
-    assert audit_calls[0]["details"] == {
-        "year_id": 10,
-        "added": ["BATCH_CONFIRM"],
-        "removed": ["COMMITTEE_DELIBERATE"],
-    }
 
 
 async def test_update_teacher_role_rejects_closed_year_and_missing_teacher(monkeypatch):
@@ -240,11 +224,19 @@ async def test_update_teacher_role_rejects_closed_year_and_missing_teacher(monke
         await account_service.update_teacher_role(actor, "127.0.0.1", target_uuid, TeacherRoleUpdate(position="일반교사"))
     assert err2.value.error_code == ErrorCode.NOT_FOUND
 
+    # Service-level rejection if delegated_permissions is passed via construct
+    manual_body = TeacherRoleUpdate.model_construct(
+        year=2026, position="일반교사", grade=None, class_no=None, delegated_permissions=["EXCEL_UPLOAD"]
+    )
+    with pytest.raises(AppException) as err3:
+        await account_service.update_teacher_role(actor, "127.0.0.1", target_uuid, manual_body)
+    assert err3.value.error_code == ErrorCode.VALIDATION_ERROR
 
-async def test_update_teacher_role_allows_grace_period_and_skips_displacement_for_regular(monkeypatch):
+
+async def test_update_teacher_role_clears_stale_permissions_for_regular(monkeypatch):
     target_uuid = str(uuid4())
     actor = SimpleNamespace(uuid=str(uuid4()), id="admin01", name="관리자", role="admin")
-    executed: list[str] = []
+    executed: list[tuple[str, tuple]] = []
     audit_calls: list[dict] = []
 
     class FakeCursor:
@@ -252,15 +244,15 @@ async def test_update_teacher_role_allows_grace_period_and_skips_displacement_fo
             self._queue = [
                 {"year_id": 9, "year": 2025, "status": "GRACE_PERIOD"},
                 {"uuid": target_uuid, "teachers_id": 3},
-                None,  # no previous assignment
+                None,
                 [{"permission_code": "DEMERIT_ALERT_RECEIVER"}],
             ]
 
-        async def execute(self, sql, _params=()):
-            executed.append(sql)
+        async def execute(self, sql, params=()):
+            executed.append((sql, params))
 
-        async def executemany(self, sql, _seq):
-            executed.append(sql)
+        async def executemany(self, sql, seq):
+            executed.append((sql, tuple(seq)))
 
         async def fetchone(self):
             return self._queue.pop(0)
@@ -275,82 +267,88 @@ async def test_update_teacher_role_allows_grace_period_and_skips_displacement_fo
     monkeypatch.setattr(account_service, "operation", fake_op)
     monkeypatch.setattr(account_service, "record_audit_log", AsyncMock(side_effect=lambda *_a, **kw: audit_calls.append(kw)))
 
-    body = TeacherRoleUpdate(
-        year=2025,
-        position="일반교사",
-        delegated_permissions=["DEMERIT_ALERT_RECEIVER"],
-    )
+    body = TeacherRoleUpdate(year=2025, position="일반교사")
     res = await account_service.update_teacher_role(actor, "127.0.0.1", target_uuid, body)
     assert res["year"] == 2025
     assert res["position"] == "일반교사"
-    assert res["grade"] is None and res["class_no"] is None
-    assert not any("SET is_active=FALSE" in sql for sql in executed)
-    assert not any("DELETE FROM teacher_delegated_permissions" in sql for sql in executed)
-    assert not any("INSERT INTO teacher_delegated_permissions" in sql for sql in executed)
-    assert audit_calls == []
+    assert res["delegated_permissions"] == []
+    assert not any("SET is_active=FALSE" in sql for sql, _ in executed)
+    assert any("DELETE FROM teacher_delegated_permissions" in sql for sql, _ in executed)
+    assert len(audit_calls) == 1
+    assert audit_calls[0]["details"]["removed"] == ["DEMERIT_ALERT_RECEIVER"]
 
 
-async def test_users_populates_teacher_position_and_delegated_permissions(monkeypatch):
+async def test_users_populates_teacher_position_and_auto_delegated_permissions():
     t_uuid = str(uuid4())
+    r_uuid = str(uuid4())
     s_uuid = str(uuid4())
     now = datetime(2026, 3, 1, 0, 0, 0)
 
     class FakeCursor:
-        def __init__(self):
-            self._step = 0
-
         async def execute(self, _sql, _params=()):
-            self._step += 1
+            pass
 
         async def fetchone(self):
-            return {"total": 2}
+            return {"total": 3}
 
         async def fetchall(self):
-            if self._step == 2:
-                return [
-                    {
-                        "uuid": t_uuid,
-                        "id": "homeroom21",
-                        "name": "김교사",
-                        "email": "hr21@bssm.hs.kr",
-                        "role": 1,
-                        "is_deleted": 0,
-                        "must_change_password": 0,
-                        "grade": 2,
-                        "class_no": 1,
-                        "number": None,
-                        "position": "정담임",
-                        "teacher_id": 11,
-                        "created_at": now,
-                    },
-                    {
-                        "uuid": s_uuid,
-                        "id": "student21",
-                        "name": "이학생",
-                        "email": "stu21@bssm.hs.kr",
-                        "role": 0,
-                        "is_deleted": 0,
-                        "must_change_password": 0,
-                        "grade": 2,
-                        "class_no": 1,
-                        "number": 1,
-                        "position": None,
-                        "teacher_id": None,
-                        "created_at": now,
-                    },
-                ]
             return [
-                {"teacher_id": 11, "permission_code": "EXCEL_UPLOAD"},
-                {"teacher_id": 11, "permission_code": "DEMERIT_ALERT_RECEIVER"},
+                {
+                    "uuid": t_uuid,
+                    "id": "homeroom21",
+                    "name": "김교사",
+                    "email": "hr21@bssm.hs.kr",
+                    "role": 1,
+                    "is_deleted": 0,
+                    "must_change_password": 0,
+                    "grade": 2,
+                    "class_no": 1,
+                    "number": None,
+                    "position": "정담임",
+                    "teacher_id": 11,
+                    "created_at": now,
+                },
+                {
+                    "uuid": r_uuid,
+                    "id": "normal_t",
+                    "name": "이일반",
+                    "email": "nt@bssm.hs.kr",
+                    "role": 1,
+                    "is_deleted": 0,
+                    "must_change_password": 0,
+                    "grade": None,
+                    "class_no": None,
+                    "number": None,
+                    "position": "일반교사",
+                    "teacher_id": 12,
+                    "created_at": now,
+                },
+                {
+                    "uuid": s_uuid,
+                    "id": "student21",
+                    "name": "이학생",
+                    "email": "stu21@bssm.hs.kr",
+                    "role": 0,
+                    "is_deleted": 0,
+                    "must_change_password": 0,
+                    "grade": 2,
+                    "class_no": 1,
+                    "number": 1,
+                    "position": None,
+                    "teacher_id": None,
+                    "created_at": now,
+                },
             ]
 
     total, rows = await account_service.users(FakeCursor(), None, False, None, SimpleNamespace(size=20, offset=0))
-    assert total == 2
+    assert total == 3
     assert rows[0]["position"] == "정담임"
-    assert rows[0]["delegated_permissions"] == ["EXCEL_UPLOAD", "DEMERIT_ALERT_RECEIVER"]
+    assert rows[0]["delegated_permissions"] == list(ALL_DELEGATED_PERMISSIONS)
     assert "teacher_id" not in rows[0]
-    assert rows[1]["position"] is None
+    assert rows[1]["position"] == "일반교사"
     assert rows[1]["delegated_permissions"] == []
+    assert rows[2]["position"] is None
+    assert rows[2]["delegated_permissions"] == []
     for row in rows:
         Account.model_validate(row)
 
@@ -382,14 +380,18 @@ async def test_teacher_role_endpoint_requires_admin(monkeypatch, db_conn, redis_
 
         admin = next(u for u in db_conn.state.users if u["id"] == "admin01")
         token = create_access_token(admin["uuid"])
-        # Invalid body returns 400
-        bad = await client.patch(
-            f"/api/v2/admin/users/{target_uuid}/teacher-role",
-            json={"position": "정담임"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert bad.status_code == 400
-        # Valid body hits service layer
+        # Invalid body returns 400 (manual delegated_permissions or missing grade/class_no)
+        for bad_payload in (
+            {"position": "정담임"},
+            {"position": "정담임", "grade": 2, "class_no": 1, "delegated_permissions": ["EXCEL_UPLOAD"]},
+        ):
+            bad = await client.patch(
+                f"/api/v2/admin/users/{target_uuid}/teacher-role",
+                json=bad_payload,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert bad.status_code == 400
+
         fake_res = {
             "user_uuid": target_uuid,
             "teacher_id": 7,

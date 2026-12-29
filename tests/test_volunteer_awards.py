@@ -1,10 +1,11 @@
 """실제 인증·스토리지와 SQL 더블로 심사/직접 부여/징계의 권한·롤백을 검증합니다."""
 
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from test_volunteer_plans import headers
-from test_volunteer_records import RecordConn, RecordCursor, submit
+from test_volunteer_records import RecordConn, RecordCursor, seed_record
 from test_volunteer_records import client as record_client
 
 client = record_client
@@ -180,8 +181,7 @@ def grant(**changes):
 
 
 async def test_review_requires_teacher_verified_exception_and_notifies(client, db_state):
-    r = await submit(client, db_state, applied_hours="8", is_holiday="true")
-    rid = r.json()["data"]["volunteer_id"]
+    rid = seed_record(db_state, student_id=101, applied_hours=Decimal(8), is_holiday=True)
     t = headers(db_state, "homeroom21")
     r = await client.patch(
         f"{BASE}/{rid}/review", headers=t, json={"status": "APPROVED", "approved_hours": 8, "version": 1}
@@ -207,7 +207,6 @@ async def test_review_requires_teacher_verified_exception_and_notifies(client, d
     ).status_code == 409
     assert len(db_state.notifications) == 1
     import json
-    from decimal import Decimal
 
     detail = json.loads(db_state.system_audit_logs[-1]["details"])
     assert Decimal(detail["after"]["approved_hours"]) == Decimal(8)
@@ -216,7 +215,7 @@ async def test_review_requires_teacher_verified_exception_and_notifies(client, d
 
 
 async def test_foreign_and_general_teacher_cannot_review(client, db_state):
-    rid = (await submit(client, db_state, "student22")).json()["data"]["volunteer_id"]
+    rid = seed_record(db_state, student_id=102)
     for login, code in [("homeroom21", 404), ("normal_t", 403), ("student22", 403)]:
         r = await client.patch(
             f"{BASE}/{rid}/review",
@@ -228,7 +227,7 @@ async def test_foreign_and_general_teacher_cannot_review(client, db_state):
 
 
 async def test_review_audit_failure_rolls_back_record_and_notification(client, db_state, plan_conn):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+    rid = seed_record(db_state, student_id=101)
     plan_conn.fail_audit = True
     r = await client.patch(
         f"{BASE}/{rid}/review",
@@ -294,8 +293,11 @@ async def test_disciplinary_is_always_excluded_and_class_scoped(client, db_state
     assert (await client.post(BASE + "/grant", headers=headers(db_state, "normal_t"), json=grant())).status_code == 201
 
 
-async def test_record_specific_ticket_is_owned_and_one_time(client, db_state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+async def test_record_specific_ticket_is_owned_and_one_time(client, db_state, tmp_path):
+    target_dir = tmp_path / "volunteer_records"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "confirm.txt").write_bytes(b"safe confirmation")
+    rid = seed_record(db_state, student_id=101, file_path="/uploads/volunteer_records/confirm.txt")
     assert (
         await client.post(f"{BASE}/{rid}/download-ticket", headers=headers(db_state, "student22"))
     ).status_code == 404
@@ -306,8 +308,8 @@ async def test_record_specific_ticket_is_owned_and_one_time(client, db_state):
     assert (await client.get(url)).status_code == 401
 
 
-async def test_rejected_claim_can_be_corrected_but_never_auto_approved(client, db_state):
-    rid = (await submit(client, db_state, applied_hours="8", is_holiday="true")).json()["data"]["volunteer_id"]
+async def test_rejected_claim_cannot_be_resubmitted_by_student(client, db_state):
+    rid = seed_record(db_state, student_id=101, applied_hours=Decimal(8), is_holiday=True, source="STUDENT")
     teacher = headers(db_state, "homeroom21")
     r = await client.patch(
         f"{BASE}/{rid}/review",
@@ -316,11 +318,7 @@ async def test_rejected_claim_can_be_corrected_but_never_auto_approved(client, d
     )
     assert r.status_code == 200 and r.json()["data"]["is_holiday"] is True, r.text
     r = await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 2, "content": "보완 내용"})
-    assert r.status_code == 200 and r.json()["data"]["status"] == "SUBMITTED", r.text
-    r = await client.patch(
-        f"{BASE}/{rid}/review", headers=teacher, json={"status": "APPROVED", "approved_hours": 8, "version": 3}
-    )
-    assert r.status_code == 400 and db_state.volunteer_records[0]["version"] == 3
+    assert r.status_code == 403
 
 
 async def test_batch_audit_failure_after_first_insert_rolls_back_everything(client, db_state, monkeypatch):

@@ -22,6 +22,8 @@ except (ImportError, ModuleNotFoundError):  # pragma: no cover
 
 from core.audit import AuditAction, record_audit_log
 from core.authorization import (
+    ALL_DELEGATED_PERMISSIONS,
+    HOMEROOM_POSITIONS,
     VALID_TEACHER_POSITIONS,
     Actor,
     authenticate_bearer_token,
@@ -212,15 +214,10 @@ async def _load_login_profile(conn: Any, user_row: dict[str, Any]) -> dict[str, 
                     t_grade = None
                     t_class = None
 
-                await cur.execute(
-                    "SELECT permission_code FROM teacher_delegated_permissions WHERE teacher_id = %s",
-                    (t_id,),
-                )
-                perms = await cur.fetchall() or []
                 profile["position"] = position
-                profile["delegated_permissions"] = [
-                    p["permission_code"] for p in perms if p.get("permission_code")
-                ]
+                profile["delegated_permissions"] = (
+                    list(ALL_DELEGATED_PERMISSIONS) if position in HOMEROOM_POSITIONS else []
+                )
                 profile["grade"] = t_grade
                 profile["class_no"] = t_class
 

@@ -46,6 +46,12 @@ http_bearer = HTTPBearer(auto_error=False)
 
 VALID_TEACHER_POSITIONS = frozenset({"정담임", "부담임", "일반교사"})
 HOMEROOM_POSITIONS = frozenset({"정담임", "부담임"})
+ALL_DELEGATED_PERMISSIONS = (
+    "EXCEL_UPLOAD",
+    "BATCH_CONFIRM",
+    "COMMITTEE_DELIBERATE",
+    "DEMERIT_ALERT_RECEIVER",
+)
 
 MUST_CHANGE_ALLOWED_ENDPOINTS = frozenset(
     {
@@ -252,18 +258,8 @@ async def _load_actor_from_db(
                 actor_data["position"] = position
                 actor_data["grade"] = t_grade
                 actor_data["class_no"] = t_class
-
-                await cur.execute(
-                    """
-                    SELECT permission_code
-                    FROM teacher_delegated_permissions
-                    WHERE teacher_id = %s
-                    """,
-                    (t_id,),
-                )
-                perm_rows = await cur.fetchall() or []
-                actor_data["delegated_permissions"] = tuple(
-                    r["permission_code"] for r in perm_rows if r.get("permission_code")
+                actor_data["delegated_permissions"] = (
+                    ALL_DELEGATED_PERMISSIONS if position in HOMEROOM_POSITIONS else ()
                 )
 
     return Actor(**actor_data)
@@ -634,13 +630,15 @@ require_staff = require_roles("teacher", "admin")
 
 
 def require_delegated_permission(*permission_codes: str) -> Callable[..., Actor]:
-    """`admin` 또는 지정된 위임 권한(`teacher_delegated_permissions`) 보유 교사만 허용합니다."""
+    """`admin` 또는 자동 위임 권한 보유 교사(`정담임`/`부담임`)만 허용합니다."""
     required = frozenset(permission_codes)
 
     async def _delegated_dependency(actor: Actor = Depends(get_current_user)) -> Actor:
         if actor.role == "admin":
             return actor
-        if actor.role == "teacher" and (set(actor.delegated_permissions) & required):
+        if actor.role == "teacher" and (
+            actor.position in HOMEROOM_POSITIONS or bool(set(actor.delegated_permissions) & required)
+        ):
             return actor
         raise AppException(ErrorCode.FORBIDDEN, "해당 작업에 대한 관리자 위임 권한이 없습니다.")
 
