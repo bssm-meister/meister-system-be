@@ -1,6 +1,6 @@
 """VOL-18~20/22~23 통계 및 기준 설정."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
@@ -60,10 +60,19 @@ async def summary(
     grade: Annotated[int | None, Query(ge=1, le=3)] = None,
     class_no: Annotated[int | None, Query(ge=1, le=99)] = None,
     unmet_only: bool = False,
+    scope: Annotated[Literal["mine", "all"], Query()] = "mine",
 ):
     return SrFormat[SummaryPage].ok(
         data=await volunteer_statistics.summary(
-            conn, actor, paging, year=year, grade=grade, class_no=class_no, unmet_only=unmet_only, request=request
+            conn,
+            actor,
+            paging,
+            year=year,
+            grade=grade,
+            class_no=class_no,
+            unmet_only=unmet_only,
+            scope=scope,
+            request=request,
         )
     )
 

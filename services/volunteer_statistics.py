@@ -108,12 +108,20 @@ async def student_stats(conn, actor, sid, *, year=None, request=None, authorizer
 
 
 @audit_scope_denials
-async def summary(conn, actor, paging, *, year=None, grade=None, class_no=None, unmet_only=False, request=None):
+async def summary(
+    conn, actor, paging, *, year=None, grade=None, class_no=None, unmet_only=False, scope="mine", request=None
+):
+    if scope not in {"mine", "all"}:
+        raise AppException(ErrorCode.BAD_REQUEST, "scope는 mine 또는 all이어야 합니다.")
     async with plan_transaction(conn):
         ay = await academic_year(conn, year)
         goal = (await read_limits(conn, ay["year_id"]))["graduation_goal_hours"]
-        scope = await class_scope(conn, actor, ay["year_id"], grade=grade, class_no=class_no, request=request)
-        params = (ay["year_id"], scope["grade"], scope["grade"], scope["class_no"], scope["class_no"], unmet_only, goal)
+        if scope == "all" and actor.role == "teacher":
+            scope_actor = actor.model_copy(update={"role": "admin"})
+        else:
+            scope_actor = actor
+        resolved = await class_scope(conn, scope_actor, ay["year_id"], grade=grade, class_no=class_no, request=request)
+        params = (ay["year_id"], resolved["grade"], resolved["grade"], resolved["class_no"], resolved["class_no"], unmet_only, goal)
         # 집계 후 필터/총계/페이지를 적용하므로 페이지 밖 학생은 로드하지 않습니다.
         async with conn.cursor(cursor=DictCursor) as cur:
             await cur.execute(
