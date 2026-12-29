@@ -158,7 +158,7 @@ async def _load_login_profile(conn: Any, user_row: dict[str, Any]) -> dict[str, 
                 FROM student_academic_records sar
                 JOIN academic_years ay ON sar.year_id = ay.year_id
                 WHERE sar.student_id = %s
-                ORDER BY ay.is_activated DESC, ay.year DESC
+                ORDER BY (ay.status = 'ACTIVE') DESC, ay.is_activated DESC, ay.year DESC
                 LIMIT 1
                 """,
                 (st["student_id"],),

@@ -1,3 +1,4 @@
+import inspect
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC
@@ -7,10 +8,14 @@ from asyncmy.cursors import DictCursor
 from asyncmy.errors import IntegrityError
 
 from core.audit import record_audit_log
+from core.circuit_breaker import RedisUnavailableError
 from core.exceptions import AppException, ErrorCode
+from core.security import revoke_all_user_tokens
+from core.storage import delete_upload_files_safely
 from schemas.common import KST, now_kst_iso
 from schemas.years import YearView
 from services.criteria_seed import OFFICIAL, seed
+from services.student_purge import purge_expired_student_in_tx
 
 
 @asynccontextmanager
@@ -109,9 +114,12 @@ async def ensure_ready(cur, year_id):
         raise AppException(ErrorCode.CONFLICT, "공통 및 학년별 급간 설정이 필요합니다.")
 
 
-async def create_year(conn, actor, body, ip_address):
+async def create_year(conn, actor, body, ip_address, *, redis=None):
+    details: dict[str, object] = {"year": body.year, "status": body.status}
+    files_to_unlink: list[str] = []
+    purged_uuids: list[str] = []
     async with transaction(
-        conn, actor, "CREATE_YEAR", body.year, ip_address, {"year": body.year, "status": body.status}
+        conn, actor, "CREATE_YEAR", body.year, ip_address, details
     ) as cur:
         await cur.execute(
             """INSERT INTO academic_years(year,status,is_activated,archived_at)
@@ -123,6 +131,49 @@ async def create_year(conn, actor, body, ip_address):
             await seed(cur, year_id)
         if body.status == "ACTIVE":
             await ensure_ready(cur, year_id)
+
+        # 졸업 학년도로부터 2개 이상의 신규 학년도가 생성되면 해당 졸업생을 자동 파기한다.
+        if body.status != "CLOSED":
+            cutoff_grad_year = body.year - 2
+            await cur.execute(
+                """SELECT s.student_id, s.uuid
+                FROM students s
+                WHERE s.enrollment_status = 'GRADUATED'
+                  AND COALESCE(s.is_deleted, FALSE) = FALSE
+                  AND COALESCE(
+                      (
+                          SELECT MAX(ay.year)
+                          FROM student_academic_records sar
+                          JOIN academic_years ay ON ay.year_id = sar.year_id
+                          WHERE sar.student_id = s.student_id
+                      ),
+                      YEAR(s.graduated_at)
+                  ) <= %s
+                FOR UPDATE""",
+                (cutoff_grad_year,),
+            )
+            fetched = cur.fetchall()
+            expired_graduates = (
+                list(await fetched or [])
+                if inspect.isawaitable(fetched)
+                else (list(fetched) if isinstance(fetched, (list, tuple)) else [])
+            )
+            for stu in expired_graduates:
+                suuid = stu.get("uuid")
+                await purge_expired_student_in_tx(cur, int(stu["student_id"]), suuid, files_to_unlink)
+                if suuid:
+                    purged_uuids.append(str(suuid))
+            if expired_graduates:
+                details["purged_graduates"] = len(expired_graduates)
+
+    if redis is not None:
+        for suuid in purged_uuids:
+            try:
+                await revoke_all_user_tokens(redis, suuid)
+            except (RedisUnavailableError, OSError, TimeoutError, RuntimeError):
+                pass
+    if files_to_unlink:
+        await delete_upload_files_safely(files_to_unlink)
     return body
 
 

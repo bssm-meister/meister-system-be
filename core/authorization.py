@@ -191,7 +191,7 @@ async def _load_actor_from_db(
                 LEFT JOIN student_academic_records sar ON sar.student_id = s.student_id
                 LEFT JOIN academic_years ay ON sar.year_id = ay.year_id
                 WHERE s.uuid = %s AND COALESCE(s.is_deleted, FALSE) = FALSE
-                ORDER BY ay.is_activated DESC, ay.year DESC
+                ORDER BY (ay.status = 'ACTIVE') DESC, ay.is_activated DESC, ay.year DESC
                 LIMIT 1
                 """,
                 (user_uuid,),
@@ -623,6 +623,13 @@ def require_roles(*roles: str | int) -> Callable[..., Actor]:
     return _role_dependency
 
 
+def ensure_not_graduated(actor: Actor) -> Actor:
+    """졸업생 계정은 읽기 전용으로 제한해 수정·제출 작업을 차단합니다."""
+    if actor.role == "student" and actor.enrollment_status == "GRADUATED":
+        raise AppException(ErrorCode.FORBIDDEN, "졸업생 계정은 읽기 전용입니다.")
+    return actor
+
+
 require_student = require_roles("student")
 require_teacher = require_roles("teacher")
 require_admin = require_roles("admin")
@@ -863,7 +870,7 @@ async def get_student_academic_record(
             FROM student_academic_records sar
             JOIN academic_years ay ON sar.year_id = ay.year_id
             WHERE sar.student_id = %s
-            ORDER BY ay.is_activated DESC, ay.year DESC
+            ORDER BY (ay.status = 'ACTIVE') DESC, ay.is_activated DESC, ay.year DESC
             LIMIT 1
             """,
             (student_id,),
@@ -1200,6 +1207,7 @@ async def authorize_submission_access(
     if action in ("resubmit", "appeal"):
         if actor.role != "student" or actor.student_id != target_student_id:
             raise AppException(ErrorCode.FORBIDDEN, "학생 본인만 재제출 또는 이의신청할 수 있습니다.")
+        ensure_not_graduated(actor)
         return sub_row
 
     if action == "delete":
@@ -1207,6 +1215,7 @@ async def authorize_submission_access(
         if actor.role == "student":
             if actor.student_id != target_student_id:
                 raise AppException(ErrorCode.FORBIDDEN, "타인의 제출물은 삭제할 수 없습니다.")
+            ensure_not_graduated(actor)
         elif actor.role == "teacher":
             if data_source != "TEACHER_DIRECT" or sub_row.get("registered_by_uuid") != actor.uuid:
                 raise AppException(ErrorCode.FORBIDDEN, "직접 부여한 교사 본인 또는 관리자만 삭제할 수 있습니다.")

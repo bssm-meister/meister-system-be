@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel, HttpUrl, TypeAdapter, ValidationError
 
 from core.audit import record_audit_log
-from core.authorization import Actor, require_roles
+from core.authorization import Actor, ensure_not_graduated, require_roles
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis, restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
@@ -46,6 +46,7 @@ async def create_submission(
     achieved_value: str | None = Form(None, max_length=100),
 ) -> SrFormat[CreatedSubmission]:
     await check_rate_limit(redis, f"rl:submission-create:{actor.uuid}", limit=30, window_seconds=60)
+    ensure_not_graduated(actor)
     if actor.student_id is None or not detail.strip() or activity_date > datetime.now(KST).date():
         raise AppException(ErrorCode.VALIDATION_ERROR)
     if link_url:
