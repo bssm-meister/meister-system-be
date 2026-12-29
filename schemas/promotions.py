@@ -37,6 +37,18 @@ class Review(StrictBaseModel):
     roster_token: RosterToken
     enrollment_status: Literal["ENROLLED", "LEAVE", "DROPOUT", "TRANSFERRED_OUT", "GRADUATED"]
     reason: str | None = Field(default=None, max_length=255)
+    next_grade: Grade | None = None
+    next_class: Seat | None = None
+    next_number: Seat | None = None
+
+    @model_validator(mode="after")
+    def valid_placement(self):
+        fields = (self.next_grade, self.next_class, self.next_number)
+        if any(f is not None for f in fields) and not all(f is not None for f in fields):
+            raise ValueError("새 학년·반·번호는 모두 입력하거나 모두 비워 두세요.")
+        if all(f is not None for f in fields) and self.enrollment_status != "ENROLLED":
+            raise ValueError("재학(ENROLLED) 상태일 때만 새 학년·반·번호를 지정할 수 있습니다.")
+        return self
 
 
 class Assignment(StrictBaseModel):
@@ -117,6 +129,9 @@ class Reviewed(StrictBaseModel):
     student_id: int
     enrollment_status: str
     reason: str | None
+    next_grade: int | None = None
+    next_class: int | None = None
+    next_number: int | None = None
 
 
 class Reassigned(StrictBaseModel):

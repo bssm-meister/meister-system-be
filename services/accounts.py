@@ -65,13 +65,19 @@ async def graduates(cur, year, search, page):
     return total, rows
 
 
-async def users(cur, role, deleted, search, page, *, unmask: bool = False):
+async def users(cur, role, deleted, search, page, *, unmask: bool = False, year: int | None = None):
     filters = (deleted, role, role_to_code(role) if role else None, kst_today())
+    year_subquery = (
+        "(SELECT year_id FROM academic_years WHERE year=%s LIMIT 1)"
+        if year is not None
+        else "(SELECT year_id FROM academic_years WHERE status='ACTIVE')"
+    )
+    year_params = (year, year) if year is not None else ()
     if search:
         # Deduplicate matches before looking up accounts. A correlated UNION scans every active user.
         query = search_prefix(search)
         await cur.execute(
-            """WITH matches AS (
+            f"""WITH matches AS (
                 SELECT uuid FROM users WHERE id LIKE %s ESCAPE '!'
                 UNION SELECT uuid FROM users WHERE email LIKE %s ESCAPE '!'
                 UNION SELECT uuid FROM students WHERE name LIKE %s ESCAPE '!'
@@ -92,12 +98,11 @@ async def users(cur, role, deleted, search, page, *, unmask: bool = False):
             FROM (SELECT COUNT(*) total FROM eligible) totals LEFT JOIN page p ON TRUE
             LEFT JOIN users u ON u.uuid=p.uuid LEFT JOIN students s ON s.uuid=u.uuid
             LEFT JOIN teachers t ON t.uuid=u.uuid
-            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=(
-                SELECT year_id FROM academic_years WHERE status='ACTIVE')
+            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id={year_subquery}
             LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=t.teachers_id AND tya.is_active=TRUE
-                AND tya.year_id=(SELECT year_id FROM academic_years WHERE status='ACTIVE')
+                AND tya.year_id={year_subquery}
             ORDER BY u.created_at DESC,u.uuid""",
-            (query, query, query, query, *filters, page.size, page.offset),
+            (query, query, query, query, *filters, page.size, page.offset, *year_params),
         )
         results = await cur.fetchall()
         total = results[0]["total"]
@@ -114,20 +119,19 @@ async def users(cur, role, deleted, search, page, *, unmask: bool = False):
         )
         total = (await cur.fetchone())["total"]
         await cur.execute(
-            """SELECT u.uuid,u.id,COALESCE(s.name,t.name,u.id) name,u.email,u.role,
+            f"""SELECT u.uuid,u.id,COALESCE(s.name,t.name,u.id) name,u.email,u.role,
             u.is_deleted,u.must_change_password,
             COALESCE(r.grade,tya.grade) AS grade,COALESCE(r.class,tya.class) AS class_no,r.number,
             tya.position,t.teachers_id AS teacher_id,u.created_at
             FROM users u LEFT JOIN students s ON s.uuid=u.uuid LEFT JOIN teachers t ON t.uuid=u.uuid
-            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=(
-                SELECT year_id FROM academic_years WHERE status='ACTIVE')
+            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id={year_subquery}
             LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=t.teachers_id AND tya.is_active=TRUE
-                AND tya.year_id=(SELECT year_id FROM academic_years WHERE status='ACTIVE')
+                AND tya.year_id={year_subquery}
             WHERE u.is_deleted=%s AND (%s IS NULL OR u.role=%s)
             AND COALESCE(s.is_deleted,0)=0 AND COALESCE(t.is_deleted,0)=0
             AND u.password<>'!PURGED!' AND (s.retention_until IS NULL OR s.retention_until>=%s)
             ORDER BY u.created_at DESC,u.uuid LIMIT %s OFFSET %s""",
-            (*filters, page.size, page.offset),
+            (*year_params, *filters, page.size, page.offset),
         )
         rows = await cur.fetchall()
     for row in rows:
@@ -296,6 +300,92 @@ async def update_teacher_role(actor, ip, user_uuid, body):
         "grade": body.grade,
         "class_no": body.class_no,
         "delegated_permissions": after_perms,
+        "updated_at": now_kst_iso(),
+    }
+
+
+async def update_student_placement(actor, ip, user_uuid, body):
+    details: dict = {}
+    async with operation(actor, ip, "STUDENT_PLACEMENT_CHANGE", "USER", user_uuid, details) as (_, cur):
+        if body.year is None:
+            await cur.execute("SELECT year_id,year,status FROM academic_years WHERE status='ACTIVE' FOR UPDATE")
+        else:
+            await cur.execute("SELECT year_id,year,status FROM academic_years WHERE year=%s FOR UPDATE", (body.year,))
+        target = await cur.fetchone()
+        if not target:
+            raise AppException(ErrorCode.NOT_FOUND, "학년도를 찾을 수 없습니다.")
+        if target["status"] == "CLOSED":
+            raise AppException(ErrorCode.INACTIVE_YEAR, "마감된 학년도의 학생 학반번호는 변경할 수 없습니다.")
+        await cur.execute(
+            """SELECT u.uuid, s.student_id
+            FROM users u
+            JOIN students s ON s.uuid=u.uuid AND COALESCE(s.is_deleted,0)=0
+            WHERE u.uuid=%s AND u.is_deleted=FALSE AND u.role=0 AND u.password<>'!PURGED!'
+            FOR UPDATE""",
+            (user_uuid,),
+        )
+        student = await cur.fetchone()
+        if not student:
+            raise AppException(ErrorCode.NOT_FOUND, "대상 학생 계정을 찾을 수 없습니다.")
+        resolved_uuid = student["uuid"]
+        student_id = student["student_id"]
+        year_id = target["year_id"]
+
+        await cur.execute(
+            """SELECT record_id, grade, `class` AS class_no, number, department
+            FROM student_academic_records
+            WHERE student_id=%s AND year_id=%s
+            FOR UPDATE""",
+            (student_id, year_id),
+        )
+        record = await cur.fetchone()
+        if not record:
+            raise AppException(ErrorCode.NOT_FOUND, "해당 학년도에 배정된 학적 기록이 없습니다.")
+
+        await cur.execute(
+            """SELECT student_id FROM student_academic_records
+            WHERE year_id=%s AND grade=%s AND `class`=%s AND number=%s
+              AND student_id<>%s AND record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN','LEAVE')
+            LIMIT 1 FOR UPDATE""",
+            (year_id, body.grade, body.class_no, body.number, student_id),
+        )
+        if await cur.fetchone():
+            raise AppException(ErrorCode.CONFLICT, "같은 학년·반·번호에 이미 다른 학생이 배정되어 있습니다.")
+
+        next_department = body.department if body.department is not None else record.get("department")
+        await cur.execute(
+            """UPDATE student_academic_records
+            SET grade=%s, `class`=%s, number=%s, department=%s
+            WHERE record_id=%s""",
+            (body.grade, body.class_no, body.number, next_department, record["record_id"]),
+        )
+        details.update(
+            {
+                "year": target["year"],
+                "year_id": year_id,
+                "student_id": student_id,
+                "before": {
+                    "grade": record["grade"],
+                    "class_no": record["class_no"],
+                    "number": record["number"],
+                    "department": record.get("department"),
+                },
+                "after": {
+                    "grade": body.grade,
+                    "class_no": body.class_no,
+                    "number": body.number,
+                    "department": next_department,
+                },
+            }
+        )
+    return {
+        "user_uuid": resolved_uuid,
+        "student_id": student_id,
+        "year": target["year"],
+        "grade": body.grade,
+        "class_no": body.class_no,
+        "number": body.number,
+        "department": next_department,
         "updated_at": now_kst_iso(),
     }
 

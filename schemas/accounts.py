@@ -126,6 +126,25 @@ class TeacherRoleView(StrictBaseModel):
     updated_at: str
 
 
+class StudentPlacementUpdate(StrictBaseModel):
+    year: Year | None = None
+    grade: Annotated[int, Field(ge=1, le=3)]
+    class_no: Annotated[int, Field(ge=1, le=127)]
+    number: Annotated[int, Field(ge=1, le=127)]
+    department: str | None = Field(default=None, max_length=60)
+
+
+class StudentPlacementView(StrictBaseModel):
+    user_uuid: str
+    student_id: int
+    year: int
+    grade: int
+    class_no: int
+    number: int
+    department: str | None = None
+    updated_at: str
+
+
 class StudentCreate(StrictBaseModel):
     name: str = Field(min_length=1, max_length=20)
     student_uid: str = Field(min_length=1, max_length=30, pattern=r"\S")
