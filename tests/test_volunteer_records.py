@@ -378,10 +378,26 @@ async def test_closed_record_is_immutable(client, db_state, state):
 
 async def test_admin_can_correct_and_delete_approved_record(client, db_state):
     rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+    # 관리자는 SUBMITTED 상태에서 approved_hours/review_comment 단독 정정 불가 (조용한 드롭 방지)
+    rejected_pending = await client.patch(
+        f"{BASE}/{rid}",
+        headers=headers(db_state, "admin01"),
+        json={"version": 1, "approved_hours": 2, "review_comment": "잘못된 호출"},
+    )
+    assert rejected_pending.status_code == 400, rejected_pending.text
+    assert db_state.volunteer_records[0]["version"] == 1
+    assert db_state.volunteer_records[0]["approved_hours"] is None
+
     db_state.volunteer_records[0].update(status="APPROVED", approved_hours=Decimal(1), reviewer_id=10)
     # 학생은 승인된 실적에 approved_hours/review_comment 정정 불가
     assert (
         await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "approved_hours": 2})
+    ).status_code == 403
+    # 교사는 PATCH 정정 불가 (admin 전용)
+    assert (
+        await client.patch(
+            f"{BASE}/{rid}", headers=headers(db_state, "homeroom21"), json={"version": 1, "approved_hours": 2}
+        )
     ).status_code == 403
     # 관리자는 승인 완료 건의 인정 시간/사유 정정 가능 (상태 APPROVED 유지)
     patched = await client.patch(
@@ -395,8 +411,37 @@ async def test_admin_can_correct_and_delete_approved_record(client, db_state):
     assert data["approved_hours"] == 2.0
     assert data["review_comment"] == "시간 오기재 정정"
     assert data["version"] == 2
+    # 감사 로그에 admin_override: True 기록 확인
+    import json
+
+    update_audit = next(
+        a for a in reversed(db_state.system_audit_logs) if a["action_type"] == "VOLUNTEER_RECORD_UPDATE"
+    )
+    audit_details = (
+        json.loads(update_audit["details"]) if isinstance(update_audit["details"], str) else update_audit["details"]
+    )
+    assert audit_details["after"]["admin_override"] is True
+    assert "activity_content" in audit_details["before"]
+    assert "activity_content" in audit_details["after"]
+    # 오래된 버전 충돌 409 확인
+    assert (
+        await client.patch(
+            f"{BASE}/{rid}",
+            headers=headers(db_state, "admin01"),
+            json={"version": 1, "review_comment": "stale"},
+        )
+    ).status_code == 409
+    # review_comment null 초기화 가능
+    cleared = await client.patch(
+        f"{BASE}/{rid}",
+        headers=headers(db_state, "admin01"),
+        json={"version": 2, "review_comment": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["data"]["review_comment"] is None
+    assert cleared.json()["data"]["version"] == 3
     # 관리자는 승인 완료 건 삭제 가능
-    deleted = await client.delete(f"{BASE}/{rid}?version=2", headers=headers(db_state, "admin01"))
+    deleted = await client.delete(f"{BASE}/{rid}?version=3", headers=headers(db_state, "admin01"))
     assert deleted.status_code == 200, deleted.text
     assert db_state.volunteer_records[0]["status"] == "CANCELLED"
     assert db_state.volunteer_records[0]["is_deleted"] is True

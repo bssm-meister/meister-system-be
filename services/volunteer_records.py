@@ -246,6 +246,16 @@ async def mutate_record(
             raise AppException(ErrorCode.CONFLICT if delete else ErrorCode.VALIDATION_ERROR)
         if was_approved and not is_admin:
             raise AppException(ErrorCode.CONFLICT if delete else ErrorCode.VALIDATION_ERROR)
+        if (
+            not delete
+            and is_admin
+            and not was_approved
+            and update is not None
+            and (update.approved_hours is not None or update.review_comment is not None)
+        ):
+            raise AppException(
+                ErrorCode.VALIDATION_ERROR, "승인 완료된 봉사 실적만 인정 시간 또는 심사 사유를 정정할 수 있습니다."
+            )
         if actor.role == "student" and (row["source"] != "STUDENT" or row["is_disciplinary"]):
             raise AppException(ErrorCode.FORBIDDEN)
         before = {
@@ -255,6 +265,7 @@ async def mutate_record(
             "organization": row["organization"],
             "applied_hours": str(row["applied_hours"]) if row["applied_hours"] is not None else None,
             "approved_hours": str(row["approved_hours"]) if row["approved_hours"] is not None else None,
+            "activity_content": row["activity_content"],
             "review_comment": row["review_comment"],
         }
         after_status = "CANCELLED" if delete else ("APPROVED" if is_admin and was_approved else "SUBMITTED")
@@ -274,9 +285,12 @@ async def mutate_record(
                     if row["approved_hours"] is None and "applied_hours" in patch:
                         row["approved_hours"] = row["applied_hours"]
                     if not row["is_disciplinary"] and row.get("is_counted_as_volunteer", True):
+                        effective_hours = (
+                            row["approved_hours"] if row["approved_hours"] is not None else row["applied_hours"]
+                        )
                         await validate_record_budget(
                             conn,
-                            {**row, "applied_hours": row["approved_hours"] or row["applied_hours"]},
+                            {**row, "applied_hours": effective_hours},
                             exclude_id=record_id,
                         )
                     await cur.execute(
@@ -324,6 +338,7 @@ async def mutate_record(
                     "organization": row["organization"],
                     "applied_hours": str(row["applied_hours"]) if row["applied_hours"] is not None else None,
                     "approved_hours": str(row["approved_hours"]) if row["approved_hours"] is not None else None,
+                    "activity_content": row["activity_content"],
                     "review_comment": row["review_comment"],
                 }
             )
