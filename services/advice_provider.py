@@ -37,6 +37,8 @@ TOPICS = (
     "진로",
     "취업",
     "학습",
+    "추천",
+    "미달",
 )
 
 
@@ -57,13 +59,17 @@ async def reserve_call(redis, provider, uid):
 async def generate(task, metrics, *, redis, uid):
     cfg = get_settings()
     provider = cfg.AI_PROVIDER
-    model = (cfg.AI_MODEL or "").strip() or (DEFAULT_OPENAI_MODEL if provider == "openai" else "")
+    model = (
+        ((getattr(cfg, "OPENAI_MODEL", "") or "").strip() or (cfg.AI_MODEL or "").strip() or DEFAULT_OPENAI_MODEL)
+        if provider == "openai"
+        else (cfg.AI_MODEL or "").strip()
+    )
     if provider not in ("gemini", "openai") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", model):
         return None
     prompt = (
-        "학교 인증제 상담·분석을 돕는 AI입니다. 아래 주제와 비식별 수치에 근거해 핵심 요약과 실행 제안을 "
-        "간결한 한국어 Markdown(소제목·글머리 기호 활용)으로 작성하세요. "
-        "개인, 점수, 승인 여부, 링크, HTML 태그 및 제도 요건을 추측하거나 포함하지 마세요. "
+        "학교 인증제 상담·분석을 돕는 AI입니다. 아래 주제와 비식별 현황 요약에 근거해 핵심 조언과 실행 제안을 "
+        "간결한 한국어 Markdown(글머리 기호 활용, 3~5줄 이내)으로 작성하세요. "
+        "개인 이름, HTML 태그, URL, 이메일, @ 기호는 절대 포함하지 마세요. "
         + task
         + " "
         + json.dumps(metrics, ensure_ascii=False)
@@ -117,7 +123,10 @@ async def generate(task, metrics, *, redis, uid):
 
 async def advise(data, key, task, metrics, *, redis, uid):
     data.update(analysis_source="RULE_FALLBACK", fallback_used=True)
-    result = await generate(task, metrics, redis=redis, uid=uid)
+    enriched_metrics = dict(metrics)
+    if key in data and isinstance(data[key], str) and data[key].strip() and "현황요약" not in enriched_metrics:
+        enriched_metrics["현황요약"] = data[key].strip()[:600]
+    result = await generate(task, enriched_metrics, redis=redis, uid=uid)
     if result:
         source, suggestion = result
         data[key] += "\n\n" + suggestion

@@ -67,7 +67,9 @@ async def recommendations(
         sid = await authorize_student_access(actor, body.student_id, conn, year_id=year["year_id"], request=request)
         await advice.eligible_student(cur, sid, year["year_id"])
         status = await load_annual_status(conn, sid, year["year"])
-        items = await advice.candidates(cur, year["year_id"], status["grade"])
+        items = await advice.candidates(
+            cur, year["year_id"], status["grade"], for_student_submission=True
+        )
     data = advice.recommendations(sid, status, items)
     data.update(analysis_source="RULE_FALLBACK", fallback_used=True)
     if data["recommendations"]:
