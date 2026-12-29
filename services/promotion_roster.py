@@ -1,7 +1,7 @@
 from io import BytesIO
 from time import monotonic
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from pydantic import ValidationError
 
 from core.exceptions import AppException, ErrorCode
@@ -35,6 +35,18 @@ IGNORED_PORTFOLIO_HEADERS = frozenset(
         "보호자관계(2)",
     }
 )
+
+
+def build_roster_template_xlsx() -> bytes:
+    """반편성 명단 업로드용 기본 .xlsx 양식(필수 열 + 예시 1행)을 생성합니다."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "반편성명단"
+    ws.append(["학생고유번호", "학년", "반", "번호", "학과"])
+    ws.append(["S2026-0001", 2, 1, 1, "소프트웨어개발과"])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 def parse_roster(data: bytes) -> dict[str, RosterRow]:
