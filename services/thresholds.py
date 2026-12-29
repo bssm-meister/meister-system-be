@@ -43,13 +43,15 @@ async def transaction(conn, actor, action, year, ip_address, details):
             conn.close()
 
 
-async def lock_year(cur, year):
+async def lock_year(cur, year, *, forbid_active=False):
     await cur.execute("SELECT year_id,status FROM academic_years WHERE year=%s FOR UPDATE", (year,))
     row = await cur.fetchone()
     if not row:
         raise AppException(ErrorCode.NOT_FOUND)
     if row["status"] == "CLOSED":
         raise AppException(ErrorCode.INACTIVE_YEAR)
+    if forbid_active and row["status"] == "ACTIVE":
+        raise AppException(ErrorCode.CONFLICT, "활성 학년도에는 인증 급간을 삭제할 수 없습니다.")
     return row["year_id"]
 
 
@@ -162,7 +164,7 @@ async def save_thresholds(conn, actor, body, ip_address):
 async def remove_threshold(conn, actor, year, grade, area_id, ip_address):
     details = {"year": year, "grade": grade, "area_id": area_id}
     async with transaction(conn, actor, "DELETE_THRESHOLD", year, ip_address, details) as cur:
-        year_id = await lock_year(cur, year)
+        year_id = await lock_year(cur, year, forbid_active=True)
         await cur.execute(
             """SELECT s_threshold_pct,a_threshold_pct,b_threshold_pct,s_min_score,a_min_score,b_min_score
             FROM area_grade_thresholds WHERE year_id=%s AND grade=%s AND area_id=%s FOR UPDATE""",
