@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -48,6 +49,7 @@ async def batch_confirm(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[BatchConfirmResult]:
     await check_rate_limit(redis, f"rl:batch-confirm:{actor.uuid}", limit=10, window_seconds=60)
+    today = (datetime.now(UTC) + timedelta(hours=9)).date()
     await conn.autocommit(False)
     try:
         async with conn.cursor(cursor=DictCursor) as cur:
@@ -65,8 +67,9 @@ async def batch_confirm(
                     LEFT JOIN student_academic_records r
                     ON r.student_id=s.student_id AND r.year_id=y.year_id
                     WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                    AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE FOR UPDATE""",
-                    (entry.submission_id,),
+                    AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                    AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR UPDATE""",
+                    (entry.submission_id, today),
                 )
                 row = await cur.fetchone()
                 if not row:
