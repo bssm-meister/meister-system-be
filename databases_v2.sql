@@ -150,6 +150,11 @@ ALTER TABLE users
   ADD CONSTRAINT UQ_id UNIQUE (id);
 
 ALTER TABLE users
+  ADD COLUMN email_active VARCHAR(320)
+    GENERATED ALWAYS AS (IF(is_deleted = 0, LOWER(NULLIF(TRIM(email), '')), NULL)) STORED,
+  ADD CONSTRAINT UQ_users_email_active UNIQUE (email_active);
+
+ALTER TABLE users
   ADD CONSTRAINT UQ_email UNIQUE (email);
 
 CREATE TABLE password_reset_tokens
