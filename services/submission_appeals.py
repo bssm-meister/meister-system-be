@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from asyncmy.cursors import DictCursor
 
 from core.audit import record_audit_log
@@ -5,6 +7,7 @@ from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.optimistic_lock import assert_optimistic_lock
 from core.security import get_client_ip
+from schemas.common import KST
 from schemas.submission_appeals import SubmissionAppealView
 
 
@@ -29,11 +32,14 @@ async def submit_appeal(conn, actor, submission_id, body, request):
                 """SELECT s.student_id,s.status_code,s.granted_score,s.version,s.activity_date,
                 COALESCE(s.activity_grade,r.grade) AS activity_grade
                 FROM submissions s JOIN students st ON st.student_id=s.student_id
+                JOIN users u ON u.uuid=st.uuid
                 JOIN evaluation_items i ON i.item_id=s.item_id JOIN certification_areas a ON a.area_id=i.area_id
                 LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=%s
                 WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                AND COALESCE(st.is_deleted,FALSE)=FALSE AND COALESCE(s.activity_year_id,a.year_id)=%s FOR UPDATE""",
-                (reference["year_id"], submission_id, reference["year_id"]),
+                AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                AND COALESCE(s.activity_year_id,a.year_id)=%s
+                AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR UPDATE""",
+                (reference["year_id"], submission_id, reference["year_id"], datetime.now(KST).date()),
             )
             row = await cur.fetchone()
             if not row:
