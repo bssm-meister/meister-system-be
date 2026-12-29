@@ -77,7 +77,7 @@ async def update_record(
     request: Request,
     record_id: PlanId,
     payload: RecordUpdate,
-    actor: Annotated[Actor, Depends(require_roles("student"))],
+    actor: Annotated[Actor, Depends(require_roles("student", "admin"))],
     conn: Db,
     redis: Redis,
 ) -> SrFormat[RecordView]:

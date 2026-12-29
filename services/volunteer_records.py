@@ -215,7 +215,10 @@ async def mutate_record(
     delete: bool = False,
     request: Request | None = None,
 ) -> RecordView | RecordDeleted:
-    if actor.role != "student" and not (delete and actor.role == "admin"):
+    if actor.role not in {"student", "admin"}:
+        raise AppException(ErrorCode.FORBIDDEN)
+    is_admin = actor.role == "admin"
+    if not is_admin and update is not None and (update.approved_hours is not None or update.review_comment is not None):
         raise AppException(ErrorCode.FORBIDDEN)
     await precheck_reader(conn, actor, for_resource=True, request=request)
     visible = await fetch_visible_record(conn, actor, record_id)
@@ -226,11 +229,11 @@ async def mutate_record(
                 "SELECT year_id, status FROM academic_years WHERE year_id = %s FOR SHARE", (visible["year_id"],)
             )
             year = await cur.fetchone()
-        if year is None or (year["status"] != "ACTIVE" and not (delete and actor.role == "admin")):
+        if year is None or (year["status"] != "ACTIVE" and not is_admin):
             raise AppException(ErrorCode.INACTIVE_YEAR)
         await lock_actor(conn, actor)
         await lock_student_budget(conn, visible["student_id"])
-        await lock_mutation_scope(conn, actor, visible, review=False, delete=delete)
+        await lock_mutation_scope(conn, actor, visible, review=False, delete=delete or is_admin)
         row = await fetch_locked(conn, record_id)
         if (row["student_id"], row["year_id"]) != (visible["student_id"], visible["year_id"]):
             raise AppException(ErrorCode.OPTIMISTIC_LOCK_CONFLICT)
@@ -238,11 +241,23 @@ async def mutate_record(
         await assert_optimistic_lock(
             conn, "volunteer_records", "volunteer_id", record_id, version, 1 if row["version"] == version else 0
         )
-        if row["status"] not in {"SUBMITTED", "REJECTED"}:
+        was_approved = row["status"] == "APPROVED"
+        if row["status"] == "CANCELLED":
+            raise AppException(ErrorCode.CONFLICT if delete else ErrorCode.VALIDATION_ERROR)
+        if was_approved and not is_admin:
             raise AppException(ErrorCode.CONFLICT if delete else ErrorCode.VALIDATION_ERROR)
         if actor.role == "student" and (row["source"] != "STUDENT" or row["is_disciplinary"]):
             raise AppException(ErrorCode.FORBIDDEN)
-        before = {"status": row["status"], "version": row["version"]}
+        before = {
+            "status": row["status"],
+            "version": row["version"],
+            "title": row["title"],
+            "organization": row["organization"],
+            "applied_hours": str(row["applied_hours"]) if row["applied_hours"] is not None else None,
+            "approved_hours": str(row["approved_hours"]) if row["approved_hours"] is not None else None,
+            "review_comment": row["review_comment"],
+        }
+        after_status = "CANCELLED" if delete else ("APPROVED" if is_admin and was_approved else "SUBMITTED")
         async with conn.cursor(cursor=DictCursor) as cur:
             if delete:
                 await cur.execute(
@@ -253,24 +268,65 @@ async def mutate_record(
             else:
                 if update is None:
                     raise AppException(ErrorCode.VALIDATION_ERROR)
-                row.update(update.model_dump(exclude_unset=True, exclude={"version"}))
-                await validate_linked_plan(conn, row)
-                await validate_record_budget(conn, row, exclude_id=record_id)
-                await cur.execute(
-                    """UPDATE volunteer_records SET title=%s, organization=%s, applied_hours=%s,
-                       activity_content=%s, status='SUBMITTED', approved_hours=NULL, reviewer_id=NULL,
-                       review_comment=NULL, reviewed_at=NULL, version=version+1
-                       WHERE volunteer_id=%s AND version=%s AND is_deleted=FALSE""",
-                    (
-                        row["title"],
-                        row["organization"],
-                        row["applied_hours"],
-                        row["activity_content"],
-                        record_id,
-                        version,
-                    ),
-                )
+                patch = update.model_dump(exclude_unset=True, exclude={"version"})
+                row.update(patch)
+                if is_admin and was_approved:
+                    if row["approved_hours"] is None and "applied_hours" in patch:
+                        row["approved_hours"] = row["applied_hours"]
+                    if not row["is_disciplinary"] and row.get("is_counted_as_volunteer", True):
+                        await validate_record_budget(
+                            conn,
+                            {**row, "applied_hours": row["approved_hours"] or row["applied_hours"]},
+                            exclude_id=record_id,
+                        )
+                    await cur.execute(
+                        """UPDATE volunteer_records SET title=%s, organization=%s, applied_hours=%s,
+                           approved_hours=%s, activity_content=%s, review_comment=%s, version=version+1
+                           WHERE volunteer_id=%s AND version=%s AND is_deleted=FALSE""",
+                        (
+                            row["title"],
+                            row["organization"],
+                            row["applied_hours"],
+                            row["approved_hours"],
+                            row["activity_content"],
+                            row["review_comment"],
+                            record_id,
+                            version,
+                        ),
+                    )
+                else:
+                    await validate_linked_plan(conn, row)
+                    await validate_record_budget(conn, row, exclude_id=record_id)
+                    await cur.execute(
+                        """UPDATE volunteer_records SET title=%s, organization=%s, applied_hours=%s,
+                           activity_content=%s, status='SUBMITTED', approved_hours=NULL, reviewer_id=NULL,
+                           review_comment=NULL, reviewed_at=NULL, version=version+1
+                           WHERE volunteer_id=%s AND version=%s AND is_deleted=FALSE""",
+                        (
+                            row["title"],
+                            row["organization"],
+                            row["applied_hours"],
+                            row["activity_content"],
+                            record_id,
+                            version,
+                        ),
+                    )
             await assert_optimistic_lock(conn, "volunteer_records", "volunteer_id", record_id, version, cur.rowcount)
+        after = {
+            "status": after_status,
+            "version": version + 1,
+            "admin_override": is_admin and was_approved,
+        }
+        if not delete:
+            after.update(
+                {
+                    "title": row["title"],
+                    "organization": row["organization"],
+                    "applied_hours": str(row["applied_hours"]) if row["applied_hours"] is not None else None,
+                    "approved_hours": str(row["approved_hours"]) if row["approved_hours"] is not None else None,
+                    "review_comment": row["review_comment"],
+                }
+            )
         await audit(
             conn,
             actor,
@@ -278,10 +334,7 @@ async def mutate_record(
             record_id,
             request=request,
             row=row,
-            details={
-                "before": before,
-                "after": {"status": "CANCELLED" if delete else "SUBMITTED", "version": version + 1},
-            },
+            details={"before": before, "after": after},
         )
         if delete:
             return RecordDeleted(volunteer_id=record_id, version=version + 1)

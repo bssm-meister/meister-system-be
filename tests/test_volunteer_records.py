@@ -193,6 +193,15 @@ class RecordCursor(PlanCursor):
             if row is not None:
                 if "IS_DELETED=TRUE" in norm:
                     row.update(status="CANCELLED", is_deleted=True)
+                elif "APPROVED_HOURS=%S" in norm:
+                    row.update(
+                        title=params[0],
+                        organization=params[1],
+                        applied_hours=params[2],
+                        approved_hours=params[3],
+                        activity_content=params[4],
+                        review_comment=params[5],
+                    )
                 else:
                     row.update(
                         title=params[0],
@@ -363,8 +372,34 @@ async def test_closed_record_is_immutable(client, db_state, state):
     assert (
         await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "hours": 1})
     ).status_code == 400
-    assert (await client.delete(f"{BASE}/{rid}?version=1", headers=headers(db_state, "admin01"))).status_code == 409
+    assert (await client.delete(f"{BASE}/{rid}?version=1", headers=headers(db_state))).status_code == 409
     assert db_state.volunteer_records[0]["version"] == 1
+
+
+async def test_admin_can_correct_and_delete_approved_record(client, db_state):
+    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+    db_state.volunteer_records[0].update(status="APPROVED", approved_hours=Decimal(1), reviewer_id=10)
+    # 학생은 승인된 실적에 approved_hours/review_comment 정정 불가
+    assert (
+        await client.patch(f"{BASE}/{rid}", headers=headers(db_state), json={"version": 1, "approved_hours": 2})
+    ).status_code == 403
+    # 관리자는 승인 완료 건의 인정 시간/사유 정정 가능 (상태 APPROVED 유지)
+    patched = await client.patch(
+        f"{BASE}/{rid}",
+        headers=headers(db_state, "admin01"),
+        json={"version": 1, "approved_hours": 2, "review_comment": "시간 오기재 정정"},
+    )
+    assert patched.status_code == 200, patched.text
+    data = patched.json()["data"]
+    assert data["status"] == "APPROVED"
+    assert data["approved_hours"] == 2.0
+    assert data["review_comment"] == "시간 오기재 정정"
+    assert data["version"] == 2
+    # 관리자는 승인 완료 건 삭제 가능
+    deleted = await client.delete(f"{BASE}/{rid}?version=2", headers=headers(db_state, "admin01"))
+    assert deleted.status_code == 200, deleted.text
+    assert db_state.volunteer_records[0]["status"] == "CANCELLED"
+    assert db_state.volunteer_records[0]["is_deleted"] is True
 
 
 async def test_rate_limit_precedes_invalid_form_and_redis_is_fail_closed(client, db_state, raw_redis):
