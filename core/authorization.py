@@ -625,7 +625,7 @@ def require_roles(*roles: str | int) -> Callable[..., Actor]:
 
 def ensure_not_graduated(actor: Actor) -> Actor:
     """졸업생 계정은 읽기 전용으로 제한해 수정·제출 작업을 차단합니다."""
-    if actor.role == "student" and actor.enrollment_status == "GRADUATED":
+    if actor.role == "student" and getattr(actor, "enrollment_status", None) == "GRADUATED":
         raise AppException(ErrorCode.FORBIDDEN, "졸업생 계정은 읽기 전용입니다.")
     return actor
 

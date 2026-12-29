@@ -19,6 +19,12 @@ def test_ensure_not_graduated_blocks_graduated_student():
     enrolled = SimpleNamespace(role="student", enrollment_status="ENROLLED")
     assert ensure_not_graduated(enrolled) is enrolled
 
+    legacy_stub = SimpleNamespace(role="student")
+    assert ensure_not_graduated(legacy_stub) is legacy_stub
+
+    staff = SimpleNamespace(role="teacher", enrollment_status="GRADUATED")
+    assert ensure_not_graduated(staff) is staff
+
 
 async def test_create_year_purges_two_year_old_graduates(monkeypatch):
     cur = MagicMock(lastrowid=9)
