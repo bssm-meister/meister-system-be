@@ -48,6 +48,9 @@ def dependencies(monkeypatch):
 async def test_decision_preserves_or_removes_score(resolution, expected_status, expected_stage, expected_score):
     conn, cur = database()
     result = await deliberate(conn, resolution)
+    sql, params = cur.execute.await_args_list[2].args
+    assert "u.is_deleted=FALSE" in sql and "st.retention_until >= %s" in sql
+    assert "FOR UPDATE" in sql and sql.count("%s") == len(params)
     assert result.data.stage == expected_stage
     assert cur.execute.await_args_list[3].args[1][:3] == (expected_status, expected_stage, expected_score)
     conn.commit.assert_awaited_once()

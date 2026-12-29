@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any, Literal
 
 from asyncmy.cursors import DictCursor
@@ -10,7 +11,7 @@ from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis, restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.security import check_rate_limit, get_client_ip
-from schemas.common import SrFormat, StrictBaseModel
+from schemas.common import KST, SrFormat, StrictBaseModel
 
 router = APIRouter(tags=["Part B - Submissions"])
 require_committee = require_delegated_permission("COMMITTEE_DELIBERATE")
@@ -45,6 +46,7 @@ async def committee_deliberate(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[CommitteeResult]:
     await check_rate_limit(redis, f"rl:committee-deliberate:{actor.uuid}", limit=10, window_seconds=60)
+    today = datetime.now(KST).date()
     passed = body.resolution == "PASSED"
     status_code = 7 if passed else 4
     stage = "COMMITTEE_APPROVED" if passed else "REJECTED"
@@ -81,8 +83,9 @@ async def committee_deliberate(
                     JOIN students st ON st.student_id=s.student_id JOIN users u ON u.uuid=st.uuid
                     LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=y.year_id
                     WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                    AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE FOR UPDATE""",
-                    (submission_id,),
+                    AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                    AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR UPDATE""",
+                    (submission_id, today),
                 )
                 row = await cur.fetchone()
                 if not row:
