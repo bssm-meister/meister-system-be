@@ -6,14 +6,14 @@ from core.exceptions import AppException, ErrorCode
 from schemas.criteria_tree import CriteriaTreeArea, CriteriaTreeItem
 
 
-async def load_criteria_tree(conn, year, grade):
+async def load_criteria_tree(conn, year, grade, *, include_inactive=False):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
             """SELECT a.area_id,a.name AS area_name,a.ratio_pct AS ratio,a.max_score AS area_max_score,
             i.item_id,i.name AS item_name,i.max_score AS item_max_score,i.target_grade,i.scoring_type,
             i.requires_evidence,i.rule_config
             FROM academic_years y JOIN certification_areas a ON a.year_id=y.year_id
-            LEFT JOIN evaluation_items i ON i.area_id=a.area_id AND COALESCE(i.is_active,FALSE)=TRUE
+            LEFT JOIN evaluation_items i ON i.area_id=a.area_id AND (%s OR COALESCE(i.is_active,FALSE)=TRUE)
                 AND COALESCE(i.is_temporary,FALSE)=FALSE
                 AND (%s IS NULL OR COALESCE(i.target_grade,0) IN (0,%s))
             WHERE ((%s IS NULL AND y.status='ACTIVE') OR y.year=%s)
@@ -21,7 +21,8 @@ async def load_criteria_tree(conn, year, grade):
                     SELECT 1 FROM certification_areas grade_area
                     WHERE grade_area.year_id=a.year_id AND grade_area.grade=COALESCE(%s,0)
                 ) THEN COALESCE(%s,0) ELSE CASE WHEN %s IS NULL THEN a.grade ELSE 0 END END
-            ORDER BY a.display_order,a.area_id,i.display_order,i.item_id""", (grade, grade, year, year, grade, grade, grade),
+            ORDER BY a.display_order,a.area_id,i.display_order,i.item_id""",
+            (include_inactive, grade, grade, year, year, grade, grade, grade),
         )
         rows = await cur.fetchall()
     areas = {}

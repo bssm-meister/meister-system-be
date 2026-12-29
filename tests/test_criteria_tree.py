@@ -39,3 +39,14 @@ async def test_empty_areas_and_empty_year_are_supported():
 async def test_invalid_database_rule_is_not_silently_discarded(config):
     with pytest.raises(AppException):
         await load_criteria_tree(db([row(config=config)]), 2026, 2)
+
+
+@pytest.mark.parametrize("include_inactive", [False, True])
+async def test_include_inactive_flag_forwarded_to_query(include_inactive):
+    conn = db([row()])
+    await load_criteria_tree(conn, 2026, 0, include_inactive=include_inactive)
+    cur = conn.cursor.return_value.__aenter__.return_value
+    sql, params = cur.execute.await_args.args
+    assert "(%s OR COALESCE(i.is_active,FALSE)=TRUE)" in sql
+    assert params[0] is include_inactive
+    assert params[1] == 0 and params[2] == 0

@@ -117,6 +117,8 @@ async def summary(
         ay = await academic_year(conn, year)
         goal = (await read_limits(conn, ay["year_id"]))["graduation_goal_hours"]
         if scope == "all" and actor.role == "teacher":
+            if actor.teachers_id is None:
+                raise AppException(ErrorCode.FORBIDDEN)
             scope_actor = actor.model_copy(update={"role": "admin"})
         else:
             scope_actor = actor
@@ -135,6 +137,7 @@ async def summary(
                 LEFT JOIN volunteer_records vr ON vr.student_id=s.student_id
                 WHERE COALESCE(s.is_deleted,FALSE)=FALSE
                   AND (s.retention_until IS NULL OR s.retention_until>=DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR)) AND u.is_deleted=FALSE
+                  AND sar.grade BETWEEN 1 AND 3
                   AND (%s IS NULL OR sar.grade=%s) AND (%s IS NULL OR sar.`class`=%s)
                 GROUP BY s.student_id,s.name,sar.grade,sar.`class`,sar.number
                 HAVING (%s=FALSE OR cumulative_hours<%s)
@@ -152,6 +155,7 @@ async def summary(
                     LEFT JOIN volunteer_records vr ON vr.student_id=s.student_id
                     WHERE COALESCE(s.is_deleted,FALSE)=FALSE
                   AND (s.retention_until IS NULL OR s.retention_until>=DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR)) AND u.is_deleted=FALSE
+                      AND sar.grade BETWEEN 1 AND 3
                       AND (%s IS NULL OR sar.grade=%s) AND (%s IS NULL OR sar.`class`=%s)
                     GROUP BY s.student_id HAVING (%s=FALSE OR hours<%s)) scoped""",
                     params,
