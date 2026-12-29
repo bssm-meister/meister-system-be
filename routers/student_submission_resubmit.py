@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from asyncmy.cursors import DictCursor
@@ -13,14 +14,14 @@ from core.database import get_db, get_redis, restore_autocommit_or_close, rollba
 from core.exceptions import AppException, ErrorCode
 from core.optimistic_lock import assert_optimistic_lock
 from core.security import check_rate_limit, get_client_ip
-from schemas.common import KST, SrFormat
+from schemas.common import KST, SrFormat, StrictBaseModel
 from services.volunteer_record_validation import semester_for
 from services.volunteer_uploads import discard_plan_attachment, save_plan_attachment
 
 router = APIRouter(tags=["Part B - Submissions"])
 
 
-class ResubmitRequest(BaseModel):
+class ResubmitRequest(StrictBaseModel):
     version: int = Field(ge=1)
     content: str | None = Field(default=None, max_length=10000)
     detail: str | None = Field(default=None, min_length=1, max_length=200)
@@ -62,10 +63,13 @@ async def resubmit(
     redis: StrictRedisWrapper = Depends(get_redis),
     *, uploaded_file: UploadFile | None = None,
 ) -> SrFormat[ResubmitView]:
-    await check_rate_limit(redis, f"rl:submission-resubmit:{actor.uuid}", limit=30, window_seconds=60)
     if actor.student_id is None:
         raise AppException(ErrorCode.FORBIDDEN)
     if body.file_path:
+        path = body.file_path.strip().replace("\\", "/").lstrip("/").removeprefix("uploads/")
+        parts = PurePosixPath(path).parts
+        if not parts or parts[0] != "submissions" or ".." in parts:
+            raise AppException(ErrorCode.FORBIDDEN, "제출물 증빙 파일만 사용할 수 있습니다.")
         await authorize_file_ownership(actor, body.file_path, conn, request=request)
     saved = None
     committed = False
@@ -104,8 +108,12 @@ async def _resubmit_transaction(body, request, submission_id, actor, conn, saved
                 JOIN users u ON u.uuid=st.uuid
                 LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=%s
                 WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE FOR UPDATE""",
-                (reference["year_id"], submission_id),
+                AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                AND st.enrollment_status IN ('ENROLLED','RETAINED')
+                AND (r.record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN')
+                     OR (r.record_status='PROMOTED' AND %s='GRACE_PERIOD'))
+                AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR UPDATE""",
+                (reference["year_id"], submission_id, year["status"], datetime.now(KST).date()),
             )
             row = await cur.fetchone()
             if not row:
@@ -198,25 +206,32 @@ async def resubmit_endpoint(
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[ResubmitView]:
+    await check_rate_limit(redis, f"rl:submission-resubmit:{actor.uuid}", limit=30, window_seconds=60)
     content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
-    file = None
-    try:
-        if content_type == "application/json":
+    if content_type == "application/json":
+        try:
             body = ResubmitRequest.model_validate(await request.json())
-        elif content_type == "multipart/form-data":
-            form = await request.form()
+        except (ValueError, ValidationError) as exc:
+            raise AppException(ErrorCode.VALIDATION_ERROR, "재제출 입력값을 확인하세요.") from exc
+        return await resubmit(body, request, submission_id, actor, conn, redis)
+    if content_type == "multipart/form-data":
+        async with request.form(max_files=1, max_fields=8, max_part_size=64 * 1024) as form:
+            allowed = {"version", "description", "content", "detail", "activity_date", "link_url", "file"}
+            keys = [key for key, _ in form.multi_items()]
+            if any(key not in allowed for key in keys) or len(keys) != len(set(keys)):
+                raise AppException(ErrorCode.VALIDATION_ERROR, "재제출 입력 항목을 확인하세요.")
             file = form.get("file")
             if file is not None and not isinstance(file, UploadFile):
-                raise ValueError("파일 형식이 올바르지 않습니다.")
-            body = ResubmitRequest.model_validate({
-                "version": form.get("version"),
-                "content": form.get("description") or form.get("content"),
-                "detail": form.get("detail"),
-                "activity_date": form.get("activity_date"),
-                "link_url": form.get("link_url"),
-            })
-        else:
-            raise ValueError("지원하지 않는 요청 형식입니다.")
-    except (ValueError, ValidationError) as exc:
-        raise AppException(ErrorCode.VALIDATION_ERROR, "재제출 입력값을 확인하세요.") from exc
-    return await resubmit(body, request, submission_id, actor, conn, redis, uploaded_file=file)
+                raise AppException(ErrorCode.VALIDATION_ERROR, "파일 형식을 확인하세요.")
+            try:
+                body = ResubmitRequest.model_validate({
+                    "version": form.get("version"),
+                    "content": form.get("description") or form.get("content"),
+                    "detail": form.get("detail"),
+                    "activity_date": form.get("activity_date"),
+                    "link_url": form.get("link_url"),
+                })
+            except ValidationError as exc:
+                raise AppException(ErrorCode.VALIDATION_ERROR, "재제출 입력값을 확인하세요.") from exc
+            return await resubmit(body, request, submission_id, actor, conn, redis, uploaded_file=file)
+    raise AppException(ErrorCode.VALIDATION_ERROR, "지원하지 않는 요청 형식입니다.")
