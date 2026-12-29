@@ -11,19 +11,19 @@ from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis, restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.security import check_rate_limit, get_client_ip
-from schemas.common import SrFormat
+from schemas.common import SrFormat, StrictBaseModel
 
 router = APIRouter(tags=["Part B - Submissions"])
 require_batch_confirm = require_delegated_permission("BATCH_CONFIRM")
 
 
-class ConfirmationEntry(BaseModel):
+class ConfirmationEntry(StrictBaseModel):
     submission_id: int = Field(ge=1, le=2147483647)
     score: Decimal = Field(ge=0, le=999.99, max_digits=5, decimal_places=2)
     version: int = Field(ge=1)
 
 
-class BatchConfirm(BaseModel):
+class BatchConfirm(StrictBaseModel):
     entries: list[ConfirmationEntry] = Field(min_length=1, max_length=500)
     comment: str | None = Field(default=None, max_length=2000)
 
