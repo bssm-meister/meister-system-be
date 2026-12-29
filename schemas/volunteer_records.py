@@ -51,9 +51,11 @@ class RecordUpdate(StrictBaseModel):
     title: Title | None = Field(default=None, validation_alias=AliasChoices("title", "activity_name"))
     organization: Organization | None = None
     applied_hours: Hours | None = Field(default=None, validation_alias=AliasChoices("applied_hours", "hours"))
+    approved_hours: Hours | None = None
     activity_content: Content | None = Field(default=None, validation_alias=AliasChoices("activity_content", "content"))
+    review_comment: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
 
-    @field_validator("title", "organization", "applied_hours", "activity_content", mode="before")
+    @field_validator("title", "organization", "applied_hours", "approved_hours", "activity_content", mode="before")
     @classmethod
     def reject_null(cls, value):
         if value is None:
