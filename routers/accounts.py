@@ -50,13 +50,16 @@ async def users(
     role: Role | None = None,
     is_deleted: bool = False,
     search: Search = None,
+    unmask: bool = False,
     page: views.Page = Depends(),
     actor: Actor = Depends(require_manager),
     redis: Any = Depends(get_redis),
 ) -> SrFormat[views.UserPage]:
     await throttle(request, actor, redis, 30)
+    if unmask and actor.role != "admin":
+        raise AppException(ErrorCode.FORBIDDEN, "마스킹 해제는 관리자만 사용할 수 있습니다.")
     async with operation(actor, get_client_ip(request), "USER_LIST", "USER") as (_, cur):
-        total, items = await accounts.users(cur, role, is_deleted, search, page)
+        total, items = await accounts.users(cur, role, is_deleted, search, page, unmask=unmask)
     return SrFormat.ok(
         data={"total": total, "items": items},
         message="사용자 목록을 조회했습니다.",
