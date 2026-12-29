@@ -33,7 +33,7 @@ async def create(
 ) -> SrFormat[NewYear]:
     await check_rate_limit(redis, f"rl:years:{actor.uuid}", limit=120, window_seconds=60)
     return SrFormat.ok(
-        data=await year_service.create_year(conn, actor, body, get_client_ip(request)),
+        data=await year_service.create_year(conn, actor, body, get_client_ip(request), redis=redis),
         status_code=201,
         message="신규 학년도가 생성되었습니다.",
     )
