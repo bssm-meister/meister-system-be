@@ -1,5 +1,7 @@
+import re
 from contextlib import asynccontextmanager
 from datetime import UTC
+from decimal import Decimal
 
 from asyncmy.cursors import DictCursor
 from asyncmy.errors import IntegrityError
@@ -72,8 +74,16 @@ async def lock_year(cur, year):
 async def ensure_ready(cur, year_id):
     await cur.execute("SELECT area_id,name,max_score FROM certification_areas WHERE year_id=%s FOR UPDATE", (year_id,))
     areas = await cur.fetchall()
-    expected = {name: score for name, _, score in OFFICIAL}
-    if len(areas) != 5 or {a["name"]: a["max_score"] for a in areas} != expected:
+    expected_900 = {re.sub(r"\s+", "", name): Decimal(score) for name, _, score in OFFICIAL}
+    expected_400 = {
+        "직업기초능력": Decimal("40.00"),
+        "전문기술역량": Decimal("120.00"),
+        "인성/직업의식": Decimal("80.00"),
+        "인문학적소양": Decimal("80.00"),
+        "외국어능력": Decimal("80.00"),
+    }
+    actual = {re.sub(r"\s+", "", str(a["name"] or "")): Decimal(a["max_score"]) for a in areas}
+    if len(areas) != 5 or actual not in (expected_900, expected_400):
         raise AppException(ErrorCode.CONFLICT, "공식 5영역 설정을 완료한 뒤 활성화해야 합니다.")
     await cur.execute("SELECT policy_id FROM certification_policies WHERE year_id=%s FOR UPDATE", (year_id,))
     if not await cur.fetchone():

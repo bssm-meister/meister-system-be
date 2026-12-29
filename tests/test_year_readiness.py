@@ -113,3 +113,35 @@ async def test_invalid_raw_score_thresholds_fail_readiness(s_raw, a_raw, b_raw):
     cur.fetchone = AsyncMock(return_value={"policy_id": 1})
     with pytest.raises(AppException):
         await years.ensure_ready(cur, 7)
+
+
+@pytest.mark.asyncio
+async def test_ensure_ready_accepts_400_point_operating_plan():
+    from decimal import Decimal
+
+    cur = AsyncMock()
+    cur.execute = AsyncMock()
+    areas = [
+        {"area_id": 1, "name": "직업기초능력", "max_score": Decimal("40.00")},
+        {"area_id": 2, "name": "전문기술역량", "max_score": Decimal("120.00")},
+        {"area_id": 3, "name": "인성/직업의식", "max_score": Decimal("80.00")},
+        {"area_id": 4, "name": "인문학적소양", "max_score": Decimal("80.00")},
+        {"area_id": 5, "name": "외국어능력", "max_score": Decimal("80.00")},
+    ]
+    rules = [
+        {
+            "area_id": i,
+            "grade": g,
+            "s_threshold_pct": Decimal("90.00"),
+            "a_threshold_pct": Decimal("80.00"),
+            "b_threshold_pct": Decimal("70.00"),
+            "s_min_score": None,
+            "a_min_score": None,
+            "b_min_score": None,
+        }
+        for i in range(1, 6)
+        for g in range(4)
+    ]
+    cur.fetchall = AsyncMock(side_effect=[areas, rules])
+    cur.fetchone = AsyncMock(return_value={"policy_id": 1})
+    await years.ensure_ready(cur, 7)
