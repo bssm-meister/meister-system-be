@@ -261,11 +261,22 @@ async def volunteer_goal(cur, year_id: int) -> float:
 
 def student_reply(status, hours, focus, goal_hours: float = DEFAULT_VOLUNTEER_GOAL_HOURS):
     parts = []
+    if not focus or any(k in focus for k in ("졸업", "추천", "미달")):
+        total = status.get("total_score")
+        cert = status.get("cert_status")
+        if total is not None and cert:
+            parts.append(f"현재 총점은 {total}점(상태: {cert})입니다.")
     if not focus or "봉사" in focus or "졸업" in focus:
         remaining = max(0, goal_hours - hours)
         parts.append(f"누적 인정 봉사시간은 {hours:g}시간입니다. 목표 {goal_hours:g}시간까지 {remaining:g}시간 남았습니다.")
     if "벌점" in focus:
         parts.append(f"올해 반영된 벌점은 {status['demerit_total']}점입니다.")
+    if "추천" in focus or "미달" in focus:
+        unmet = status.get("unmet_areas") or []
+        if unmet:
+            parts.append(f"현재 미달 영역은 {', '.join(unmet)}입니다. 좌측 '미달 영역 추천 활동 보기'로 영역별 추천 항목을 확인해 보세요.")
+        else:
+            parts.append("현재 모든 영역이 달성 기준을 충족했습니다.")
     areas = [a for a in status["areas"] if any(t in a["name"] for t in focus)] or status["areas"]
     parts.extend(f"{a['name']} {a['score']}점({a['grade']})" for a in areas)
     if status["pending_count"]:

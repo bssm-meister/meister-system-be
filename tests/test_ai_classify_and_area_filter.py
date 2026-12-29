@@ -94,3 +94,53 @@ async def test_classify_with_llm_uses_openai_result_and_falls_back():
         fb = await advice_provider.classify_with_llm(rows, "토익 850점", fallback, redis=redis, uid="u1")
     assert fb["recommended_item_id"] == 51
     assert fb["fallback_used"] is True
+
+
+@pytest.mark.asyncio
+async def test_generate_uses_openai_model_and_student_reply_handles_recommend():
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "- 외국어 영역 보완을 권장합니다."}}]}
+
+    async def fake_http(method, url, headers=None, json=None, allowed_hosts=None, timeout=None):
+        captured["model"] = json["model"]
+        return FakeResp()
+
+    fake_cfg = SimpleNamespace(
+        AI_PROVIDER="openai",
+        OPENAI_API_KEY="sk-test",
+        OPENAI_MODEL="gpt-6.1-sol",
+        AI_MODEL="",
+        AI_TIMEOUT_SECONDS=10.0,
+    )
+    redis = AsyncMock()
+    redis.get.return_value = None
+    with (
+        patch.object(advice_provider, "get_settings", return_value=fake_cfg),
+        patch.object(advice_provider, "reserve_call", AsyncMock(return_value=True)),
+        patch.object(advice_provider, "safe_http_request", side_effect=fake_http),
+    ):
+        res = await advice_provider.generate("학생 인증 상담", {"주제": ["추천"]}, redis=redis, uid="u1")
+    assert res is not None and res[0] == "LLM_OPENAI"
+    assert captured["model"] == "gpt-6.1-sol"
+
+    reply = advice.student_reply(
+        {
+            "total_score": 120.0,
+            "cert_status": "보완 필요",
+            "demerit_total": 0.0,
+            "unmet_areas": ["외국어능력"],
+            "areas": [{"name": "외국어능력", "score": 0.0, "grade": "미달성"}],
+            "pending_count": 0,
+        },
+        10.0,
+        ["추천"],
+    )
+    assert "120.0점" in reply
+    assert "외국어능력" in reply
+    assert "미달 영역 추천 활동 보기" in reply
