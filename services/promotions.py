@@ -445,20 +445,46 @@ async def review(conn, actor, student_id, body, ip):
             raise AppException(ErrorCode.VALIDATION_ERROR)
         params = (batch["batch_id"], student_id)
         await cur.execute(
-            """SELECT prev_grade,next_grade FROM promotion_batch_items
+            """SELECT prev_grade,next_grade,next_class,next_number FROM promotion_batch_items
             WHERE batch_id=%s AND student_id=%s FOR UPDATE""",
             params,
         )
         item = await cur.fetchone()
         if not item:
             raise AppException(ErrorCode.NOT_FOUND)
-        kind = reviewed_change(item, body.enrollment_status)
+
+        if body.next_grade is not None:
+            await cur.execute(
+                """SELECT student_id FROM promotion_batch_items
+                WHERE batch_id=%s AND student_id<>%s
+                  AND next_grade=%s AND next_class=%s AND next_number=%s
+                LIMIT 1 FOR UPDATE""",
+                (batch["batch_id"], student_id, body.next_grade, body.next_class, body.next_number),
+            )
+            if await cur.fetchone():
+                raise AppException(ErrorCode.CONFLICT, "같은 학년·반·번호에 이미 다른 학생이 배정되어 있습니다.")
+            next_grade, next_class, next_number = body.next_grade, body.next_class, body.next_number
+        elif body.enrollment_status != "ENROLLED":
+            next_grade, next_class, next_number = None, None, None
+        else:
+            next_grade, next_class, next_number = item["next_grade"], item.get("next_class"), item.get("next_number")
+
+        updated_item = {**item, "next_grade": next_grade}
+        kind = reviewed_change(updated_item, body.enrollment_status)
         await cur.execute(
-            """UPDATE promotion_batch_items SET change_type=%s,needs_review=FALSE,review_note=%s
+            """UPDATE promotion_batch_items
+            SET change_type=%s,next_grade=%s,next_class=%s,next_number=%s,needs_review=FALSE,review_note=%s
             WHERE batch_id=%s AND student_id=%s""",
-            (kind, body.reason, *params),
+            (kind, next_grade, next_class, next_number, body.reason, *params),
         )
-    return Reviewed(student_id=student_id, enrollment_status=body.enrollment_status, reason=body.reason)
+    return Reviewed(
+        student_id=student_id,
+        enrollment_status=body.enrollment_status,
+        reason=body.reason,
+        next_grade=next_grade,
+        next_class=next_class,
+        next_number=next_number,
+    )
 
 
 async def validate_teacher_mappings(cur, body):

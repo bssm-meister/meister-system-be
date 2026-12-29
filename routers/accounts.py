@@ -51,6 +51,7 @@ async def users(
     is_deleted: bool = False,
     search: Search = None,
     unmask: bool = False,
+    year: Year | None = None,
     page: views.Page = Depends(),
     actor: Actor = Depends(require_manager),
     redis: Any = Depends(get_redis),
@@ -59,7 +60,7 @@ async def users(
     if unmask and actor.role != "admin":
         raise AppException(ErrorCode.FORBIDDEN, "마스킹 해제는 관리자만 사용할 수 있습니다.")
     async with operation(actor, get_client_ip(request), "USER_LIST", "USER") as (_, cur):
-        total, items = await accounts.users(cur, role, is_deleted, search, page, unmask=unmask)
+        total, items = await accounts.users(cur, role, is_deleted, search, page, unmask=unmask, year=year)
     return SrFormat.ok(
         data={"total": total, "items": items},
         message="사용자 목록을 조회했습니다.",
@@ -160,6 +161,19 @@ async def update_teacher_role(
     await throttle(request, actor, redis)
     data = await accounts.update_teacher_role(actor, get_client_ip(request), str(user_uuid), body)
     return SrFormat.ok(data=data, message="교사 직책 및 위임 권한을 변경했습니다.")
+
+
+@router.patch("/users/{user_uuid}/student-placement")
+async def update_student_placement(
+    request: Request,
+    user_uuid: UUID,
+    body: views.StudentPlacementUpdate,
+    actor: Actor = Depends(require_manager),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[views.StudentPlacementView]:
+    await throttle(request, actor, redis)
+    data = await accounts.update_student_placement(actor, get_client_ip(request), str(user_uuid), body)
+    return SrFormat.ok(data=data, message="학생 학년·반·번호를 변경했습니다.")
 
 
 @router.post("/users/invitations", status_code=201)
