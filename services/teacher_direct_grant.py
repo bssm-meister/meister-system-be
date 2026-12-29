@@ -71,8 +71,11 @@ async def grant_direct(
                 """SELECT r.grade FROM students s JOIN student_academic_records r ON s.student_id=r.student_id
                 JOIN users u ON u.uuid=s.uuid
                 WHERE s.student_id=%s AND r.year_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                  AND u.is_deleted=FALSE FOR SHARE""",
-                (body.student_id, year_id),
+                  AND u.is_deleted=FALSE AND u.role=0
+                  AND s.enrollment_status IN ('ENROLLED','RETAINED')
+                  AND (s.retention_until IS NULL OR s.retention_until >= %s)
+                  AND r.record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN') FOR SHARE""",
+                (body.student_id, year_id, today),
             )
             record = await cur.fetchone()
             if record is None:
@@ -96,12 +99,13 @@ async def grant_direct(
                 )
                 if cur.rowcount != 1:
                     raise AppException(ErrorCode.TEMPORARY_ITEM_CONSUMED)
+            semester = semester_for(day, year["year"])
             await cur.execute(
                 """INSERT INTO submissions
-                (student_id,item_id,activity_year_id,activity_grade,activity_date,detail,status_code,granted_score,
+                (student_id,item_id,activity_year_id,activity_grade,activity_semester,activity_date,detail,status_code,granted_score,
                  reviewer_id,reviewed_at,registered_by_uuid,teacher_comment,data_source,approval_stage)
-                VALUES (%s,%s,%s,%s,%s,%s,3,%s,%s,UTC_TIMESTAMP(),%s,%s,'TEACHER_DIRECT','TEACHER_CONFIRMED')""",
-                (body.student_id, body.item_id, year_id, grade, day, body.content, body.score,
+                VALUES (%s,%s,%s,%s,%s,%s,%s,3,%s,%s,UTC_TIMESTAMP(),%s,%s,'TEACHER_DIRECT','TEACHER_CONFIRMED')""",
+                (body.student_id, body.item_id, year_id, grade, semester, day, body.content, body.score,
                  actor.teachers_id, actor.uuid, comment),
             )
             submission_id = cur.lastrowid
