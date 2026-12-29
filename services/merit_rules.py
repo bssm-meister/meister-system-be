@@ -31,15 +31,15 @@ async def fetch_rule(conn, rule_id):
     return row
 
 
-async def list_rules(conn, actor, *, year=None, kind=None, is_active=True, request=None):
+async def list_rules(conn, actor, *, year=None, kind=None, is_active=True, include_inactive=False, request=None):
     async with plan_transaction(conn):
         ay = await academic_year(conn, year)
         async with conn.cursor(cursor=DictCursor) as cur:
             await cur.execute(
                 """SELECT rule_id AS id,%s AS year,rule_code AS code,title AS name,type,
                 default_points AS points,description,related_area,is_active FROM merit_rules WHERE year_id=%s
-                AND (%s IS NULL OR type=%s) AND is_active=%s ORDER BY display_order,rule_id LIMIT 1000""",
-                (ay["year"], ay["year_id"], kind, kind, is_active),
+                AND (%s IS NULL OR type=%s) AND (%s OR is_active=%s) ORDER BY display_order,rule_id LIMIT 1000""",
+                (ay["year"], ay["year_id"], kind, kind, include_inactive, is_active),
             )
             rows = await cur.fetchall()
         await audit_plan(

@@ -53,7 +53,7 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
         """SELECT s.student_id,s.name,r.grade,r.class AS class_no,r.number
         FROM students s JOIN student_academic_records r ON r.student_id=s.student_id
         LEFT JOIN users su ON su.uuid=s.uuid
-        WHERE r.year_id=%s AND (%s IS NULL OR r.grade=%s) AND (%s IS NULL OR r.class=%s)
+        WHERE r.year_id=%s AND r.grade BETWEEN 1 AND 3 AND (%s IS NULL OR r.grade=%s) AND (%s IS NULL OR r.class=%s)
         AND r.record_status NOT IN ('TRANSFERRED_OUT','DROPPED_OUT','LEAVE')
         AND COALESCE(s.is_deleted,0)=0 AND COALESCE(su.is_deleted,0)=0 AND (s.retention_until IS NULL OR s.retention_until>=%s)
         ORDER BY r.grade,r.class,r.number,s.student_id""",

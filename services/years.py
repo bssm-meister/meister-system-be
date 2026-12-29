@@ -79,12 +79,22 @@ async def ensure_ready(cur, year_id):
     if not await cur.fetchone():
         raise AppException(ErrorCode.CONFLICT, "인증 정책이 없습니다.")
     await cur.execute(
-        "SELECT area_id,grade,s_threshold_pct,a_threshold_pct,b_threshold_pct FROM area_grade_thresholds WHERE year_id=%s FOR UPDATE",
+        """SELECT area_id,grade,s_threshold_pct,a_threshold_pct,b_threshold_pct,
+        s_min_score,a_min_score,b_min_score
+        FROM area_grade_thresholds WHERE year_id=%s FOR UPDATE""",
         (year_id,),
     )
     rules = await cur.fetchall()
-    keys = {(r["area_id"], r["grade"]) for r in rules
-            if 0 <= r["b_threshold_pct"] < r["a_threshold_pct"] < r["s_threshold_pct"] <= 100}
+    max_by_area = {a["area_id"]: a["max_score"] for a in areas}
+
+    def _valid_rule(rule):
+        s_raw, a_raw, b_raw = rule.get("s_min_score"), rule.get("a_min_score"), rule.get("b_min_score")
+        if s_raw is not None and a_raw is not None and b_raw is not None:
+            max_score = max_by_area.get(rule["area_id"])
+            return max_score is not None and 0 <= b_raw < a_raw < s_raw <= max_score
+        return 0 <= rule["b_threshold_pct"] < rule["a_threshold_pct"] < rule["s_threshold_pct"] <= 100
+
+    keys = {(r["area_id"], r["grade"]) for r in rules if _valid_rule(r)}
     if not {(a["area_id"], g) for a in areas for g in range(4)} <= keys:
         raise AppException(ErrorCode.CONFLICT, "공통 및 학년별 급간 설정이 필요합니다.")
 

@@ -39,10 +39,20 @@ async def rules(
     redis: Redis,
     type: Kind = None,
     is_active: bool = True,
+    include_inactive: bool = False,
     year: Year = None,
 ):
+    effective_include_inactive = include_inactive and actor.role == "admin"
     return SrFormat[list[RuleView]].ok(
-        data=await merit_rules.list_rules(conn, actor, year=year, kind=type, is_active=is_active, request=request)
+        data=await merit_rules.list_rules(
+            conn,
+            actor,
+            year=year,
+            kind=type,
+            is_active=is_active,
+            include_inactive=effective_include_inactive,
+            request=request,
+        )
     )
 
 
