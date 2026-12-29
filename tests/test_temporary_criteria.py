@@ -45,7 +45,7 @@ async def test_creation_sets_owner_flags_and_records_audit(monkeypatch):
 
 
 @pytest.mark.security
-@pytest.mark.parametrize("status,score", [("CLOSED", 90), ("ACTIVE", 10)])
+@pytest.mark.parametrize("status,score", [("CLOSED", 90), ("GRACE_PERIOD", 90), ("ACTIVE", 10)])
 async def test_invalid_year_or_cap_rolls_back(status, score, monkeypatch):
     conn, cur = connection(score, status)
     audit = AsyncMock()
@@ -100,3 +100,14 @@ async def test_redis_failure_does_not_create_item(monkeypatch, redis_wrapper):
         response = await client.post("/api/v2/criteria/items/temporary", json={"area_id": 2, "name": "활동", "max_score": 20})
     assert response.status_code == 503
     create.assert_not_awaited()
+
+
+async def test_year_and_area_are_shared_locks(monkeypatch):
+    conn, cur = connection()
+    monkeypatch.setattr("services.years.record_audit_log", AsyncMock())
+    await create_temporary_item(conn, SimpleNamespace(role="teacher", teachers_id=7),
+        TemporaryItemCreate(area_id=2, name="활동", max_score=20), None)
+    sqls = [call.args[0] for call in cur.execute.await_args_list]
+    assert any("academic_years" in sql and "FOR SHARE" in sql for sql in sqls)
+    assert any("certification_areas" in sql and "FOR SHARE" in sql for sql in sqls)
+    assert not any("FOR UPDATE" in sql for sql in sqls)

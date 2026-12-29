@@ -4,7 +4,7 @@ from asyncmy.cursors import DictCursor
 
 from core.exceptions import AppException, ErrorCode
 from schemas.temporary_criteria import TemporaryItemView
-from services.years import lock_year, transaction
+from services.years import transaction
 
 
 async def create_temporary_item(conn, actor, body, ip_address):
@@ -24,9 +24,14 @@ async def create_temporary_item(conn, actor, body, ip_address):
         conn, actor, "CREATE_TEMPORARY_ITEM", year["year"], ip_address, details,
         audit_target=lambda payload: ("evaluation_items", payload["item_id"]),
     ) as cur:
-        locked = await lock_year(cur, year["year"])
+        await cur.execute("SELECT year_id,status FROM academic_years WHERE year=%s FOR SHARE", (year["year"],))
+        locked = await cur.fetchone()
+        if locked is None:
+            raise AppException(ErrorCode.NOT_FOUND)
+        if locked["status"] != "ACTIVE":
+            raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도에서만 임시 항목을 만들 수 있습니다.")
         await cur.execute(
-            "SELECT area_id,grade,max_score FROM certification_areas WHERE area_id=%s AND year_id=%s FOR UPDATE",
+            "SELECT area_id,grade,max_score FROM certification_areas WHERE area_id=%s AND year_id=%s FOR SHARE",
             (body.area_id, locked["year_id"]),
         )
         area = await cur.fetchone()
