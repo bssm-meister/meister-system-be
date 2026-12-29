@@ -1,6 +1,7 @@
+import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 
 from core.authorization import Actor, authorize_student_access, authorize_submission_review, resolve_teacher_scope
 from core.database import get_redis
@@ -233,6 +234,18 @@ async def audit_anomalies(
     return SrFormat.ok(data=data, message="이상 징후 검토를 완료했습니다.")
 
 
+async def _read_validated_pdf(file: UploadFile) -> tuple[str | None, bytes]:
+    filename = file.filename
+    if not (filename or "").strip().lower().endswith(".pdf"):
+        raise AppException(ErrorCode.INVALID_FILE_TYPE, "PDF 파일(.pdf)만 업로드할 수 있습니다.")
+    if file.size is not None and file.size > ai_criteria_generator.MAX_PDF_BYTES:
+        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
+    data = await file.read(ai_criteria_generator.MAX_PDF_BYTES + 1)
+    if len(data) > ai_criteria_generator.MAX_PDF_BYTES:
+        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
+    return filename, data
+
+
 @router.post("/criteria/generate-from-pdf")
 async def generate_criteria_from_pdf(
     request: Request,
@@ -243,14 +256,7 @@ async def generate_criteria_from_pdf(
     redis: Any = Depends(get_redis),
 ) -> SrFormat[GeneratedCriteriaDraft]:
     await throttle(request, actor, redis, 10)
-    filename = file.filename
-    if not (filename or "").strip().lower().endswith(".pdf"):
-        raise AppException(ErrorCode.INVALID_FILE_TYPE, "PDF 파일(.pdf)만 업로드할 수 있습니다.")
-    if file.size is not None and file.size > ai_criteria_generator.MAX_PDF_BYTES:
-        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
-    data = await file.read(ai_criteria_generator.MAX_PDF_BYTES + 1)
-    if len(data) > ai_criteria_generator.MAX_PDF_BYTES:
-        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
+    filename, data = await _read_validated_pdf(file)
     result = await ai_criteria_generator.generate_from_pdf(
         actor,
         get_client_ip(request),
@@ -260,6 +266,84 @@ async def generate_criteria_from_pdf(
         grade=grade,
     )
     return SrFormat.ok(data=result, message="운영계획 PDF 기반 세부 기준 초안을 생성했습니다.")
+
+
+@router.post("/criteria/generate-from-pdf/jobs", status_code=202)
+async def start_criteria_pdf_job(
+    request: Request,
+    file: UploadFile = File(...),
+    year: int | None = Form(default=None, ge=1000, le=9998),
+    grade: int | None = Form(default=None, ge=0, le=3),
+    actor: Actor = Depends(require_school_staff),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[dict[str, Any]]:
+    await throttle(request, actor, redis, 10)
+    filename, data = await _read_validated_pdf(file)
+    job = await ai_criteria_generator.start_pdf_job(
+        redis,
+        actor,
+        get_client_ip(request),
+        file_bytes=data,
+        filename=filename,
+        year=year,
+        grade=grade,
+    )
+    return SrFormat.ok(data=job, status_code=202, message="PDF 분석 작업을 시작했습니다.")
+
+
+@router.get("/criteria/jobs/{job_id}")
+async def get_criteria_pdf_job(
+    job_id: str,
+    actor: Actor = Depends(require_school_staff),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[dict[str, Any]]:
+    job = await ai_criteria_generator.get_pdf_job(redis, job_id, actor.uuid)
+    if job is None:
+        raise AppException(ErrorCode.NOT_FOUND, "분석 작업을 찾을 수 없습니다.")
+    return SrFormat.ok(
+        data={k: v for k, v in job.items() if k != "actor_uuid"},
+        message="PDF 분석 상태를 조회했습니다.",
+    )
+
+
+@router.websocket("/criteria/ws/{job_id}")
+async def criteria_pdf_progress_ws(
+    websocket: WebSocket,
+    job_id: str,
+    ticket: str = Query(min_length=8, max_length=128),
+) -> None:
+    redis = getattr(websocket.app.state, "redis", None)
+    if redis is None:
+        await websocket.close(code=1011)
+        return
+    actor_uuid = await ai_criteria_generator.consume_ws_ticket(redis, ticket)
+    if not actor_uuid:
+        await websocket.close(code=4401)
+        return
+    initial = await ai_criteria_generator.get_pdf_job(redis, job_id, actor_uuid)
+    if initial is None:
+        await websocket.close(code=4404)
+        return
+
+    await websocket.accept()
+    last_snapshot: tuple[str, int, str] | None = None
+    try:
+        for _ in range(500):
+            job = await ai_criteria_generator.get_pdf_job(redis, job_id, actor_uuid)
+            if job is None:
+                await websocket.close(code=4404)
+                return
+            snapshot = (str(job.get("stage")), int(job.get("progress", 0)), str(job.get("message", "")))
+            if snapshot != last_snapshot:
+                last_snapshot = snapshot
+                await websocket.send_json({k: v for k, v in job.items() if k != "actor_uuid"})
+            if job.get("stage") in ("COMPLETED", "FAILED"):
+                await websocket.close(code=1000)
+                return
+            await asyncio.sleep(0.3)
+        await websocket.close(code=1000)
+    except WebSocketDisconnect:
+        return
 
 
 @router.post("/criteria/apply")

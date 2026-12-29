@@ -213,22 +213,30 @@ class SecurityHeadersMiddleware:
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 AI_PDF_UPLOAD_MAX_BODY_BYTES = 12 * 1024 * 1024
 UPLOAD_MAX_BODY_BYTES = 51 * 1024 * 1024
-_AI_PDF_UPLOAD_PATH = "/api/v2/ai/criteria/generate-from-pdf"
+_AI_PDF_UPLOAD_PATHS = frozenset(
+    {
+        "/api/v2/ai/criteria/generate-from-pdf",
+        "/api/v2/ai/criteria/generate-from-pdf/jobs",
+    }
+)
 _ACCOUNT_UPLOAD_PATHS = frozenset(
     {"/api/v2/admin/users/batch/students", "/api/v2/admin/users/batch/teachers", "/api/v2/submissions/excel"}
 )
-_UPLOAD_BODY_PATHS = _ACCOUNT_UPLOAD_PATHS | frozenset(
-    {
-        "/api/v2/uploads",
-        "/api/v2/submissions",
-        "/api/v2/volunteer/plans",
-        "/api/v2/volunteer/records",
-        "/api/v2/volunteer/records/upload-excel",
-        _AI_PDF_UPLOAD_PATH,
-    }
+_UPLOAD_BODY_PATHS = (
+    _ACCOUNT_UPLOAD_PATHS
+    | _AI_PDF_UPLOAD_PATHS
+    | frozenset(
+        {
+            "/api/v2/uploads",
+            "/api/v2/submissions",
+            "/api/v2/volunteer/plans",
+            "/api/v2/volunteer/records",
+            "/api/v2/volunteer/records/upload-excel",
+        }
+    )
 )
 _SUBMISSION_RESUBMIT_PATH_RE = re.compile(r"^/api/v2/submissions/[1-9][0-9]{0,9}/resubmit$")
-_PRE_AUTH_UPLOAD_PATHS = frozenset({"/api/v2/submissions", "/api/v2/submissions/excel", _AI_PDF_UPLOAD_PATH})
+_PRE_AUTH_UPLOAD_PATHS = _AI_PDF_UPLOAD_PATHS | frozenset({"/api/v2/submissions", "/api/v2/submissions/excel"})
 
 
 class _BodyTooLargeError(Exception):
@@ -242,7 +250,7 @@ def _resolve_body_limit(method: str, path: str) -> int:
         or norm_path == "/api/v2/admin/promotions/assignments/upload"
         or _SUBMISSION_RESUBMIT_PATH_RE.match(norm_path) is not None
     ):
-        if norm_path == _AI_PDF_UPLOAD_PATH:
+        if norm_path in _AI_PDF_UPLOAD_PATHS:
             # Allow multipart headers and fields in addition to the 10 MiB PDF.
             return AI_PDF_UPLOAD_MAX_BODY_BYTES
         if norm_path in _ACCOUNT_UPLOAD_PATHS:
