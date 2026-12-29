@@ -9,7 +9,14 @@ from core.pagination import PaginationParams
 from routers.volunteer_guard import PlanGuardRoute
 from routers.volunteer_plans import Db, PlanId, Redis
 from schemas.common import SrFormat
-from schemas.volunteer_statistics import CriteriaUpdate, CriteriaView, SummaryPage, VolunteerStats
+from schemas.volunteer_statistics import (
+    CriteriaUpdate,
+    CriteriaView,
+    SummaryPage,
+    VolunteerSimulateRequest,
+    VolunteerSimulateResult,
+    VolunteerStats,
+)
 from services import volunteer_criteria, volunteer_statistics
 from services.volunteer_auth import require_roles
 
@@ -25,6 +32,21 @@ async def my_stats(
 ):
     return SrFormat[VolunteerStats].ok(
         data=await volunteer_statistics.student_stats(conn, actor, actor.student_id, request=request)
+    )
+
+
+@volunteer_statistics_router.post("/simulate", response_model=SrFormat[VolunteerSimulateResult])
+async def simulate_volunteer(
+    request: Request,
+    payload: VolunteerSimulateRequest,
+    actor: Annotated[Actor, Depends(require_roles("student"))],
+    conn: Db,
+    redis: Redis,
+    year: Year = None,
+):
+    return SrFormat[VolunteerSimulateResult].ok(
+        data=await volunteer_statistics.simulate_volunteer(conn, actor, payload, year=year, request=request),
+        message="봉사시간 인증 점수 모의 계산 결과입니다.",
     )
 
 

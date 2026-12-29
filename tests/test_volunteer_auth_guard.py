@@ -1,13 +1,13 @@
 """통합 감사 Part C 재현: 풀 획득 전 JWT, 요청 내 Actor, 연도별 인가, 정리 실패."""
 
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
-from test_volunteer_plans import form as plan_form
-from test_volunteer_plans import headers
+from test_volunteer_awards import plan_conn as record_conn
+from test_volunteer_plans import headers, seed_plan
 from test_volunteer_records import client as record_client
-from test_volunteer_records import plan_conn as record_conn
-from test_volunteer_records import submit
+from test_volunteer_records import seed_record
 
 from core import authorization
 from core.database import get_redis
@@ -59,10 +59,8 @@ async def test_jwt_rejected_before_any_database_redis_or_multipart(client, db_st
 
 
 async def test_request_actor_load_once_for_read_modify_and_separate_requests(client, db_state, monkeypatch):
-    pid = (await client.post("/api/v2/volunteer/plans", headers=headers(db_state), data=plan_form())).json()["data"][
-        "plan_id"
-    ]
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+    pid = seed_plan(db_state, student_id=101)
+    rid = seed_record(db_state, student_id=101, source="EXCEL_1365", status="APPROVED", approved_hours=Decimal(1))
     original = authorization._load_actor_from_db
     loads = []
 
@@ -79,7 +77,9 @@ async def test_request_actor_load_once_for_read_modify_and_separate_requests(cli
     before = len(loads)
     assert (
         await client.patch(
-            f"/api/v2/volunteer/records/{rid}", headers=headers(db_state), json={"version": 1, "title": "Updated"}
+            f"/api/v2/volunteer/records/{rid}",
+            headers=headers(db_state, "admin01"),
+            json={"version": 1, "title": "Updated"},
         )
     ).status_code == 200
     assert len(loads) == before + 1
@@ -88,8 +88,18 @@ async def test_request_actor_load_once_for_read_modify_and_separate_requests(cli
     ).status_code == 404
     assert loads[-1] != loads[-2]  # 요청 사이 Actor를 캐시하지 않습니다.
     before = len(loads)
-    r = await client.post("/api/v2/volunteer/plans", headers=headers(db_state), data=plan_form())
+    r = await client.post(
+        "/api/v2/volunteer/records/grant",
+        headers=headers(db_state, "normal_t"),
+        json={
+            "student_id": 101,
+            "title": "교내 봉사",
+            "location_type": "INSCHOOL",
+            "category": "GENERAL",
+            "organization": "학교",
+            "activity_date": "2026-12-14",
+            "approved_hours": 1,
+            "activity_content": "행사 지원",
+        },
+    )
     assert r.status_code == 201 and len(loads) == before + 1
-    before = len(loads)
-    assert (await submit(client, db_state)).status_code == 201
-    assert len(loads) == before + 2  # 파일 처리 전/후 신선한 세션 검증만 남깁니다.

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Form, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 
 from core.authorization import (
     Actor,
@@ -11,11 +11,11 @@ from core.authorization import (
 )
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
+from core.exceptions import AppException, ErrorCode
 from core.pagination import PaginationParams, build_page_metadata
 from routers.volunteer_guard import PlanGuardRoute
 from schemas.common import SrFormat
 from schemas.volunteer_plans import (
-    PlanCreate,
     PlanDeleted,
     PlanList,
     PlanReview,
@@ -25,7 +25,10 @@ from schemas.volunteer_plans import (
 )
 from services import volunteer_plans as service
 from services.volunteer_auth import get_plan_actor, require_roles
-from services.volunteer_db import PlanDatabase, get_plan_database
+
+DISABLED_VOLUNTEER_SUBMIT_MESSAGE = (
+    "봉사활동은 1365 및 NEIS 연계로 반영되므로 학생 직접 신청이 비활성화되었습니다."
+)
 
 volunteer_plans_router = APIRouter(
     prefix="/volunteer/plans", tags=["Part C - Volunteer & Points"], route_class=PlanGuardRoute
@@ -56,12 +59,8 @@ def _authorizer(conn: Any, actor: Actor, request: Request):
 async def create_plan(
     request: Request,
     actor: Annotated[Actor, Depends(require_plan_submitter)],
-    database: Annotated[PlanDatabase, Depends(get_plan_database)],
-    redis: Redis,
-    payload: Annotated[PlanCreate, Form(media_type="multipart/form-data")],
 ) -> SrFormat[PlanView]:
-    data = await service.create_plan(database, actor, payload, redis, request=request)
-    return SrFormat[PlanView].ok(data=data, status_code=201, message="봉사활동 사전 계획서가 제출되었습니다.")
+    raise AppException(ErrorCode.FORBIDDEN, DISABLED_VOLUNTEER_SUBMIT_MESSAGE)
 
 
 @volunteer_plans_router.get("", response_model=SrFormat[PlanList])
@@ -101,11 +100,15 @@ async def get_plan(
 async def update_plan(
     request: Request,
     plan_id: PlanId,
-    payload: PlanUpdate,
     actor: Annotated[Actor, Depends(require_roles("student"))],
     conn: Db,
     redis: Redis,
+    payload: PlanUpdate | None = None,
 ) -> SrFormat[PlanView]:
+    if actor.role == "student":
+        raise AppException(ErrorCode.FORBIDDEN, DISABLED_VOLUNTEER_SUBMIT_MESSAGE)
+    if payload is None:
+        raise AppException(ErrorCode.VALIDATION_ERROR)
     data = await service.mutate_plan(
         conn,
         actor,
@@ -125,8 +128,12 @@ async def delete_plan(
     actor: Annotated[Actor, Depends(require_roles("student", "admin"))],
     conn: Db,
     redis: Redis,
-    version: Annotated[int, Query(ge=1, le=2147483647)],
+    version: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
 ) -> SrFormat[PlanDeleted]:
+    if actor.role == "student":
+        raise AppException(ErrorCode.FORBIDDEN, DISABLED_VOLUNTEER_SUBMIT_MESSAGE)
+    if version is None:
+        raise AppException(ErrorCode.VALIDATION_ERROR)
     data = await service.mutate_plan(
         conn,
         actor,

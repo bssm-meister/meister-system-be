@@ -4,12 +4,25 @@ import secrets
 from collections import Counter
 from datetime import datetime
 
+from asyncmy.cursors import DictCursor
 from asyncmy.errors import IntegrityError
 
 from core.audit import AuditAction, record_audit_log
 from core.exceptions import AppException, ErrorCode
 from schemas.common import KST, now_kst_iso
-from schemas.promotions import Confirmed, Prepared, Preview, Reassign, Reassigned, Reviewed, StudentView, Uploaded
+from schemas.promotions import (
+    ALL_DELEGATED_PERMISSIONS,
+    Confirmed,
+    Prepared,
+    Preview,
+    Reassign,
+    Reassigned,
+    Reviewed,
+    SourceRosterResponse,
+    SourceRosterStudent,
+    StudentView,
+    Uploaded,
+)
 from services.calculator import copy_criteria_from_year
 from services.partd_sessions import revoke_committed_sessions
 from services.promotion_db import transaction
@@ -149,6 +162,156 @@ async def upload(conn, actor, year, roster, ip):
     return Uploaded(roster_token=token, parsed_students_count=len(roster))
 
 
+async def source_roster(conn, target_year=None):
+    async with conn.cursor(cursor=DictCursor) as cur:
+        if target_year is None:
+            await cur.execute(
+                "SELECT year_id, year FROM academic_years WHERE status='ACTIVE' ORDER BY year DESC LIMIT 1"
+            )
+            year_row = await cur.fetchone()
+            if not year_row:
+                raise AppException(ErrorCode.NOT_FOUND, "활성 학년도를 찾을 수 없습니다.")
+            target_year = int(year_row["year"]) + 1
+        else:
+            await cur.execute("SELECT year_id, year FROM academic_years WHERE year=%s LIMIT 1", (target_year - 1,))
+            year_row = await cur.fetchone()
+            if not year_row:
+                raise AppException(ErrorCode.NOT_FOUND, "이전 학년도를 찾을 수 없습니다.")
+
+        await cur.execute(
+            """SELECT s.student_id,s.student_uid,s.name,
+               r.grade AS current_grade,r.`class` AS current_class,r.number AS current_number,
+               r.department,s.enrollment_status
+            FROM students s
+            LEFT JOIN users su ON su.uuid=s.uuid
+            JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=%s
+            WHERE COALESCE(s.is_deleted,FALSE)=FALSE AND COALESCE(su.is_deleted,FALSE)=FALSE
+              AND s.enrollment_status IN ('ENROLLED','RETAINED','LEAVE_OF_ABSENCE')
+              AND r.record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN','LEAVE')
+            ORDER BY r.grade,r.`class`,r.number,s.student_id""",
+            (year_row["year_id"],),
+        )
+        rows = await cur.fetchall()
+    return SourceRosterResponse(
+        source_year=int(year_row["year"]),
+        target_year=target_year,
+        students=[SourceRosterStudent(**row) for row in rows],
+    )
+
+
+async def connected_upload(conn, actor, body, ip):
+    token = secrets.token_urlsafe(32)
+    async with transaction(
+        conn, actor, "PROMOTION_CONNECTED_UPLOAD", body.target_year, ip, {"count": len(body.entries)}
+    ) as cur:
+        source, target = await lock_years(cur, body.target_year)
+        people = await students(cur, source, target)
+        by_id = {p["student_id"]: p for p in people.values() if p.get("record_id") is not None}
+        by_seat = {
+            (p["grade"], p["class_no"], p["number"]): p
+            for p in people.values()
+            if p.get("record_id") is not None and p.get("grade") and p.get("class_no") and p.get("number")
+        }
+
+        seen_student_ids = set()
+        seen_next_seats = set()
+        resolved_items = []
+        item_keys = set()
+
+        for entry in body.entries:
+            if entry.student_id is not None:
+                person = by_id.get(entry.student_id)
+                if person is None or (
+                    entry.current_grade is not None
+                    and (
+                        person.get("grade") != entry.current_grade
+                        or person.get("class_no") != entry.current_class
+                        or person.get("number") != entry.current_number
+                    )
+                ):
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "매칭되지 않는 현재 학년도 학생 정보입니다.")
+            else:
+                person = by_seat.get((entry.current_grade, entry.current_class, entry.current_number))
+                if person is None:
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "매칭되지 않는 현재 학년도 학생 정보입니다.")
+
+            sid = int(person["student_id"])
+            if sid in seen_student_ids:
+                raise AppException(ErrorCode.VALIDATION_ERROR, "동일 학생이 중복 입력되었습니다.")
+            seen_student_ids.add(sid)
+
+            if entry.next_grade is not None:
+                next_seat = (entry.next_grade, entry.next_class, entry.next_number)
+                if next_seat in seen_next_seats:
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "다음 학년도 진급 학년·반·번호가 중복됩니다.")
+                seen_next_seats.add(next_seat)
+
+            prev_grade = person.get("grade")
+            if entry.action is not None:
+                if entry.action == "GRADUATE":
+                    if prev_grade != 3:
+                        raise AppException(ErrorCode.VALIDATION_ERROR, "3학년만 졸업 처리할 수 있습니다.")
+                    change = "GRADUATE"
+                elif entry.action == "PROMOTE":
+                    if classify(prev_grade, entry.next_grade) != "PROMOTE":
+                        raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 진급 학년입니다.")
+                    change = "PROMOTE"
+                elif entry.action == "RETAIN":
+                    if classify(prev_grade, entry.next_grade) != "RETAIN":
+                        raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 유급 학년입니다.")
+                    change = "RETAIN"
+                else:
+                    change = entry.action
+                needs_review = False
+            else:
+                change = classify(prev_grade, entry.next_grade)
+                if change == "UNMATCHED":
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 진급 학년입니다.")
+                if person.get("enrollment_status") == "LEAVE_OF_ABSENCE" and entry.next_grade is None:
+                    change = "LEAVE"
+                needs_review = (change not in {"PROMOTE", "GRADUATE"}) or (
+                    person.get("enrollment_status") == "LEAVE_OF_ABSENCE"
+                )
+
+            item_keys.add(person["student_uid"].casefold())
+            resolved_items.append(
+                (
+                    sid,
+                    person["student_uid"],
+                    person["name"],
+                    prev_grade,
+                    person.get("class_no"),
+                    person.get("number"),
+                    entry.next_grade,
+                    entry.next_class,
+                    entry.next_number,
+                    entry.department or person.get("department"),
+                    change,
+                    needs_review,
+                )
+            )
+
+        keys = item_keys | {k for k, v in people.items() if v["record_id"]}
+        await cur.execute(
+            """UPDATE promotion_batches SET status='CANCELLED',teacher_mappings=NULL
+            WHERE target_year_id=%s AND created_by=%s AND status='PREVIEW' AND roster_hash IS NOT NULL""",
+            (target, actor.uuid),
+        )
+        await cur.execute(
+            """INSERT INTO promotion_batches
+            (source_year_id,target_year_id,created_by,roster_hash,source_hash) VALUES (%s,%s,%s,%s,%s)""",
+            (source, target, actor.uuid, digest(token), fingerprint(people, keys)),
+        )
+        batch = cur.lastrowid
+        await cur.executemany(
+            """INSERT INTO promotion_batch_items
+            (batch_id,student_id,student_uid,student_name,prev_grade,prev_class,prev_number,next_grade,next_class,
+             next_number,next_department,change_type,needs_review) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            [(batch, *row) for row in resolved_items],
+        )
+    return Uploaded(roster_token=token, parsed_students_count=len(resolved_items))
+
+
 async def get_batch(cur, actor, year, token=None):
     source, target = await lock_years(cur, year)
     token_hash = digest(token) if token else None
@@ -278,7 +441,6 @@ async def validate_teacher_mappings(cur, body):
     if any(m.teacher_id not in ids for m in body.mappings):
         raise AppException(ErrorCode.VALIDATION_ERROR, "유효하지 않은 교사입니다.")
 
-    # Delegations have no year column. Require an explicit decision for every current grant.
     await cur.execute("""SELECT d.teacher_id,d.permission_code FROM teacher_delegated_permissions d
         JOIN teachers t ON t.teachers_id=d.teacher_id LEFT JOIN users u ON t.uuid=u.uuid
         WHERE COALESCE(t.is_deleted,FALSE)=FALSE AND (t.uuid IS NULL OR (u.role=1 AND u.is_deleted=FALSE))
@@ -286,8 +448,6 @@ async def validate_teacher_mappings(cur, body):
     granted = {}
     for row in await cur.fetchall():
         granted.setdefault(row["teacher_id"], set()).add(row["permission_code"])
-    if granted.keys() - {m.teacher_id for m in body.mappings}:
-        raise AppException(ErrorCode.VALIDATION_ERROR, "기존 위임 권한 보유자의 배정을 확인하세요.")
     return granted
 
 
@@ -321,8 +481,9 @@ async def apply_teachers(conn, cur, actor, target, body, ip):
             VALUES (%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE position=%s,grade=%s,`class`=%s,is_active=TRUE""",
             (m.teacher_id, target, m.position, m.grade, m.class_num, m.position, m.grade, m.class_num),
         )
+        auto_permissions = list(ALL_DELEGATED_PERMISSIONS) if m.position in {"정담임", "부담임"} else []
         before = granted.get(m.teacher_id, set())
-        after = set(m.delegated_permissions)
+        after = set(auto_permissions)
         if before == after:
             continue
         await record_audit_log(
@@ -336,7 +497,7 @@ async def apply_teachers(conn, cur, actor, target, body, ip):
             raise_on_error=True,
         )
         await cur.execute("DELETE FROM teacher_delegated_permissions WHERE teacher_id=%s", (m.teacher_id,))
-        for code in m.delegated_permissions:
+        for code in auto_permissions:
             await cur.execute(
                 """INSERT INTO teacher_delegated_permissions(teacher_id,permission_code,granted_by_uuid)
                 VALUES (%s,%s,%s)""",
@@ -409,16 +570,22 @@ async def confirm(conn, actor, body, ip, *, redis):
         if (
             not items
             or not batch["previewed_at"]
-            or not batch["teacher_mappings"]
             or any(i["needs_review"] or not i["student_id"] or i["change_type"] not in STATES for i in items)
         ):
-            raise AppException(ErrorCode.VALIDATION_ERROR, "명단 검수와 교사 배정을 완료하세요.")
+            raise AppException(ErrorCode.VALIDATION_ERROR, "명단 검수를 완료하세요.")
         people = await students(cur, source, target)
         keys = {i["student_uid"].casefold() for i in items} | {k for k, v in people.items() if v["record_id"]}
         if fingerprint(people, keys) != batch["source_hash"]:
             raise AppException(ErrorCode.CONFLICT, "학적이 변경되었습니다. 명단을 다시 업로드하세요.")
         await ensure_ready(cur, target)
-        await apply_teachers(conn, cur, actor, target, Reassign.model_validate_json(batch["teacher_mappings"]), ip)
+        raw_mappings = batch.get("teacher_mappings")
+        if raw_mappings not in (None, "", "null"):
+            mappings_obj = (
+                Reassign.model_validate_json(raw_mappings)
+                if isinstance(raw_mappings, (str, bytes))
+                else Reassign.model_validate(raw_mappings)
+            )
+            await apply_teachers(conn, cur, actor, target, mappings_obj, ip)
         created, departing = await apply_students(
             cur, people, items, target, body.target_year, batch["batch_id"], actor.uuid
         )

@@ -1,10 +1,9 @@
-import json
 from datetime import UTC, date, datetime, timedelta
 from secrets import token_hex
 from uuid import uuid4
 
 from core.audit import AuditAction, record_audit_log
-from core.authorization import normalize_role, role_to_code
+from core.authorization import ALL_DELEGATED_PERMISSIONS, HOMEROOM_POSITIONS, normalize_role, role_to_code
 from core.email import mask_email
 from core.exceptions import AppException, ErrorCode
 from core.name_utils import (
@@ -131,25 +130,13 @@ async def users(cur, role, deleted, search, page, *, unmask: bool = False):
             (*filters, page.size, page.offset),
         )
         rows = await cur.fetchall()
-    teacher_ids = [row["teacher_id"] for row in rows if row.get("teacher_id") is not None]
-    perms_by_teacher: dict[int, list[str]] = {}
-    if teacher_ids:
-        await cur.execute(
-            """SELECT d.teacher_id, d.permission_code
-            FROM teacher_delegated_permissions d
-            JOIN JSON_TABLE(%s, '$[*]' COLUMNS(tid INT PATH '$')) AS t ON t.tid = d.teacher_id
-            ORDER BY d.teacher_id, d.permission_code""",
-            (json.dumps(sorted(set(teacher_ids))),),
-        )
-        for perm_row in await cur.fetchall():
-            perms_by_teacher.setdefault(perm_row["teacher_id"], []).append(perm_row["permission_code"])
     for row in rows:
-        teacher_id = row.pop("teacher_id", None)
+        row.pop("teacher_id", None)
         normalized_role = normalize_role(row["role"])
         position = row.get("position")
         if normalized_role == "teacher":
             position = position or "일반교사"
-            delegated = perms_by_teacher.get(teacher_id, [])
+            delegated = list(ALL_DELEGATED_PERMISSIONS) if position in HOMEROOM_POSITIONS else []
         else:
             position = None
             delegated = []
@@ -169,6 +156,11 @@ async def users(cur, role, deleted, search, page, *, unmask: bool = False):
 
 
 async def update_teacher_role(actor, ip, user_uuid, body):
+    if body.delegated_permissions is not None:
+        raise AppException(
+            ErrorCode.VALIDATION_ERROR,
+            "담임·부담임 권한은 직책에 따라 자동 적용되므로 별도로 설정할 수 없습니다.",
+        )
     details = {}
     async with operation(actor, ip, AuditAction.ROLE_CHANGE.value, "USER", user_uuid, details) as (conn, cur):
         if body.year is None:
@@ -247,7 +239,7 @@ async def update_teacher_role(actor, ip, user_uuid, body):
         )
 
         before_set = set(prev_perms)
-        after_perms = sorted(set(body.delegated_permissions))
+        after_perms = list(ALL_DELEGATED_PERMISSIONS) if body.position in HOMEROOM_POSITIONS else []
         after_set = set(after_perms)
         removed = sorted(before_set - after_set)
         added = sorted(after_set - before_set)

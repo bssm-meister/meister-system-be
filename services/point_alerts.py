@@ -40,12 +40,10 @@ async def send_thresholds(conn, sid, year_id):
         await cur.execute(
             """SELECT DISTINCT u.uuid FROM teachers t JOIN users u ON u.uuid=t.uuid
             WHERE COALESCE(t.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=1
-            AND (EXISTS (SELECT 1 FROM teacher_yearly_assignments tya
+            AND EXISTS (SELECT 1 FROM teacher_yearly_assignments tya
                 JOIN student_academic_records sar ON sar.year_id=tya.year_id AND sar.grade=tya.grade AND sar.`class`=tya.`class`
                 WHERE tya.teacher_id=t.teachers_id AND tya.year_id=%s AND sar.student_id=%s
-                AND tya.is_active=TRUE AND tya.position IN ('정담임','부담임'))
-            OR EXISTS (SELECT 1 FROM teacher_delegated_permissions dp
-                WHERE dp.teacher_id=t.teachers_id AND dp.permission_code='DEMERIT_ALERT_RECEIVER'))""",
+                AND tya.is_active=TRUE AND tya.position IN ('정담임','부담임'))""",
             (year_id, sid),
         )
         recipients = await cur.fetchall()

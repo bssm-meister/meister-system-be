@@ -19,7 +19,10 @@ from services.volunteer_record_validation import semester_for
 router = APIRouter(tags=["Part B - Submissions"])
 
 ROW_ERRORS = {
-    ErrorCode.USER_NOT_FOUND, ErrorCode.VALIDATION_ERROR, ErrorCode.EVALUATION_PERIOD_CLOSED,
+    ErrorCode.USER_NOT_FOUND,
+    ErrorCode.INVALID_SCORE,
+    ErrorCode.VALIDATION_ERROR,
+    ErrorCode.EVALUATION_PERIOD_CLOSED,
 }
 
 

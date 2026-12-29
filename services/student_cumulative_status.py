@@ -51,14 +51,17 @@ async def load_cumulative_status(conn, student_id, records, *, include_yearly_su
         )
         submissions = await cur.fetchall()
         await cur.execute(
-            """SELECT g.group_id,g.name,g.max_score,g.aggregation_type,g.rule_config
+            """SELECT g.group_id,g.area_id,a.name AS area_name,g.name,g.max_score,g.aggregation_type,g.rule_config
             FROM evaluation_item_groups g JOIN certification_areas a ON a.area_id=g.area_id
             WHERE a.year_id=%s AND a.grade=0""", (reference["year_id"],),
         )
         groups = {row["group_id"]: row for row in await cur.fetchall()}
         await cur.execute(
-            """SELECT type,points,related_area FROM merits WHERE student_id=%s
-            AND year_id IN (%s,%s,%s) AND is_reflected=TRUE AND COALESCE(is_deleted,FALSE)=FALSE""",
+            """SELECT m.type,m.points,m.related_area,m.year_id,COALESCE(m.grade,r.grade) AS grade
+            FROM merits m
+            LEFT JOIN student_academic_records r ON r.student_id=m.student_id AND r.year_id=m.year_id
+            WHERE m.student_id=%s AND m.year_id IN (%s,%s,%s)
+              AND m.is_reflected=TRUE AND COALESCE(m.is_deleted,FALSE)=FALSE""",
             (student_id, *scope),
         )
         merits = await cur.fetchall()
@@ -74,10 +77,22 @@ async def load_cumulative_status(conn, student_id, records, *, include_yearly_su
             FROM certification_policies WHERE year_id=%s""", (reference["year_id"],),
         )
         policy = await cur.fetchone()
+        has_personality_area = any(str(row.get("name") or "").strip() == "인성/직업의식" for row in areas)
+        attendance_records = None
+        if has_personality_area:
+            await cur.execute(
+                """SELECT absence_unexcused,tardy_unexcused,early_leave_unexcused,result_unexcused
+                FROM student_attendance WHERE student_id=%s AND year_id IN (%s,%s,%s)""",
+                (student_id, *scope),
+            )
+            attendance_records = await cur.fetchall()
     thresholds = await load_thresholds(conn, reference["year"], 0)
     result = calculate_cumulative_certification(
         areas, submissions, merits, volunteer, policy=policy, item_groups=groups, strict_thresholds=True,
         thresholds_by_area={row["area_id"]: row for row in thresholds},
+        student_grade=reference.get("grade"),
+        attendance_records=attendance_records,
+        apply_operating_plan_personality_rules=has_personality_area,
     )
     yearly = []
     if include_yearly_summary:

@@ -6,7 +6,7 @@ import pytest
 from test_volunteer_awards import AwardConn, AwardCursor
 from test_volunteer_plans import headers
 from test_volunteer_records import client as record_client
-from test_volunteer_records import submit
+from test_volunteer_records import seed_record
 
 client = record_client
 pytestmark = pytest.mark.security
@@ -122,7 +122,7 @@ async def test_mark_audit_failure_rolls_back_read_state(client, db_state, plan_c
 
 
 async def test_review_notification_can_be_listed_and_consumed(client, db_state):
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
+    rid = seed_record(db_state, student_id=101)
     r = await client.patch(
         f"/api/v2/volunteer/records/{rid}/review",
         headers=headers(db_state, "homeroom21"),

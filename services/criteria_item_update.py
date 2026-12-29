@@ -7,7 +7,13 @@ from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from schemas.criteria_item_creation import validate_rule_config
 from schemas.criteria_item_update import CriteriaItemUpdated
-from services.calculator import SCORING_TYPE_NAMES
+from services.calculator import (
+    SCORING_TYPE_FIXED,
+    SCORING_TYPE_HOURLY_ACCUMULATED,
+    SCORING_TYPE_LOOKUP_TABLE,
+    SCORING_TYPE_NAMES,
+    is_designated_hourly_item,
+)
 
 
 async def update_criteria_item(conn, actor, item_id, body, ip_address):
@@ -29,7 +35,7 @@ async def update_criteria_item(conn, actor, item_id, body, ip_address):
             if not year or year["status"] == "CLOSED":
                 raise AppException(ErrorCode.INACTIVE_YEAR)
             await cur.execute(
-                "SELECT max_score FROM certification_areas WHERE area_id=%s AND year_id=%s FOR UPDATE",
+                "SELECT max_score,name AS area_name FROM certification_areas WHERE area_id=%s AND year_id=%s FOR UPDATE",
                 (reference["area_id"], reference["year_id"]),
             )
             area = await cur.fetchone()
@@ -54,6 +60,24 @@ async def update_criteria_item(conn, actor, item_id, body, ip_address):
                 raise AppException(ErrorCode.VALIDATION_ERROR, "평가 항목의 배점 규칙을 확인하세요.") from exc
             if updated["max_score"] is not None and updated["max_score"] > area["max_score"]:
                 raise AppException(ErrorCode.VALIDATION_ERROR, "영역 배점 상한을 초과했습니다.")
+            if body.scoring_type is not None and int(updated["scoring_type"]) != int(previous["scoring_type"]):
+                new_type = int(updated["scoring_type"])
+                if new_type not in (SCORING_TYPE_FIXED, SCORING_TYPE_LOOKUP_TABLE, SCORING_TYPE_HOURLY_ACCUMULATED) or (
+                    new_type == SCORING_TYPE_HOURLY_ACCUMULATED
+                    and not is_designated_hourly_item(area.get("area_name"), updated["name"])
+                ):
+                    raise AppException(
+                        ErrorCode.VALIDATION_ERROR,
+                        "일반 세부 항목은 고정점수형 또는 구간/등급표 환산만 사용할 수 있습니다. 시간비례 누적은 봉사시간 항목에만 사용할 수 있습니다.",
+                    )
+            if (body.name is not None or body.scoring_type is not None) and (
+                int(updated["scoring_type"]) == SCORING_TYPE_HOURLY_ACCUMULATED
+                and not is_designated_hourly_item(area.get("area_name"), updated["name"])
+            ):
+                raise AppException(
+                    ErrorCode.VALIDATION_ERROR,
+                    "일반 세부 항목은 고정점수형 또는 구간/등급표 환산만 사용할 수 있습니다. 시간비례 누적은 봉사시간 항목에만 사용할 수 있습니다.",
+                )
             if any(updated[key] != (config if key == "rule_config" else previous[key])
                    for key in ("name", "max_score", "scoring_type", "rule_config")):
                 await cur.execute(

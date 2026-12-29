@@ -4,7 +4,7 @@ from core.pagination import build_page_metadata
 from services.school_stats import cohort
 
 
-async def list_class_students(conn, ay, scope, cert_status, search, page, size):
+async def list_class_students(conn, ay, scope, cert_status, search, page, size, sort_by="student_number"):
     grade, class_no = scope["grade"], scope["class_no"]
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
@@ -26,7 +26,8 @@ async def list_class_students(conn, ay, scope, cert_status, search, page, size):
 
     offset = (page - 1) * size
     status_filter = {"미달": "미달성", "심사진행중": "검토중"}.get(cert_status, cert_status)
-    candidates = roster if status_filter else roster[offset:offset + size]
+    needs_full_eval = bool(status_filter) or sort_by != "student_number"
+    candidates = roster if needs_full_eval else roster[offset:offset + size]
     rows = []
     for student in candidates:
         annual = statuses[student["student_id"]]
@@ -37,6 +38,26 @@ async def list_class_students(conn, ay, scope, cert_status, search, page, size):
             "pending_submissions": annual["pending_count"],
             "net_demerit": max(0.0, -annual["net_point_total"]), "volunteer_hours": annual["volunteer_hours"],
         })
-    if status_filter:
+    if sort_by == "score_desc":
+        rows.sort(
+            key=lambda r: (
+                -float(r["total_score"]),
+                r.get("grade", 0),
+                r.get("class_no", 0),
+                r.get("number", 0),
+                r["student_id"],
+            )
+        )
+    elif sort_by == "score_asc":
+        rows.sort(
+            key=lambda r: (
+                float(r["total_score"]),
+                r.get("grade", 0),
+                r.get("class_no", 0),
+                r.get("number", 0),
+                r["student_id"],
+            )
+        )
+    if needs_full_eval:
         return rows[offset:offset + size], build_page_metadata(page, size, len(rows))
     return rows, build_page_metadata(page, size, len(roster))

@@ -37,6 +37,7 @@ async def class_students(
     scope: Literal["mine", "all"] = Query(default="mine"),
     cert_status: Literal["달성", "미달성", "미달", "심사진행중", "검토중"] | None = None,
     search: str | None = Query(default=None, max_length=100),
+    sort_by: Literal["student_number", "score_desc", "score_asc"] = Query(default="student_number"),
     page: int = Query(default=1, ge=1, le=10000),
     size: int = Query(default=20, ge=1, le=100),
     actor: Actor = Depends(require_roles("teacher", "admin")),
@@ -57,7 +58,9 @@ async def class_students(
         resolved_scope = await resolve_teacher_scope(
             teacher, conn, requested_grade=grade, requested_class=class_no, request=request,
         )
-    data, metadata = await list_class_students(conn, ay, resolved_scope, cert_status, search, page, size)
+    data, metadata = await list_class_students(
+        conn, ay, resolved_scope, cert_status, search, page, size, sort_by=sort_by
+    )
     await record_audit_log(
         conn, actor=actor, action_type="CLASS_STUDENTS_READ", target_type="academic_years",
         target_id=ay["year_id"], ip_address=get_client_ip(request),
@@ -65,6 +68,7 @@ async def class_students(
             "scope": "all" if (actor.role == "admin" or scope == "all") else "mine",
             "grade": resolved_scope["grade"],
             "class_no": resolved_scope["class_no"],
+            "sort_by": sort_by,
             "count": len(data),
         },
         raise_on_error=True,

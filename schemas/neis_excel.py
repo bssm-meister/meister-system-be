@@ -63,6 +63,12 @@ class AttendanceConfirm(StrictBaseModel):
     unexcused_late_penalty: Decimal = Field(
         default=Decimal(0), ge=0, le=999.99, max_digits=5, decimal_places=2
     )
+    unexcused_early_leave_penalty: Decimal | None = Field(
+        default=None, ge=0, le=999.99, max_digits=5, decimal_places=2
+    )
+    unexcused_result_penalty: Decimal | None = Field(
+        default=None, ge=0, le=999.99, max_digits=5, decimal_places=2
+    )
 
     @model_validator(mode="after")
     def validate_grant_options(self):

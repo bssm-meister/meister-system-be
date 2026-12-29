@@ -200,3 +200,77 @@ async def test_list_attendance_enforces_student_scope():
 
     rows = await neis_attendance.list_attendance(conn, student_actor, student_id=101)
     assert rows == []
+
+
+async def test_confirm_attendance_deducts_early_leave_and_result(monkeypatch):
+    conn = MagicMock()
+    conn.autocommit = AsyncMock()
+    conn.commit = AsyncMock()
+    conn.rollback = AsyncMock()
+    cur = MagicMock()
+    cur.execute = AsyncMock()
+    conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
+    conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    monkeypatch.setattr(neis_attendance, "academic_year", AsyncMock(return_value={"year_id": 1, "year": 2026}))
+    monkeypatch.setattr(
+        neis_attendance,
+        "consume_one_time_key",
+        AsyncMock(
+            return_value=json.dumps(
+                {
+                    "owner": "admin-u",
+                    "year_id": 1,
+                    "year": 2026,
+                    "semester": 1,
+                    "grade": 1,
+                    "class_no": 1,
+                    "items": [
+                        {
+                            "row_number": 1,
+                            "student_id": 101,
+                            "student_uid": "20261101",
+                            "grade": 1,
+                            "class_no": 1,
+                            "number": 1,
+                            "name": "홍길동",
+                            "school_days": 90,
+                            "absence_illness": 0,
+                            "absence_unexcused": 2,
+                            "absence_other": 0,
+                            "tardy_illness": 0,
+                            "tardy_unexcused": 1,
+                            "tardy_other": 0,
+                            "early_leave_illness": 0,
+                            "early_leave_unexcused": 2,
+                            "early_leave_other": 0,
+                            "result_illness": 0,
+                            "result_unexcused": 2,
+                            "result_other": 0,
+                            "remarks": None,
+                        }
+                    ],
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(neis_attendance, "record_audit_log", AsyncMock())
+    grant = AsyncMock()
+    monkeypatch.setattr(neis_attendance, "grant_direct", grant)
+    actor = SimpleNamespace(uuid="admin-u", role="admin", teachers_id=None, delegated_permissions=[])
+    result = await neis_attendance.confirm_attendance(
+        conn,
+        actor,
+        MagicMock(),
+        AttendanceConfirm(
+            preview_token="p" * 32,
+            item_id=7,
+            score_mode="PERFECT_OR_DEDUCT",
+            perfect_score=Decimal("10.00"),
+            unexcused_absence_penalty=Decimal("1.00"),
+            unexcused_late_penalty=Decimal("0.20"),
+        ),
+        "127.0.0.1",
+    )
+    assert result.granted_count == 1
+    assert grant.await_args.args[2].score == Decimal("7.00")

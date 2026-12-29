@@ -3,10 +3,12 @@ from datetime import datetime
 from asyncmy.cursors import DictCursor
 
 from core.audit import record_audit_log
+from core.authorization import HOMEROOM_POSITIONS
 from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from schemas.common import KST
 from schemas.teacher_direct_grant import DirectGrantView
+from services.calculator import extract_fixed_item_score, to_decimal
 from services.volunteer_record_validation import semester_for
 
 
@@ -15,7 +17,12 @@ async def grant_direct(
 ):
     if excel_import:
         if actor.role != "admin" and not (
-            actor.role == "teacher" and actor.teachers_id is not None and "EXCEL_UPLOAD" in actor.delegated_permissions
+            actor.role == "teacher"
+            and actor.teachers_id is not None
+            and (
+                getattr(actor, "position", None) in HOMEROOM_POSITIONS
+                or "EXCEL_UPLOAD" in getattr(actor, "delegated_permissions", ())
+            )
         ):
             raise AppException(ErrorCode.FORBIDDEN)
         allow_temporary = False
@@ -37,6 +44,7 @@ async def grant_direct(
                 semester_for(activity_date, year["year"])
             await cur.execute(
                 """SELECT i.is_active,i.is_temporary,i.is_consumed,i.created_by_teacher_id,
+                          i.scoring_type,i.rule_config,
                           COALESCE(i.target_grade,0) AS target_grade,a.grade AS area_grade,
                           COALESCE(i.max_score,a.max_score) AS max_score
                 FROM evaluation_items i JOIN certification_areas a ON a.area_id=i.area_id
@@ -55,6 +63,10 @@ async def grant_direct(
                     raise AppException(ErrorCode.TEMPORARY_ITEM_CONSUMED)
             if body.score > item["max_score"]:
                 raise AppException(ErrorCode.INVALID_SCORE)
+            if not excel_import and not item["is_temporary"]:
+                fixed_score = extract_fixed_item_score(item)
+                if fixed_score is not None and to_decimal(body.score) != fixed_score:
+                    raise AppException(ErrorCode.INVALID_SCORE)
             await cur.execute(
                 """SELECT r.grade FROM students s JOIN student_academic_records r ON s.student_id=r.student_id
                 JOIN users u ON u.uuid=s.uuid
