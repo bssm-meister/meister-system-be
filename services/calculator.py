@@ -906,22 +906,31 @@ def calculate_student_certification(
                 }
             else:
                 if is_cumulative:
-                    incoming = {
-                        "scoring_type": sc_type, "item_max_score": item_max,
-                        "rule_config": sub.get("rule_config"),
-                        "group_name": str(sub.get("group_name") or (item_groups or {}).get(group_id, {}).get("name") or "").strip(),
-                        "max_count_per_year": max_count_per_year, "max_score_per_grade": max_score_per_grade,
-                    }
-                    for key, value in incoming.items():
-                        previous = prev_meta.get(key)
-                        if key == "rule_config":
-                            equal = parse_rule_config(previous) == parse_rule_config(value)
-                        elif key in ("item_max_score", "max_count_per_year", "max_score_per_grade"):
-                            equal = previous is None or value is None or to_decimal(previous) == to_decimal(value)
-                        else:
-                            equal = previous == value
-                        if previous is not None and value is not None and not equal:
-                            raise AppException(ErrorCode.CONFLICT, "연도별 항목 기준이 달라 누적 기준을 확인해야 합니다.")
+                    # 연도별로 배점 상한/규칙이 달라져도 누적 합산이 중단되지 않도록 상한은 최댓값, 규칙은 최신 연도 기준으로 병합
+                    if item_max is not None and (
+                        prev_meta.get("item_max_score") is None
+                        or to_decimal(item_max) > to_decimal(prev_meta["item_max_score"])
+                    ):
+                        prev_meta["item_max_score"] = item_max
+                    if max_score_per_grade is not None and (
+                        prev_meta.get("max_score_per_grade") is None
+                        or to_decimal(max_score_per_grade) > to_decimal(prev_meta["max_score_per_grade"])
+                    ):
+                        prev_meta["max_score_per_grade"] = max_score_per_grade
+                    if max_count_per_year is not None and (
+                        prev_meta.get("max_count_per_year") is None
+                        or int(max_count_per_year) > int(prev_meta["max_count_per_year"])
+                    ):
+                        prev_meta["max_count_per_year"] = max_count_per_year
+                    if sub.get("rule_config") is not None:
+                        prev_meta["rule_config"] = sub.get("rule_config")
+                    if sc_type is not None:
+                        prev_meta["scoring_type"] = sc_type
+                    if group_id is not None:
+                        prev_meta["group_id"] = group_id
+                        prev_meta["group_name"] = str(
+                            sub.get("group_name") or (item_groups or {}).get(group_id, {}).get("name") or ""
+                        ).strip()
                 if prev_meta.get("item_max_score") is None and item_max is not None:
                     prev_meta["item_max_score"] = item_max
                 if prev_meta.get("rule_config") is None and sub.get("rule_config") is not None:
