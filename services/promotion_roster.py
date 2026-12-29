@@ -24,6 +24,10 @@ ALLOWED_ROSTER_KEYS = frozenset({"student_uid", "grade", "class_no", "number", "
 IGNORED_PORTFOLIO_HEADERS = frozenset(
     {
         "이름",
+        "현재학년",
+        "현재반",
+        "현재번호",
+        "현재학과",
         "성별",
         "생년월일",
         "학생휴대폰",
@@ -37,13 +41,32 @@ IGNORED_PORTFOLIO_HEADERS = frozenset(
 )
 
 
-def build_roster_template_xlsx() -> bytes:
-    """반편성 명단 업로드용 기본 .xlsx 양식(필수 열 + 예시 1행)을 생성합니다."""
+def build_roster_template_xlsx(students: list[dict] | None = None) -> bytes:
+    """반편성 명단 업로드용 .xlsx 양식을 생성합니다. 현재 재학생이 있으면 명단을 미리 채워 내려줍니다."""
     wb = Workbook()
     ws = wb.active
     ws.title = "반편성명단"
-    ws.append(["학생고유번호", "학년", "반", "번호", "학과"])
-    ws.append(["S2026-0001", 2, 1, 1, "소프트웨어개발과"])
+    if students:
+        ws.append(["학생고유번호", "이름", "현재학년", "현재반", "현재번호", "학년", "반", "번호", "학과"])
+        for row in students:
+            cur_grade = row.get("grade")
+            next_grade = cur_grade + 1 if isinstance(cur_grade, int) and cur_grade in (1, 2) else None
+            ws.append(
+                [
+                    row.get("student_uid") or "",
+                    row.get("name") or "",
+                    cur_grade,
+                    row.get("class_no"),
+                    row.get("number"),
+                    next_grade,
+                    None,
+                    None,
+                    row.get("department") or "",
+                ]
+            )
+    else:
+        ws.append(["학생고유번호", "학년", "반", "번호", "학과"])
+        ws.append(["S2026-0001", 2, 1, 1, "소프트웨어개발과"])
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
