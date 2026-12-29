@@ -109,3 +109,17 @@ async def test_student_view_disables_direct_grant_scope_and_maps_item_ids(monkey
     assert metadata.total_elements == 1
     assert (rows[0].item_id, rows[0].area_id, rows[0].score) == (7, 3, 50)
     assert rows[0].model_dump(mode="json")["created_at"] == "2026-12-01T09:00:00+09:00"
+
+
+async def test_both_list_queries_filter_account_and_retention(monkeypatch):
+    conn = db()
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+    monkeypatch.setattr(service, "get_client_ip", lambda r: None)
+    await service.list_submissions(conn, actor(role="admin"), None, None, None, None, 1, 20, None)
+    calls = conn.cursor.return_value.__aenter__.return_value.execute.await_args_list
+    for call in calls:
+        sql, params = call.args
+        assert "JOIN users u ON u.uuid=st.uuid" in sql
+        assert "u.is_deleted=FALSE" in sql
+        assert "st.retention_until >= %s" in sql
+        assert params[1] == datetime.now(service.KST).date()
