@@ -155,3 +155,35 @@ def test_qa8_cumulative_groups_isolated_by_area():
     assert area1["grade"] == "A"
     assert res_same_name["totalScore"] == 647.0
     assert res_same_name["graduationCertEligible"] is True
+
+
+def test_cumulative_merges_differing_yearly_item_max_scores():
+    subs = _base_submissions()
+    # 같은 항목명(기초평가)이 연도별로 상한이 달라도 409 없이 누적 합산되어야 함
+    subs[0]["item_max_score"] = Decimal("40.00")
+    subs[0]["granted_score"] = Decimal("30.00")
+    subs.append(
+        {
+            "area_id": 101,
+            "area_name": "직업기초능력",
+            "item_id": 2001,
+            "item_name": "기초평가",
+            "status_code": 3,
+            "granted_score": Decimal("50.00"),
+            "scoring_type": 1,
+            "item_max_score": Decimal("90.00"),
+            "group_id": None,
+            "group_name": None,
+            "activity_year_id": 2,
+        }
+    )
+    res = calculate_cumulative_certification(
+        areas=_base_areas(),
+        submissions=subs,
+        merits=[],
+        thresholds_by_area=_base_thresholds(),
+        volunteer_records=[],
+        apply_operating_plan_personality_rules=False,
+    )
+    area1 = next(a for a in res["areas"] if a["areaId"] == 1)
+    assert area1["score"] == 80.0
