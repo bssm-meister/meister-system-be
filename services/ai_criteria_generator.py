@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+from collections.abc import Awaitable, Callable
 from io import BytesIO
+from secrets import token_urlsafe
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from asyncmy.cursors import DictCursor
@@ -32,6 +36,12 @@ MAX_PDF_PAGES = 50
 MAX_EXTRACTED_CHARS = 30_000
 MAX_AI_TIMEOUT_SECONDS = 120.0
 MIN_AI_TIMEOUT_SECONDS = 60.0
+JOB_TTL_SECONDS = 600
+WS_TICKET_TTL_SECONDS = 120
+
+logger = logging.getLogger(__name__)
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 _LEADING_INDEX_RE = re.compile(r"^[①-⑩\d\s.)\]]+")
 _TRAILING_META_RE = re.compile(r"(?:\([^)]*\)|\[[^\]]*\])\s*$")
@@ -148,6 +158,78 @@ def _build_prompts(extracted_text: str, year_num: int, grade: int | None, area_n
     return system_prompt, user_prompt
 
 
+def _extract_json_object(content: str) -> Any:
+    cleaned = _CODE_FENCE_RE.sub("", content.strip()).strip()
+    try:
+        return json.loads(cleaned)
+    except (ValueError, TypeError):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
+
+
+async def _notify_progress(
+    progress_cb: Callable[[str, int, str], Awaitable[None]] | None,
+    stage: str,
+    progress: int,
+    message: str,
+) -> None:
+    if progress_cb is not None:
+        await progress_cb(stage, progress, message)
+
+
+async def _call_openai_criteria(
+    *,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    timeout: float,
+) -> str:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    async with asyncio.timeout(timeout):
+        try:
+            response = await safe_http_request(
+                "POST",
+                "https://api.openai.com/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                allowed_hosts=["api.openai.com"],
+                timeout=timeout,
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 400 and "response_format" in payload:
+                retry_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                response = await safe_http_request(
+                    "POST",
+                    "https://api.openai.com/v1/chat/completions",
+                    headers=headers,
+                    json=retry_payload,
+                    allowed_hosts=["api.openai.com"],
+                    timeout=timeout,
+                )
+                response.raise_for_status()
+            else:
+                raise
+        body = response.json()
+        content = body["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Empty model content")
+        return content
+
+
 async def generate_from_pdf(
     actor: Any,
     ip_address: str | None,
@@ -156,10 +238,12 @@ async def generate_from_pdf(
     filename: str | None,
     year: int | None = None,
     grade: int | None = None,
+    progress_cb: Callable[[str, int, str], Awaitable[None]] | None = None,
 ) -> GeneratedCriteriaDraft:
     if not (filename or "").strip().lower().endswith(".pdf"):
         raise AppException(ErrorCode.INVALID_FILE_TYPE, "PDF 파일(.pdf)만 업로드할 수 있습니다.")
 
+    await _notify_progress(progress_cb, "EXTRACTING", 15, "PDF 텍스트를 추출하고 있습니다...")
     extracted_pages, extracted_text, warnings = await run_in_threadpool(extract_pdf_text, file_bytes)
 
     cfg = get_settings()
@@ -169,6 +253,12 @@ async def generate_from_pdf(
     if not (cfg.OPENAI_API_KEY or "").strip():
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "OpenAI API 키가 설정되지 않았습니다.")
 
+    await _notify_progress(
+        progress_cb,
+        "MATCHING_AREAS",
+        35,
+        f"인증 영역을 확인하고 있습니다... ({extracted_pages}페이지 · {len(extracted_text):,}자)",
+    )
     async with plan_database() as conn, conn.cursor(cursor=DictCursor) as cur:
         await lock_actor(conn, actor)
         year_row = await school_year(cur, year)
@@ -186,35 +276,47 @@ async def generate_from_pdf(
     unique_area_names = list(dict.fromkeys(str(a["name"]) for a in areas if a.get("name")))
     system_prompt, user_prompt = _build_prompts(extracted_text, year_num, grade, unique_area_names)
     timeout = min(MAX_AI_TIMEOUT_SECONDS, max(float(cfg.AI_TIMEOUT_SECONDS), MIN_AI_TIMEOUT_SECONDS))
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "response_format": {"type": "json_object"},
-    }
 
+    await _notify_progress(
+        progress_cb,
+        "CALLING_AI",
+        60,
+        f"AI({model})가 운영계획서를 분석해 세부 항목을 생성하고 있습니다...",
+    )
     try:
-        async with asyncio.timeout(timeout):
-            response = await safe_http_request(
-                "POST",
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {cfg.OPENAI_API_KEY}"},
-                json=payload,
-                allowed_hosts=["api.openai.com"],
-                timeout=timeout,
-            )
-            response.raise_for_status()
-            body = response.json()
-            content = body["choices"][0]["message"]["content"]
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("Empty model content")
-    except (TimeoutError, httpx.HTTPError, AppException, ValueError, TypeError, KeyError, IndexError, OSError) as exc:
+        content = await _call_openai_criteria(
+            api_key=cfg.OPENAI_API_KEY,
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout=timeout,
+        )
+    except TimeoutError as exc:
+        logger.warning("AI criteria PDF generation timed out (model=%s, timeout=%s)", model, timeout)
+        raise AppException(
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "AI 분석 시간이 초과되었습니다. 대상 학년을 지정하거나 PDF 분량을 줄여 다시 시도해 주세요.",
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+        detail = exc.response.text[:240]
+        logger.warning("AI criteria PDF OpenAI HTTP %s (model=%s): %s", status_code, model, detail)
+        if status_code in (401, 403):
+            msg = "AI API 인증에 실패했습니다. API 키 설정을 확인하세요."
+        elif status_code == 429:
+            msg = "AI 요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요."
+        elif status_code in (400, 404):
+            msg = f"AI 모델({model}) 호출이 거부되었습니다. 모델 설정을 확인하세요."
+        else:
+            msg = "AI 세부 기준 생성 호출에 실패했습니다."
+        raise AppException(ErrorCode.SERVICE_UNAVAILABLE, msg) from exc
+    except (httpx.HTTPError, AppException, ValueError, TypeError, KeyError, IndexError, OSError) as exc:
+        logger.warning("AI criteria PDF generation failed (%s, model=%s)", type(exc).__name__, model)
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "AI 세부 기준 생성 호출에 실패했습니다.") from exc
 
+    await _notify_progress(progress_cb, "FINALIZING", 85, "생성된 항목과 배점 규칙을 검증·매칭하고 있습니다...")
     try:
-        parsed_json = json.loads(content)
+        parsed_json = _extract_json_object(content)
     except (ValueError, TypeError) as exc:
         raise AppException(ErrorCode.VALIDATION_ERROR, "AI가 생성한 세부 내용 형식이 올바르지 않습니다.") from exc
 
@@ -332,3 +434,150 @@ async def apply_criteria(
         applied_count=len(created_items),
         created_items=created_items,
     )
+
+
+def _job_key(job_id: str) -> str:
+    return f"ai_pdf_job:{job_id}"
+
+
+def _ws_ticket_key(ticket: str) -> str:
+    return f"ai_pdf_ws_ticket:{ticket}"
+
+
+async def _write_pdf_job(redis: Any, job_id: str, payload: dict[str, Any]) -> None:
+    await redis.setex(_job_key(job_id), JOB_TTL_SECONDS, json.dumps(payload, ensure_ascii=False))
+
+
+async def get_pdf_job(redis: Any, job_id: str, actor_uuid: str) -> dict[str, Any] | None:
+    raw = await redis.get(_job_key(job_id))
+    if not raw:
+        return None
+    data = json.loads(raw)
+    if data.get("actor_uuid") != actor_uuid:
+        return None
+    return data
+
+
+async def consume_ws_ticket(redis: Any, ticket: str) -> str | None:
+    key = _ws_ticket_key(ticket)
+    uid = await redis.get(key)
+    if not uid:
+        return None
+    await redis.delete(key)
+    return str(uid)
+
+
+async def _run_pdf_job(
+    redis: Any,
+    job_id: str,
+    actor: Any,
+    ip_address: str | None,
+    *,
+    file_bytes: bytes,
+    filename: str | None,
+    year: int | None,
+    grade: int | None,
+) -> None:
+    async def _progress(stage: str, progress: int, message: str) -> None:
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": stage,
+                "progress": progress,
+                "message": message,
+            },
+        )
+
+    try:
+        draft = await generate_from_pdf(
+            actor,
+            ip_address,
+            file_bytes=file_bytes,
+            filename=filename,
+            year=year,
+            grade=grade,
+            progress_cb=_progress,
+        )
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "COMPLETED",
+                "progress": 100,
+                "message": "운영계획 PDF 기반 세부 기준 초안 생성이 완료되었습니다.",
+                "result": draft.model_dump(mode="json"),
+            },
+        )
+    except AppException as exc:
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "FAILED",
+                "progress": 100,
+                "message": exc.message,
+                "error": exc.message,
+            },
+        )
+    except Exception as exc:
+        logger.exception("Unexpected failure in AI criteria PDF job %s: %s", job_id, type(exc).__name__)
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "FAILED",
+                "progress": 100,
+                "message": "AI 세부 기준 생성 호출에 실패했습니다.",
+                "error": "AI 세부 기준 생성 호출에 실패했습니다.",
+            },
+        )
+
+
+async def start_pdf_job(
+    redis: Any,
+    actor: Any,
+    ip_address: str | None,
+    *,
+    file_bytes: bytes,
+    filename: str | None,
+    year: int | None = None,
+    grade: int | None = None,
+) -> dict[str, Any]:
+    job_id = str(uuid4())
+    ws_ticket = token_urlsafe(24)
+    await _write_pdf_job(
+        redis,
+        job_id,
+        {
+            "job_id": job_id,
+            "actor_uuid": actor.uuid,
+            "stage": "QUEUED",
+            "progress": 5,
+            "message": "PDF 분석 작업을 준비하고 있습니다...",
+        },
+    )
+    await redis.setex(_ws_ticket_key(ws_ticket), WS_TICKET_TTL_SECONDS, actor.uuid)
+    task = asyncio.create_task(
+        _run_pdf_job(
+            redis,
+            job_id,
+            actor,
+            ip_address,
+            file_bytes=file_bytes,
+            filename=filename,
+            year=year,
+            grade=grade,
+        )
+    )
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return {"job_id": job_id, "ws_ticket": ws_ticket, "status": "QUEUED"}
