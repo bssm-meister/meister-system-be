@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -11,19 +12,19 @@ from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis, restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.security import check_rate_limit, get_client_ip
-from schemas.common import SrFormat
+from schemas.common import SrFormat, StrictBaseModel
 
 router = APIRouter(tags=["Part B - Submissions"])
 require_batch_confirm = require_delegated_permission("BATCH_CONFIRM")
 
 
-class ConfirmationEntry(BaseModel):
+class ConfirmationEntry(StrictBaseModel):
     submission_id: int = Field(ge=1, le=2147483647)
     score: Decimal = Field(ge=0, le=999.99, max_digits=5, decimal_places=2)
     version: int = Field(ge=1)
 
 
-class BatchConfirm(BaseModel):
+class BatchConfirm(StrictBaseModel):
     entries: list[ConfirmationEntry] = Field(min_length=1, max_length=500)
     comment: str | None = Field(default=None, max_length=2000)
 
@@ -48,6 +49,7 @@ async def batch_confirm(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[BatchConfirmResult]:
     await check_rate_limit(redis, f"rl:batch-confirm:{actor.uuid}", limit=10, window_seconds=60)
+    today = (datetime.now(UTC) + timedelta(hours=9)).date()
     await conn.autocommit(False)
     try:
         async with conn.cursor(cursor=DictCursor) as cur:
@@ -65,8 +67,9 @@ async def batch_confirm(
                     LEFT JOIN student_academic_records r
                     ON r.student_id=s.student_id AND r.year_id=y.year_id
                     WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                    AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE FOR UPDATE""",
-                    (entry.submission_id,),
+                    AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                    AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR UPDATE""",
+                    (entry.submission_id, today),
                 )
                 row = await cur.fetchone()
                 if not row:

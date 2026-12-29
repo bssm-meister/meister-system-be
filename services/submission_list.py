@@ -1,15 +1,18 @@
+from datetime import datetime
+
 from asyncmy.cursors import DictCursor
 
 from core.audit import record_audit_log
 from core.database import restore_autocommit_or_close, rollback_or_close
 from core.pagination import build_page_metadata
 from core.security import get_client_ip
+from schemas.common import KST
 from schemas.submission_list import StudentSubmissionRow, SubmissionListRow
 
 
 async def list_submissions(conn, actor, student_id, year, area_id, status_code, page, size, request, *,
                            student_view=False):
-    params = (actor.teachers_id, student_id, student_id, year, year, area_id, area_id, status_code, status_code,
+    params = (actor.teachers_id, datetime.now(KST).date(), student_id, student_id, year, year, area_id, area_id, status_code, status_code,
               actor.role, actor.role, actor.student_id, actor.role, not student_view, actor.uuid)
     await conn.autocommit(False)
     try:
@@ -17,6 +20,7 @@ async def list_submissions(conn, actor, student_id, year, area_id, status_code, 
             await cur.execute(
                 """SELECT COUNT(*) AS total
                 FROM submissions s JOIN students st ON st.student_id=s.student_id
+                JOIN users u ON u.uuid=st.uuid
                 JOIN evaluation_items i ON i.item_id=s.item_id
                 JOIN certification_areas a ON a.area_id=i.area_id
                 JOIN academic_years y ON y.year_id=COALESCE(s.activity_year_id,a.year_id)
@@ -25,6 +29,7 @@ async def list_submissions(conn, actor, student_id, year, area_id, status_code, 
                 LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=%s AND tya.year_id=y.year_id
                     AND tya.is_active=TRUE
                 WHERE COALESCE(s.is_deleted,FALSE)=FALSE AND COALESCE(st.is_deleted,FALSE)=FALSE
+                AND u.is_deleted=FALSE AND (st.retention_until IS NULL OR st.retention_until >= %s)
                 AND (%s IS NULL OR s.student_id=%s) AND (%s IS NULL OR y.year=%s)
                 AND (%s IS NULL OR a.area_id=%s) AND (%s IS NULL OR s.status_code=%s)
                 AND (%s='admin' OR (%s='student' AND s.student_id=%s) OR (%s='teacher' AND (
@@ -38,6 +43,7 @@ async def list_submissions(conn, actor, student_id, year, area_id, status_code, 
                 s.detail,s.activity_date,ss.description AS status,s.status_code,s.approval_stage,s.granted_score,
                 s.version,s.created_at,i.item_id,a.area_id
                 FROM submissions s JOIN students st ON st.student_id=s.student_id
+                JOIN users u ON u.uuid=st.uuid
                 JOIN evaluation_items i ON i.item_id=s.item_id
                 JOIN certification_areas a ON a.area_id=i.area_id
                 JOIN academic_years y ON y.year_id=COALESCE(s.activity_year_id,a.year_id)
@@ -46,6 +52,7 @@ async def list_submissions(conn, actor, student_id, year, area_id, status_code, 
                 LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=%s AND tya.year_id=y.year_id
                     AND tya.is_active=TRUE
                 WHERE COALESCE(s.is_deleted,FALSE)=FALSE AND COALESCE(st.is_deleted,FALSE)=FALSE
+                AND u.is_deleted=FALSE AND (st.retention_until IS NULL OR st.retention_until >= %s)
                 AND (%s IS NULL OR s.student_id=%s) AND (%s IS NULL OR y.year=%s)
                 AND (%s IS NULL OR a.area_id=%s) AND (%s IS NULL OR s.status_code=%s)
                 AND (%s='admin' OR (%s='student' AND s.student_id=%s) OR (%s='teacher' AND (

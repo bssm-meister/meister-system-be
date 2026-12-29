@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from asyncmy.cursors import DictCursor
 
 from core.audit import record_audit_log
@@ -5,6 +7,7 @@ from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.security import get_client_ip
 from core.storage import validate_file_path_under_root
+from schemas.common import KST
 from schemas.submission_details import SubmissionDetailView
 from services.calculator import parse_rule_config
 
@@ -20,9 +23,12 @@ async def load_submission_detail(conn, actor, submission_id, request):
                 s.status_code,s.approval_stage,s.granted_score,s.teacher_comment,s.version
                 FROM submissions s JOIN evaluation_items i ON i.item_id=s.item_id
                 JOIN students st ON st.student_id=s.student_id
+                JOIN users u ON u.uuid=st.uuid
                 JOIN submissions_status ss ON ss.status_code=s.status_code
                 WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                AND COALESCE(st.is_deleted,FALSE)=FALSE FOR SHARE""", (submission_id,),
+                AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR SHARE""",
+                (submission_id, datetime.now(KST).date()),
             )
             row = await cur.fetchone()
             if not row:

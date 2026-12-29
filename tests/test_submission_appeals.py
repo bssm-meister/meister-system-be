@@ -102,3 +102,16 @@ async def test_non_student_roles_are_denied(monkeypatch, redis_wrapper, role):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         response = await c.post("/api/v2/submissions/5/appeal", json={"appeal_reason": "재검토", "version": 2})
     assert response.status_code == 403
+
+
+@pytest.mark.security
+async def test_appeal_locks_student_account_and_checks_retention(monkeypatch):
+    conn, cur = db()
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+    await service.submit_appeal(conn, SimpleNamespace(uuid="u", role="student", student_id=1), 5,
+        SubmissionAppeal(appeal_reason="재검토", version=2), None)
+    sql, params = next(call.args for call in cur.execute.await_args_list
+                       if "FROM submissions s JOIN students" in call.args[0])
+    assert "JOIN users u ON u.uuid=st.uuid" in sql
+    assert "u.is_deleted=FALSE" in sql and "st.retention_until >= %s" in sql
+    assert "FOR UPDATE" in sql and sql.count("%s") == len(params)

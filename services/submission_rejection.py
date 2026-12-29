@@ -1,10 +1,15 @@
+from copy import copy
+from datetime import datetime
+
 from asyncmy.cursors import DictCursor
 
 from core.audit import record_audit_log
+from core.authorization import authorize_submission_access
 from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.optimistic_lock import assert_optimistic_lock
 from core.security import get_client_ip
+from schemas.common import KST
 from schemas.submission_rejection import SubmissionRejectionView
 
 
@@ -25,21 +30,46 @@ async def reject_submission(conn, actor, submission_id, body, request):
             year = await cur.fetchone()
             if not year or year["status"] == "CLOSED":
                 raise AppException(ErrorCode.INACTIVE_YEAR)
+            if actor.role != "teacher" or actor.teachers_id is None:
+                raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
+            await cur.execute(
+                """SELECT tya.position,tya.grade,tya.`class` AS class_no
+                FROM teachers t JOIN users u ON u.uuid=t.uuid
+                LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=t.teachers_id
+                    AND tya.year_id=%s AND tya.is_active=TRUE
+                WHERE t.teachers_id=%s AND t.uuid=%s AND COALESCE(t.is_deleted,FALSE)=FALSE
+                    AND u.is_deleted=FALSE AND u.role=1 FOR SHARE""",
+                (reference["year_id"], actor.teachers_id, actor.uuid),
+            )
+            assignment = await cur.fetchone()
+            if not assignment or assignment["position"] not in ("정담임", "부담임"):
+                raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
+            current_actor = copy(actor)
+            current_actor.year_id = reference["year_id"]
+            current_actor.position = assignment["position"]
+            current_actor.grade = assignment["grade"]
+            current_actor.class_no = assignment["class_no"]
             await cur.execute(
                 """SELECT s.student_id,s.status_code,s.granted_score,s.version,s.activity_date,s.data_source,s.approval_stage,
+                r.grade AS scope_grade,r.`class` AS scope_class,
                 COALESCE(s.activity_grade,r.grade) AS activity_grade
                 FROM submissions s JOIN students st ON st.student_id=s.student_id
+                JOIN users u ON u.uuid=st.uuid
                 JOIN evaluation_items i ON i.item_id=s.item_id JOIN certification_areas a ON a.area_id=i.area_id
                 LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=%s
                 WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                AND COALESCE(st.is_deleted,FALSE)=FALSE AND COALESCE(s.activity_year_id,a.year_id)=%s FOR UPDATE""",
-                (reference["year_id"], submission_id, reference["year_id"]),
+                AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                AND COALESCE(s.activity_year_id,a.year_id)=%s
+                AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR UPDATE""",
+                (reference["year_id"], submission_id, reference["year_id"], datetime.now(KST).date()),
             )
             row = await cur.fetchone()
             if not row:
                 raise AppException(ErrorCode.SUBMISSION_NOT_FOUND)
-            if actor.role != "teacher" or actor.teachers_id is None:
-                raise AppException(ErrorCode.FORBIDDEN_EVALUATOR)
+            await authorize_submission_access(current_actor, submission_id, conn, action="reject", request=request)
+            if (assignment["grade"] is None or assignment["class_no"] is None
+                    or assignment["grade"] != row["scope_grade"] or assignment["class_no"] != row["scope_class"]):
+                raise AppException(ErrorCode.FORBIDDEN_CLASS_ACCESS)
             if row["version"] != body.version:
                 await assert_optimistic_lock(conn, "submissions", "submission_id", submission_id, body.version, 0)
             if row["status_code"] not in (1, 2) or row["data_source"] != "STUDENT_SUBMISSION" or row["approval_stage"] != "SUBMITTED":

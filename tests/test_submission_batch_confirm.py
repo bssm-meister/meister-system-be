@@ -30,3 +30,12 @@ async def test_missing_submission_rolls_back_whole_batch(monkeypatch):
         await route.batch_confirm(body, None, actor, conn, None)
     conn.rollback.assert_awaited_once()
     conn.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("entry, outer", [
+    ({"submission_id": 1, "score": "5", "version": 1, "role": "admin"}, {}),
+    ({"submission_id": 1, "score": "5", "version": 1}, {"role": "admin"}),
+])
+def test_unknown_fields_are_rejected(entry, outer):
+    with pytest.raises(ValidationError):
+        route.BatchConfirm(entries=[entry], **outer)

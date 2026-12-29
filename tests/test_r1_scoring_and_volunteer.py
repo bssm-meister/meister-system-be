@@ -323,6 +323,7 @@ async def test_r1_2_direct_grant_and_approval_enforce_fixed_score(monkeypatch):
             side_effect=[
                 {"year_id": 1},
                 {"year": 2026, "status": "ACTIVE"},
+                {"position": "정담임", "grade": 1, "class_no": 1},
                 {
                     "student_id": 101,
                     "status_code": 1,
@@ -332,6 +333,8 @@ async def test_r1_2_direct_grant_and_approval_enforce_fixed_score(monkeypatch):
                     "data_source": "STUDENT_SUBMISSION",
                     "approval_stage": "SUBMITTED",
                     "activity_grade": 2,
+                    "scope_grade": 1,
+                    "scope_class": 1,
                     "area_id": 3,
                     "scoring_type": 1,
                     "rule_config": {"type": "FIXED", "score": 10},

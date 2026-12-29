@@ -28,21 +28,18 @@ def _expand_tokens(text: str) -> set[str]:
 
 
 async def candidates(cur, year_id, grade, *, for_student_submission: bool = False):
-    extra = (
-        " AND REPLACE(a.name, ' ', '') <> '직업기초능력'"
-        " AND i.scoring_type <> 4"
-        " AND NOT (a.name = '인성/직업의식' AND i.name LIKE '%%봉사%%')"
-        if for_student_submission
-        else ""
-    )
     await cur.execute(
-        f"""SELECT i.item_id,i.name item_name,i.max_score,a.area_id,a.name area_name
+        """SELECT i.item_id,i.name item_name,i.max_score,a.area_id,a.name area_name
         FROM evaluation_items i JOIN certification_areas a ON i.area_id=a.area_id
         WHERE a.year_id=%s AND i.is_active=TRUE AND i.is_temporary=FALSE AND i.name IS NOT NULL
         AND (%s IS NULL OR (a.grade IN (0,%s) AND COALESCE(i.target_grade,0) IN (0,%s)))
-        {extra}
+        AND (%s = FALSE OR (
+            REPLACE(a.name, ' ', '') <> '직업기초능력'
+            AND i.scoring_type <> 4
+            AND NOT (a.name = '인성/직업의식' AND i.name LIKE '%%봉사%%')
+        ))
         ORDER BY a.display_order,i.display_order,i.item_id""",
-        (year_id, grade, grade, grade),
+        (year_id, grade, grade, grade, bool(for_student_submission)),
     )
     return await cur.fetchall()
 

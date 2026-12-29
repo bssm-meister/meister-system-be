@@ -158,9 +158,9 @@ async def env(monkeypatch, tmp_path):
             await raw.aclose()
 
 
-def workbook(rows):
+def workbook(rows, headers=HEADERS):
     wb = openpyxl.Workbook()
-    wb.active.append(HEADERS)
+    wb.active.append(headers)
     for row in rows:
         wb.active.append(row)
     stream = io.BytesIO()
@@ -195,7 +195,7 @@ async def test_criteria_stats_and_scope_http(env):
     assert r.status_code == 200, r.text
     settings = {
         "year": 2035,
-        "total_target_hours": 85,
+        "total_target_hours": 1.5,
         "weekday_max_hours": 1,
         "weekday_reason_max_hours": 8,
         "holiday_max_hours": 8,
@@ -231,6 +231,19 @@ async def test_criteria_stats_and_scope_http(env):
     assert r.status_code == 200, r.text
     assert Decimal(str(r.json()["data"]["cumulative_hours"])) == 1
     assert Decimal(str(r.json()["data"]["disciplinary_hours"])) == 8
+    stats = r.json()["data"]
+    assert Decimal(str(stats["goal_hours"])) == Decimal("1.5")
+    assert not stats["is_satisfied"] and Decimal(str(stats["hours_needed"])) == Decimal("0.5")
+    # 같은 학생이라도 별도 학년도의 기본 목표에 현재 설정이 섞이지 않아야 합니다.
+    async with database() as conn, conn.cursor() as cur:
+        await cur.execute(
+            "INSERT INTO academic_years(year,status,is_activated) VALUES(2034,'CLOSED',FALSE) "
+            "ON DUPLICATE KEY UPDATE year_id=LAST_INSERT_ID(year_id)"
+        )
+        await cur.execute("DELETE FROM volunteer_criteria WHERE year_id=%s", (cur.lastrowid,))
+    previous = await c.get(base + "/criteria?year=2034", headers=h(4))
+    assert previous.status_code == 200, previous.text
+    assert Decimal(str(previous.json()["data"]["graduation_goal_hours"])) == Decimal(85)
     assert (await c.get(base + f"/stats/students/{a[1].student_id}", headers=h(2))).status_code == 403
     assert (await c.get(base + "/stats/summary", headers=h(3))).status_code == 403
     assert (await c.get(base + "/stats/summary?class_no=2", headers=h(2))).status_code == 403
@@ -247,6 +260,13 @@ async def test_criteria_stats_and_scope_http(env):
     assert r.status_code == 200 and r.json()["data"]["total"] == 1 and not r.json()["data"]["items"], r.text
     r = await c.get(base + f"/stats/students/{a[0].student_id}", headers=h(2))
     assert r.status_code == 200, r.text
+    changed = await c.put(base + "/criteria", headers=h(4), json={**settings, "total_target_hours": 1})
+    assert changed.status_code == 200, changed.text
+    fulfilled = (await c.get(base + "/stats/me", headers=h(0))).json()["data"]
+    assert fulfilled["is_satisfied"] and Decimal(str(fulfilled["hours_needed"])) == 0
+    assert Decimal(str(fulfilled["achievement_percentage"])) == 100
+    filtered = await c.get(base + "/stats/summary?unmet_only=true", headers=h(2))
+    assert filtered.status_code == 200 and filtered.json()["data"]["total"] == 0, filtered.text
 
 
 async def test_point_catalog_sign_grant_owner_and_admin_transfer(env):
@@ -286,6 +306,30 @@ async def test_point_catalog_sign_grant_owner_and_admin_transfer(env):
     assert foreign.json() == missing.json()
     assert (await c.patch(f"/api/v2/points/{pid}", headers=h(4), json={"points": -11, "version": 1})).status_code == 403
     url = f"/api/v2/points/{pid}"
+    async with database() as conn, conn.cursor() as cur:
+        for disable, restore, key in (
+            (
+                "UPDATE students SET retention_until='2000-01-01' WHERE student_id=%s",
+                "UPDATE students SET retention_until=NULL WHERE student_id=%s",
+                a[0].student_id,
+            ),
+            (
+                "UPDATE students SET is_deleted=TRUE WHERE student_id=%s",
+                "UPDATE students SET is_deleted=FALSE WHERE student_id=%s",
+                a[0].student_id,
+            ),
+            (
+                "UPDATE users SET is_deleted=TRUE WHERE uuid=%s",
+                "UPDATE users SET is_deleted=FALSE WHERE uuid=%s",
+                a[0].uuid,
+            ),
+        ):
+            await cur.execute(disable, (key,))
+            try:
+                denied = await c.patch(url, headers=h(3), json={"version": 1, "reason": "정정"})
+                assert denied.status_code == 404, denied.text
+            finally:
+                await cur.execute(restore, (key,))
     assert (await c.patch(url, headers=h(3), json={"reason": "누락"})).status_code == 400
     assert (await c.patch(url, headers=h(3), json={"version": 1, "occurred_at": "2035-03-11"})).status_code == 400
     assert (await c.patch(url, headers=h(3), json={"version": 1, "points": -11})).status_code == 400
@@ -313,8 +357,16 @@ async def test_point_catalog_sign_grant_owner_and_admin_transfer(env):
     r = await c.get("/api/v2/points/notifications/threshold?level=10", headers=h(2))
     assert r.status_code == 200, r.text
     assert r.json()["data"][0]["student_id"] == a[0].student_id and r.json()["data"][0]["homeroom_notified"]
-    assert (await c.get("/api/v2/points/notifications/threshold", headers=h(4))).status_code == 200
-    assert (await c.get("/api/v2/points/notifications/threshold", headers=h(5))).status_code == 403
+    panel = "/api/v2/points/notifications/threshold"
+    admin_panel = await c.get(panel, headers=h(4))
+    assert admin_panel.status_code == 200, admin_panel.text
+    assert [row["student_id"] for row in admin_panel.json()["data"]] == [a[0].student_id]
+    filtered = await c.get(panel + "?grade=2&class_no=2", headers=h(4))
+    assert filtered.status_code == 200 and filtered.json()["data"] == [], filtered.text
+    received = await c.get(panel, headers=h(5))
+    assert received.status_code == 200, received.text
+    assert [row["student_id"] for row in received.json()["data"]] == [a[0].student_id]
+    assert (await c.get(panel + "?class_no=2", headers=h(5))).json()["data"] == []
     delegated = await c.get("/api/v2/notifications", headers=h(5))
     assert delegated.status_code == 200, delegated.text
     assert any(item["target_type"] == "MERIT_THRESHOLD" for item in delegated.json()["data"]["items"])
@@ -325,6 +377,7 @@ async def test_point_catalog_sign_grant_owner_and_admin_transfer(env):
     note_id = notes.json()["data"]["items"][0]["notification_id"]
     async with database() as conn, conn.cursor() as cur:
         await cur.execute("DELETE FROM teacher_delegated_permissions WHERE teacher_id=%s", (a[5].teachers_id,))
+    assert (await c.get(panel, headers=h(5))).status_code == 403
     revoked = await c.get("/api/v2/notifications?category=DEMERIT_ALERT", headers=h(5))
     assert revoked.json()["data"] == {"total": 0, "items": []}
     assert (await c.patch(f"/api/v2/notifications/{note_id}/read", headers=h(5))).status_code == 404
@@ -421,6 +474,9 @@ async def test_excel_preview_owner_once_duplicate_and_skip_errors(env):
     data = large_workbook.getvalue()
     assert len(data) > 2 * 1024 * 1024
     assert (await upload(c, h, data, who=3)).status_code == 403
+    for uid in (a[1].student_uid, "missing-uid"):
+        denied = await upload(c, h, workbook([[uid, "CERT-X", "활동", "기관", "2035-03-06", 1]]), who=3)
+        assert denied.status_code == 403 and uid not in denied.text
     r = await upload(c, h, data)
     assert r.status_code == 200, r.text
     p = r.json()["data"]
@@ -652,3 +708,79 @@ async def test_plan_record_and_notification_http_journey(env):
     notes = await call("GET", "/notifications", 0, 200)
     await call("PATCH", f"/notifications/{notes['items'][0]['notification_id']}/read", 0, 200)
     await call("PATCH", "/notifications/read-all", 0, 200)
+
+
+async def test_import_multiple_dates_keeps_daily_budget_and_confirmation_numbers(env):
+    database, _, _, a, c, h, _ = env
+    data = workbook(
+        [
+            [a[0].student_uid, f"BATCH-{i}", "활동", "기관", day, 1, False, False, None]
+            for i, day in enumerate(("2035-03-05", "2035-03-05", "2035-03-06"))
+        ]
+    )
+    preview = await upload(c, h, data)
+    token = preview.json()["data"]["preview_token"]
+    result = await c.post("/api/v2/volunteer/records/upload-excel/confirm", headers=h(2), json={"preview_token": token})
+    assert result.status_code == 200 and result.json()["data"]["applied_count"] == 3, result.text
+    async with database() as conn, conn.cursor() as cur:
+        await cur.execute(
+            """SELECT v.confirmation_number FROM volunteer_records v
+               JOIN volunteer_import_entries e ON e.volunteer_id=v.volunteer_id
+               WHERE v.student_id=%s ORDER BY v.confirmation_number""",
+            (a[0].student_id,),
+        )
+        assert [x[0] for x in await cur.fetchall()] == ["BATCH-0", "BATCH-1", "BATCH-2"]
+
+
+async def test_neis_batch_rechecks_identity_and_keeps_period_hours(env):
+    database, _, _, actors, client, headers, _ = env
+    sid = actors[0].student_id
+    sheet = workbook(
+        [
+            ["공업계 공통과정 2학년 1반"],
+            [
+                "번호",
+                "성명",
+                "학년",
+                "일자 또는 기간",
+                "장소 또는 주관기관명",
+                "활동내용",
+                "시간",
+                "누계시간(학년별)",
+                "누계시간(전체)",
+            ],
+            [1, "Test", 2, "2035.05.08. - 2035.05.10.", "(개인)지역도서관", "도서 정리", 18, 18, 18],
+            [None, None, None, "2035.05.12.", "(학교)학교", "행사 지원", 1, 19, 19],
+        ],
+        headers=["학교생활기록부 봉사활동상황"],
+    )
+    path = "/api/v2/volunteer/records/upload-excel/confirm"
+
+    async def preview_token():
+        response = await upload(client, headers, sheet, source="NEIS")
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["valid_rows_count"] == 2, data
+        return {"preview_token": data["preview_token"], "skip_errors": False}
+
+    payload = await preview_token()
+    async with database() as conn, conn.cursor() as cur:
+        await cur.execute("UPDATE students SET name='Changed' WHERE student_id=%s", (sid,))
+        try:
+            denied = await client.post(path, headers=headers(2), json=payload)
+            assert denied.status_code == 404, denied.text
+        finally:
+            await cur.execute("UPDATE students SET name='Test' WHERE student_id=%s", (sid,))
+    response = await client.post(path, headers=headers(2), json=await preview_token())
+    assert response.status_code == 200 and response.json()["data"]["applied_count"] == 2, response.text
+    async with database() as conn, conn.cursor() as cur:
+        await cur.execute(
+            """SELECT approved_hours,source,confirmation_number FROM volunteer_records
+               WHERE student_id=%s ORDER BY activity_date""",
+            (sid,),
+        )
+        records = await cur.fetchall()
+        assert [row[0] for row in records] == [18, 1]
+        assert all(row[1] == "EXCEL_NEIS" and row[2].startswith("NEIS-") for row in records)
+    duplicate = await upload(client, headers, sheet, source="NEIS")
+    assert duplicate.json()["data"]["error_rows_count"] == 2, duplicate.text

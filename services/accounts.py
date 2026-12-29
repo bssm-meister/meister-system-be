@@ -67,17 +67,12 @@ async def graduates(cur, year, search, page):
 
 async def users(cur, role, deleted, search, page, *, unmask: bool = False, year: int | None = None):
     filters = (deleted, role, role_to_code(role) if role else None, kst_today())
-    year_subquery = (
-        "(SELECT year_id FROM academic_years WHERE year=%s LIMIT 1)"
-        if year is not None
-        else "(SELECT year_id FROM academic_years WHERE status='ACTIVE')"
-    )
-    year_params = (year, year) if year is not None else ()
+    year_params = (year, year, year, year, year, year)
     if search:
         # Deduplicate matches before looking up accounts. A correlated UNION scans every active user.
         query = search_prefix(search)
         await cur.execute(
-            f"""WITH matches AS (
+            """WITH matches AS (
                 SELECT uuid FROM users WHERE id LIKE %s ESCAPE '!'
                 UNION SELECT uuid FROM users WHERE email LIKE %s ESCAPE '!'
                 UNION SELECT uuid FROM students WHERE name LIKE %s ESCAPE '!'
@@ -98,9 +93,10 @@ async def users(cur, role, deleted, search, page, *, unmask: bool = False, year:
             FROM (SELECT COUNT(*) total FROM eligible) totals LEFT JOIN page p ON TRUE
             LEFT JOIN users u ON u.uuid=p.uuid LEFT JOIN students s ON s.uuid=u.uuid
             LEFT JOIN teachers t ON t.uuid=u.uuid
-            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id={year_subquery}
+            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=(
+                SELECT year_id FROM academic_years WHERE (%s IS NOT NULL AND year=%s) OR (%s IS NULL AND status='ACTIVE') LIMIT 1)
             LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=t.teachers_id AND tya.is_active=TRUE
-                AND tya.year_id={year_subquery}
+                AND tya.year_id=(SELECT year_id FROM academic_years WHERE (%s IS NOT NULL AND year=%s) OR (%s IS NULL AND status='ACTIVE') LIMIT 1)
             ORDER BY u.created_at DESC,u.uuid""",
             (query, query, query, query, *filters, page.size, page.offset, *year_params),
         )
@@ -119,14 +115,15 @@ async def users(cur, role, deleted, search, page, *, unmask: bool = False, year:
         )
         total = (await cur.fetchone())["total"]
         await cur.execute(
-            f"""SELECT u.uuid,u.id,COALESCE(s.name,t.name,u.id) name,u.email,u.role,
+            """SELECT u.uuid,u.id,COALESCE(s.name,t.name,u.id) name,u.email,u.role,
             u.is_deleted,u.must_change_password,
             COALESCE(r.grade,tya.grade) AS grade,COALESCE(r.class,tya.class) AS class_no,r.number,
             tya.position,t.teachers_id AS teacher_id,u.created_at
             FROM users u LEFT JOIN students s ON s.uuid=u.uuid LEFT JOIN teachers t ON t.uuid=u.uuid
-            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id={year_subquery}
+            LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=(
+                SELECT year_id FROM academic_years WHERE (%s IS NOT NULL AND year=%s) OR (%s IS NULL AND status='ACTIVE') LIMIT 1)
             LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=t.teachers_id AND tya.is_active=TRUE
-                AND tya.year_id={year_subquery}
+                AND tya.year_id=(SELECT year_id FROM academic_years WHERE (%s IS NOT NULL AND year=%s) OR (%s IS NULL AND status='ACTIVE') LIMIT 1)
             WHERE u.is_deleted=%s AND (%s IS NULL OR u.role=%s)
             AND COALESCE(s.is_deleted,0)=0 AND COALESCE(t.is_deleted,0)=0
             AND u.password<>'!PURGED!' AND (s.retention_until IS NULL OR s.retention_until>=%s)

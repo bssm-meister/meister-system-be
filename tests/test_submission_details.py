@@ -67,3 +67,15 @@ async def test_route_denies_other_student_and_allows_owner(monkeypatch, redis_wr
         response = await c.get("/api/v2/submissions/5")
     assert response.status_code == 403
     load.assert_not_awaited()
+
+
+@pytest.mark.security
+async def test_detail_query_checks_student_account_and_retention_under_lock(monkeypatch):
+    conn = db()
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+    monkeypatch.setattr(service, "get_client_ip", lambda r: None)
+    await service.load_submission_detail(conn, SimpleNamespace(), 5, None)
+    sql, params = conn.cursor.return_value.__aenter__.return_value.execute.await_args_list[0].args
+    assert "JOIN users u ON u.uuid=st.uuid" in sql
+    assert "u.is_deleted=FALSE" in sql and "st.retention_until >= %s" in sql
+    assert "FOR SHARE" in sql and sql.count("%s") == len(params)

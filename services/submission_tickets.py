@@ -1,3 +1,4 @@
+from datetime import datetime
 from urllib.parse import quote
 
 from asyncmy.cursors import DictCursor
@@ -8,6 +9,7 @@ from core.exceptions import AppException, ErrorCode
 from core.security import create_download_ticket, get_client_ip
 from core.storage import validate_file_path_under_root
 from schemas.auth import UploadTicketResponse
+from schemas.common import KST
 
 
 async def issue_submission_ticket(conn, redis, actor, submission_id, request):
@@ -16,8 +18,11 @@ async def issue_submission_ticket(conn, redis, actor, submission_id, request):
         async with conn.cursor(cursor=DictCursor) as cur:
             await cur.execute(
                 """SELECT s.file_path FROM submissions s JOIN students st ON st.student_id=s.student_id
+                JOIN users u ON u.uuid=st.uuid
                 WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                AND COALESCE(st.is_deleted,FALSE)=FALSE FOR SHARE""", (submission_id,),
+                AND COALESCE(st.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE AND u.role=0
+                AND (st.retention_until IS NULL OR st.retention_until >= %s) FOR SHARE""",
+                (submission_id, datetime.now(KST).date()),
             )
             row = await cur.fetchone()
         if not row or not row["file_path"]:
@@ -36,6 +41,9 @@ async def issue_submission_ticket(conn, redis, actor, submission_id, request):
     finally:
         await restore_autocommit_or_close(conn)
     # Issue after the audit commits; no bearer ticket is returned when the audit fails.
-    ticket = await create_download_ticket(redis, actor.uuid, actor.role, path, ttl_seconds=60)
+    ticket = await create_download_ticket(
+        redis, actor.uuid, actor.role, path, ttl_seconds=60,
+        actor_id=actor.id, jti=actor.jti, iat=actor.iat,
+    )
     return UploadTicketResponse(ticket=ticket, download_url=f"/api/v2/uploads/{quote(path, safe='/')}?ticket={ticket}",
                                 expires_in=60)
