@@ -11,7 +11,7 @@ async def load_criteria_tree(conn, year, grade, *, include_inactive=False):
         await cur.execute(
             """SELECT a.area_id,a.name AS area_name,a.ratio_pct AS ratio,a.max_score AS area_max_score,
             i.item_id,i.name AS item_name,i.max_score AS item_max_score,i.target_grade,i.scoring_type,
-            i.requires_evidence,i.rule_config
+            i.requires_evidence,i.is_active,i.rule_config
             FROM academic_years y JOIN certification_areas a ON a.year_id=y.year_id
             LEFT JOIN evaluation_items i ON i.area_id=a.area_id AND (%s OR COALESCE(i.is_active,FALSE)=TRUE)
                 AND COALESCE(i.is_temporary,FALSE)=FALSE
@@ -43,6 +43,8 @@ async def load_criteria_tree(conn, year, grade, *, include_inactive=False):
             areas[area_id].items.append(CriteriaTreeItem(
                 item_id=row["item_id"], name=row["item_name"], max_score=row["item_max_score"],
                 target_grade=row["target_grade"], scoring_type=row["scoring_type"],
-                requires_evidence=bool(row["requires_evidence"]), rule_config=config,
+                requires_evidence=bool(row["requires_evidence"]),
+                is_active=bool(row.get("is_active", True)),
+                rule_config=config,
             ))
     return list(areas.values())

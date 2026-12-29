@@ -16,6 +16,7 @@ class CriteriaTreeItem(BaseModel):
     target_grade: int | None
     scoring_type: int
     requires_evidence: bool
+    is_active: bool = True
     rule_config: dict[str, Any] | None
     assigned_teachers: list[AssignedTeacherView] = Field(default_factory=list)
 
