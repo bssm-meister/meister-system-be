@@ -203,10 +203,12 @@ async def reassign(
 @router.get("/roster-template")
 async def download_roster_template(
     actor: Actor = Depends(require_admin),
+    conn: Any = Depends(get_db),
     redis: Any = Depends(get_redis),
 ) -> Response:
     await check_rate_limit(redis, f"rl:promotions:template:{actor.uuid}", limit=60, window_seconds=60)
-    data = await run_in_threadpool(build_roster_template_xlsx)
+    students = await promotions.template_students(conn)
+    data = await run_in_threadpool(build_roster_template_xlsx, students)
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

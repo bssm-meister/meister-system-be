@@ -26,7 +26,7 @@ from schemas.promotions import (
 from services.calculator import copy_criteria_from_year
 from services.partd_sessions import revoke_committed_sessions
 from services.promotion_db import transaction
-from services.promotion_roster import classify
+from services.promotion_roster import classify, freeze_promotion_source
 from services.promotion_snapshot import save_graduation
 from services.years import ensure_ready
 
@@ -60,7 +60,7 @@ async def prepare(conn, actor, body, ip):
     return Prepared(target_year=body.target_year, copied_items_count=counts["copied_items_count"])
 
 
-async def lock_years(cur, year):
+async def lock_years(cur, year, *, actor_uuid: str | None = None):
     await cur.execute(
         """SELECT year_id,year,status,copied_from_year_id FROM academic_years
         WHERE year IN (%s,%s) ORDER BY year FOR UPDATE""",
@@ -78,11 +78,13 @@ async def lock_years(cur, year):
         raise AppException(ErrorCode.CONFLICT, "진급 준비 상태를 확인하세요.")
     await cur.execute(
         """SELECT batch_id FROM promotion_batches WHERE source_year_id=%s AND target_year_id=%s
-        AND roster_hash IS NULL AND source_hash IS NULL LIMIT 1""",
+        LIMIT 1""",
         (source["year_id"], target["year_id"]),
     )
     if not await cur.fetchone():
-        raise AppException(ErrorCode.CONFLICT, "진급 준비 이력이 없습니다.")
+        if actor_uuid is None:
+            raise AppException(ErrorCode.CONFLICT, "진급 준비 이력이 없습니다.")
+        await freeze_promotion_source(cur, source["year_id"], target["year_id"], actor_uuid)
     return source["year_id"], target["year_id"]
 
 
@@ -115,7 +117,7 @@ def digest(token):
 async def upload(conn, actor, year, roster, ip):
     token = secrets.token_urlsafe(32)
     async with transaction(conn, actor, "PROMOTION_UPLOAD", year, ip, {"count": len(roster)}) as cur:
-        source, target = await lock_years(cur, year)
+        source, target = await lock_years(cur, year, actor_uuid=actor.uuid)
         people = await students(cur, source, target)
         keys = set(roster) | {k for k, v in people.items() if v["record_id"]}
         await cur.execute(
@@ -162,6 +164,32 @@ async def upload(conn, actor, year, roster, ip):
     return Uploaded(roster_token=token, parsed_students_count=len(roster))
 
 
+async def template_students(conn) -> list[dict]:
+    """반편성 엑셀 양식에 미리 채울 활성 학년도 1·2학년 재학생 명단을 조회합니다."""
+    async with conn.cursor(cursor=DictCursor) as cur:
+        await cur.execute(
+            "SELECT year_id FROM academic_years WHERE status='ACTIVE' ORDER BY year DESC LIMIT 1"
+        )
+        year_row = await cur.fetchone()
+        if not year_row:
+            return []
+        await cur.execute(
+            """SELECT s.student_uid, s.name, r.grade, r.`class` AS class_no, r.number, r.department
+            FROM student_academic_records r
+            JOIN students s ON s.student_id = r.student_id
+            LEFT JOIN users su ON su.uuid = s.uuid
+            WHERE r.year_id = %s
+              AND r.grade IN (1, 2)
+              AND COALESCE(s.is_deleted, FALSE) = FALSE
+              AND COALESCE(su.is_deleted, FALSE) = FALSE
+              AND s.enrollment_status IN ('ENROLLED', 'RETAINED', 'LEAVE_OF_ABSENCE')
+              AND r.record_status IN ('ACTIVE', 'RETAINED', 'TRANSFERRED_IN', 'LEAVE')
+            ORDER BY r.grade ASC, r.`class` ASC, r.number ASC, s.student_id ASC""",
+            (year_row["year_id"],),
+        )
+        return list(await cur.fetchall())
+
+
 async def source_roster(conn, target_year=None):
     async with conn.cursor(cursor=DictCursor) as cur:
         if target_year is None:
@@ -204,7 +232,7 @@ async def connected_upload(conn, actor, body, ip):
     async with transaction(
         conn, actor, "PROMOTION_CONNECTED_UPLOAD", body.target_year, ip, {"count": len(body.entries)}
     ) as cur:
-        source, target = await lock_years(cur, body.target_year)
+        source, target = await lock_years(cur, body.target_year, actor_uuid=actor.uuid)
         people = await students(cur, source, target)
         by_id = {p["student_id"]: p for p in people.values() if p.get("record_id") is not None}
         by_seat = {

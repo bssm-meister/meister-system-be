@@ -322,3 +322,47 @@ def test_promotion_routes_registered_once():
         scope = {"type": "http", "method": method, "path": path, "root_path": ""}
         matches = [route for route in app.routes if route.matches(scope)[0] is Match.FULL]
         assert len(matches) == 1, (method, template)
+
+
+def test_prefilled_roster_template_round_trip():
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from services.promotion_roster import build_roster_template_xlsx, parse_roster
+
+    raw = build_roster_template_xlsx(
+        [
+            {
+                "student_uid": "2026000001",
+                "name": "구범준",
+                "grade": 1,
+                "class_no": 1,
+                "number": 1,
+                "department": "공통과정",
+            }
+        ]
+    )
+    wb = load_workbook(BytesIO(raw))
+    ws = wb.active
+    assert [c.value for c in ws[1]] == [
+        "학생고유번호",
+        "이름",
+        "현재학년",
+        "현재반",
+        "현재번호",
+        "학년",
+        "반",
+        "번호",
+        "학과",
+    ]
+    assert ws.cell(2, 6).value == 2
+    ws.cell(2, 7, 1)
+    ws.cell(2, 8, 1)
+    ws.cell(2, 9, "소프트웨어개발과")
+    out = BytesIO()
+    wb.save(out)
+    parsed = parse_roster(out.getvalue())
+    assert parsed["2026000001"].grade == 2
+    assert parsed["2026000001"].class_no == 1
+    assert parsed["2026000001"].number == 1
