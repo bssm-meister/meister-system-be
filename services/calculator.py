@@ -19,6 +19,7 @@ from typing import Any
 from core.audit import record_audit_log
 from core.database import safe_close_connection
 from core.exceptions import AppException, ErrorCode
+from schemas.volunteer_statistics import GRADUATION_HOURS
 from services.promotion_roster import freeze_promotion_source
 
 try:
@@ -49,9 +50,9 @@ SCORING_TYPE_NAMES: dict[int, str] = {
 _RULE_TYPE_ALIASES: dict[str, str] = {
     "FIXED": "FIXED",
     "고정점수형": "FIXED",
-    "TIERED_DECAY": "TIERED_DECAY",
-    "TIERED_PASS": "TIERED_DECAY",
-    "등급환산형": "TIERED_DECAY",
+    "TIERED_DECAY": SCORING_TYPE_NAMES[SCORING_TYPE_TIERED_DECAY],
+    "TIERED_PASS": SCORING_TYPE_NAMES[SCORING_TYPE_TIERED_DECAY],
+    "등급환산형": SCORING_TYPE_NAMES[SCORING_TYPE_TIERED_DECAY],
     "LOOKUP_TABLE": "LOOKUP_TABLE",
     "SCORE_BRACKET": "LOOKUP_TABLE",
     "LEVEL_BASE": "LOOKUP_TABLE",
@@ -1283,7 +1284,7 @@ def calculate_cumulative_certification(
     thresholds_by_area: dict[Any, dict[str, Any]] | None = None,
     policy: dict[str, Any] | None = None,
     item_groups: dict[int, dict[str, Any]] | None = None,
-    required_volunteer_hours: Any = "85.0",
+    required_volunteer_hours: Any = GRADUATION_HOURS,
     strict_thresholds: bool = False,
     student_grade: int | None = None,
     attendance_records: Sequence[dict[str, Any]] | None = None,
@@ -1323,7 +1324,7 @@ def calculate_cumulative_certification(
         apply_operating_plan_personality_rules=apply_operating_plan_personality_rules,
     )
 
-    required_hours_d = to_decimal(required_volunteer_hours, "85.0")
+    required_hours_d = to_decimal(required_volunteer_hours, GRADUATION_HOURS)
     volunteer_ok = cumulative_hours >= required_hours_d
     # DATA-01: 총벌점(activeDemerits)이 아닌 순벌점(netDemeritsExact = max(0, 벌점 - 상점)) 기준으로 졸업 인증 판정 (반올림 전 정밀 값 사용)
     demerit_ok = to_decimal(cert_result.get("netDemeritsExact", cert_result.get("netDemerits")), "0") <= _ZERO

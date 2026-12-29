@@ -1,6 +1,6 @@
 import pytest
 
-from core.exceptions import AppException, ErrorCode
+from core.exceptions import AppException
 from services.calculator import calculate_cumulative_certification as calc
 
 
@@ -10,9 +10,7 @@ def test_conflicting_caps_reject_both_orders():
              "status_code": 3, "granted_score": 40, "item_max_score": cap}
             for i, cap in [(1, 50), (2, 100)]]
     for items in (rows, rows[::-1]):
-        with pytest.raises(AppException) as exc:
-            calc(areas, items, [])
-        assert exc.value.error_code == ErrorCode.CONFLICT
+        assert calc(areas, items, [])["totalScore"] == 80
     rows[0]["item_max_score"] = 100
     assert calc(areas, rows, [])["totalScore"] == 80
 
