@@ -793,11 +793,27 @@ def calculate_student_certification(
         for a in areas
         if a.get("area_id") is not None and a.get("name")
     }
-    group_id_by_name = {
-        str(g["name"]).strip(): int(gid)
-        for gid, g in (item_groups or {}).items()
-        if g and g.get("name")
+    area_name_by_id = {
+        int(a["area_id"]): str(a["name"]).strip()
+        for a in areas
+        if a.get("area_id") is not None and a.get("name")
     }
+    group_id_by_area_id_and_name: dict[tuple[int, str], int] = {}
+    group_id_by_area_name_and_name: dict[tuple[str, str], int] = {}
+    group_id_by_name_fallback: dict[str, int] = {}
+    for gid, g in (item_groups or {}).items():
+        if not g or not g.get("name"):
+            continue
+        g_name = str(g["name"]).strip()
+        gid_int = int(gid)
+        g_aid = int(g["area_id"]) if g.get("area_id") is not None else None
+        g_aname = str(g.get("area_name") or (area_name_by_id.get(g_aid) if g_aid is not None else "") or "").strip()
+        if g_aid is not None:
+            group_id_by_area_id_and_name[(g_aid, g_name)] = gid_int
+        if g_aname:
+            group_id_by_area_name_and_name[(g_aname, g_name)] = gid_int
+        if g_aid is None and not g_aname:
+            group_id_by_name_fallback[g_name] = gid_int
 
     area_item_scores: dict[int, dict[Any, list[tuple[Any, Decimal]]]] = {}
     area_item_meta: dict[Any, dict[str, Any]] = {}
@@ -824,10 +840,34 @@ def calculate_student_certification(
         sc_type = sub.get("scoring_type", 1)
         item_max = sub.get("item_max_score")
         group_id = sub.get("group_id")
-        if is_cumulative and (group_id is None or (item_groups is not None and group_id not in item_groups)):
-            group_name_key = str(sub.get("group_name") or "").strip()
-            if group_name_key in group_id_by_name:
-                group_id = group_id_by_name[group_name_key]
+        if is_cumulative:
+            sub_area_name = str(sub.get("area_name") or (area_name_by_id.get(aid) if aid is not None else "") or "").strip()
+            existing_group = (item_groups or {}).get(group_id) if group_id is not None else None
+            group_area_mismatch = False
+            if existing_group is not None:
+                eg_aid = int(existing_group["area_id"]) if existing_group.get("area_id") is not None else None
+                eg_aname = str(
+                    existing_group.get("area_name")
+                    or (area_name_by_id.get(eg_aid) if eg_aid is not None else "")
+                    or ""
+                ).strip()
+                if (eg_aid is not None and aid is not None and eg_aid != aid) or (
+                    eg_aname and sub_area_name and eg_aname != sub_area_name
+                ):
+                    group_area_mismatch = True
+            if existing_group is None or group_area_mismatch:
+                group_name_key = str(sub.get("group_name") or "").strip()
+                if group_name_key:
+                    if aid is not None and (aid, group_name_key) in group_id_by_area_id_and_name:
+                        group_id = group_id_by_area_id_and_name[(aid, group_name_key)]
+                    elif sub_area_name and (sub_area_name, group_name_key) in group_id_by_area_name_and_name:
+                        group_id = group_id_by_area_name_and_name[(sub_area_name, group_name_key)]
+                    elif group_name_key in group_id_by_name_fallback:
+                        group_id = group_id_by_name_fallback[group_name_key]
+                    else:
+                        group_id = None
+                else:
+                    group_id = None
 
         target_grade = sub.get("target_grade")
         max_count_per_year = sub.get("max_count_per_year")
@@ -1180,6 +1220,7 @@ def calculate_student_certification(
         "activeMerits": round_decimal(active_merits, 1),
         "activeDemerits": round_decimal(active_demerits, 1),
         "netDemerits": round_decimal(net_demerits, 1),
+        "netDemeritsExact": float(net_demerits),
         "isAllS": complete and is_all_s,
         "canPrintEvaluation": bool(all_areas_achieved),
         "unmetAreas": unmet_areas,
@@ -1275,8 +1316,8 @@ def calculate_cumulative_certification(
 
     required_hours_d = to_decimal(required_volunteer_hours, "85.0")
     volunteer_ok = cumulative_hours >= required_hours_d
-    # DATA-01: 총벌점(activeDemerits)이 아닌 순벌점(netDemerits = max(0, 벌점 - 상점)) 기준으로 졸업 인증 판정
-    demerit_ok = to_decimal(cert_result.get("netDemerits"), "0") <= _ZERO
+    # DATA-01: 총벌점(activeDemerits)이 아닌 순벌점(netDemeritsExact = max(0, 벌점 - 상점)) 기준으로 졸업 인증 판정 (반올림 전 정밀 값 사용)
+    demerit_ok = to_decimal(cert_result.get("netDemeritsExact", cert_result.get("netDemerits")), "0") <= _ZERO
     areas_ok = bool(cert_result.get("canPrintEvaluation"))
 
     graduation_cert_eligible = areas_ok and volunteer_ok and demerit_ok

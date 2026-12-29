@@ -51,7 +51,7 @@ async def load_cumulative_status(conn, student_id, records, *, include_yearly_su
         )
         submissions = await cur.fetchall()
         await cur.execute(
-            """SELECT g.group_id,g.name,g.max_score,g.aggregation_type,g.rule_config
+            """SELECT g.group_id,g.area_id,a.name AS area_name,g.name,g.max_score,g.aggregation_type,g.rule_config
             FROM evaluation_item_groups g JOIN certification_areas a ON a.area_id=g.area_id
             WHERE a.year_id=%s AND a.grade=0""", (reference["year_id"],),
         )
