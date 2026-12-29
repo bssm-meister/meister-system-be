@@ -7,13 +7,40 @@ from services.calculator import calculate_recommended_score
 from services.operations import operation
 from services.partd_dates import kst_today
 
+_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("외국어", "어학", "영어", "토익", "toeic", "오픽", "opic", "토스", "toeicspeaking", "jlpt", "일본어", "hsk", "중국어", "독일어", "공인인증", "말하기", "단어왕", "영어캠프", "영어읽기", "reading"),
+    ("자격증", "자격", "기능사", "산업기사", "정보처리", "topcit", "sqld", "리눅스", "네트워크", "자바", "오라클", "컴활", "컴퓨터활용", "워드프로세서", "az-900", "ccna", "lpic", "과정평가형"),
+    ("대회", "공모전", "해커톤", "올림피아드", "수상", "입상", "최우수", "우수", "장려", "금상", "은상", "동상", "대상", "발표대회"),
+    ("포트폴리오", "프로젝트", "깃허브", "github", "협업", "작품"),
+    ("독서", "독후감", "도서", "책", "독후활동", "독서로", "감상문", "인문"),
+    ("한국사", "한자", "인문분야자격증", "인문과목", "방과후", "토론", "문화행사", "전시회"),
+    ("스포츠", "체육", "마라톤", "조정", "스포츠클럽", "표창", "선행", "효행", "악기", "연주", "안전", "심폐소생술", "동영상", "멀티미디어", "자기소개서", "이력서"),
+)
 
-async def candidates(cur, year_id, grade):
+
+def _expand_tokens(text: str) -> set[str]:
+    low = text.lower()
+    tokens = set(re.findall(r"[a-z0-9가-힣]{2,}", low))
+    for group in _SYNONYM_GROUPS:
+        if any(kw in low for kw in group):
+            tokens.update(group)
+    return tokens
+
+
+async def candidates(cur, year_id, grade, *, for_student_submission: bool = False):
+    extra = (
+        " AND REPLACE(a.name, ' ', '') <> '직업기초능력'"
+        " AND i.scoring_type <> 4"
+        " AND NOT (a.name = '인성/직업의식' AND i.name LIKE '%%봉사%%')"
+        if for_student_submission
+        else ""
+    )
     await cur.execute(
-        """SELECT i.item_id,i.name item_name,i.max_score,a.area_id,a.name area_name
+        f"""SELECT i.item_id,i.name item_name,i.max_score,a.area_id,a.name area_name
         FROM evaluation_items i JOIN certification_areas a ON i.area_id=a.area_id
         WHERE a.year_id=%s AND i.is_active=TRUE AND i.is_temporary=FALSE AND i.name IS NOT NULL
         AND (%s IS NULL OR (a.grade IN (0,%s) AND COALESCE(i.target_grade,0) IN (0,%s)))
+        {extra}
         ORDER BY a.display_order,i.display_order,i.item_id""",
         (year_id, grade, grade, grade),
     )
@@ -21,26 +48,35 @@ async def candidates(cur, year_id, grade):
 
 
 def classify(rows, message):
-    terms = set(re.findall(r"[a-z0-9가-힣]{2,}", message.lower()))
+    msg_low = message.lower()
+    msg_tokens = _expand_tokens(message)
 
     def relevance(row):
-        name = row["item_name"].lower()
-        words = set(re.findall(r"[a-z0-9가-힣]{2,}", name))
-        matches = sum(word in message.lower() for word in words)
-        overlap = len(set(topics(message)) & set(topics(name + row["area_name"])))
-        return min(0.99, 0.8 * matches / max(1, len(words)) + 0.15 * overlap + 0.04 * len(words & terms))
+        name = str(row.get("item_name") or "")
+        area = str(row.get("area_name") or "")
+        name_low = name.lower()
+        name_words = set(re.findall(r"[a-z0-9가-힣]{2,}", name_low))
+        direct = sum(1 for w in name_words if w in msg_low)
+        row_tokens = _expand_tokens(f"{area} {name}")
+        overlap = len(msg_tokens & row_tokens)
+        exact_bonus = 0.25 if name_low and name_low in msg_low else 0.0
+        if direct == 0 and overlap == 0:
+            return 0.0
+        raw = 0.55 * (direct / max(1, len(name_words))) + 0.12 * overlap + exact_bonus
+        return min(0.99, raw)
 
     best = max(rows, key=relevance, default=None)
-    confidence = round(relevance(best), 2) if best else 0
-    if not confidence:
+    confidence = round(relevance(best), 2) if best else 0.0
+    if confidence < 0.12:
         best = {}
+        confidence = 0.0
     return {
         "recommended_area_id": best.get("area_id"),
         "recommended_area_name": best.get("area_name"),
         "recommended_item_id": best.get("item_id"),
         "recommended_item_name": best.get("item_name"),
         "confidence": confidence,
-        "reason": "활동 설명과 활성 평가 항목의 키워드를 대조했습니다."
+        "reason": "활동 설명과 활성 평가 항목의 키워드·동의어를 대조했습니다."
         if confidence
         else "일치하는 활성 항목이 없습니다. 활동명과 취득 내용을 보완하세요.",
     }

@@ -16,7 +16,7 @@ from schemas.ai_criteria import (
 from schemas.common import SrFormat
 from schemas.school import YearGrade
 from services import advice, ai_criteria_generator, anomalies, school_stats
-from services.advice_provider import advise, topics
+from services.advice_provider import advise, classify_with_llm, topics
 from services.operations import (
     get_current_operator,
     operation,
@@ -45,17 +45,12 @@ async def classify(
         grade = None
         if actor.role == "student":
             grade = await advice.eligible_student(cur, actor.student_id, year["year_id"])
-        rows = await advice.candidates(cur, year["year_id"], grade)
+        rows = await advice.candidates(
+            cur, year["year_id"], grade, for_student_submission=(actor.role == "student")
+        )
     text = body.detail + " " + body.description
-    data = advice.classify(rows, text)
-    await advise(
-        data,
-        "reason",
-        "증빙 분류 검토",
-        {"주제": topics(text), "일치도": data["confidence"]},
-        redis=redis,
-        uid=actor.uuid,
-    )
+    fallback = advice.classify(rows, text)
+    data = await classify_with_llm(rows, text, fallback, redis=redis, uid=actor.uuid)
     return SrFormat.ok(data=data, message="증빙 분류 결과입니다.")
 
 
