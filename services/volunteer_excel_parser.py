@@ -6,12 +6,11 @@ import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from xml.etree.ElementTree import ParseError
 from zipfile import ZipFile
 
 import openpyxl
 from defusedxml.common import DefusedXmlException
-from defusedxml.ElementTree import iterparse
+from defusedxml.ElementTree import ParseError, iterparse
 from pydantic import ValidationError
 
 from core.exceptions import AppException, ErrorCode
@@ -351,7 +350,9 @@ def parse_excel(path: Path):
                     raise AppException(ErrorCode.INVALID_FILE_TYPE)
                 if entry.filename.startswith("xl/worksheets/") and entry.filename.endswith(".xml"):
                     with archive.open(entry) as stream:
-                        for _, element in iterparse(stream, events=("end",)):
+                        for _, element in iterparse(
+                            stream, events=("end",), forbid_dtd=True, forbid_entities=True, forbid_external=True
+                        ):
                             if element.tag.rsplit("}", 1)[-1] in {"hyperlink", "f"}:
                                 raise AppException(ErrorCode.INVALID_FILE_TYPE, "수식/외부 링크는 허용하지 않습니다.")
                             element.clear()
@@ -362,17 +363,19 @@ def parse_excel(path: Path):
     try:
         if getattr(wb, "_external_links", []):
             raise AppException(ErrorCode.INVALID_FILE_TYPE)
-        for cells in wb.active.iter_rows():
-            if any(c.data_type == "f" or getattr(c, "hyperlink", None) for c in cells):
-                raise AppException(ErrorCode.INVALID_FILE_TYPE, "수식/외부 링크는 허용하지 않습니다.")
-    finally:
-        wb.close()
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
-    try:
-        rows = list(wb.active.iter_rows(values_only=True))
+        wb.active.reset_dimensions()
+        rows = list(_checked_values(wb.active))
     finally:
         wb.close()
     if _is_neis_volunteer_sheet(rows):
         return _parse_neis_volunteer_sheet(rows)
-    validate_xlsx_workbook_limits(path, max_sheets=1, max_rows=501, max_cols=9, max_total_cells=4509)
+    if len(rows) > 501 or any(len(row) > 9 for row in rows):
+        raise AppException(ErrorCode.VALIDATION_ERROR)
     return _parse_standard_volunteer_sheet(rows)
+
+
+def _checked_values(sheet):
+    for cells in sheet.iter_rows():
+        if any(c.data_type == "f" or getattr(c, "hyperlink", None) for c in cells):
+            raise AppException(ErrorCode.INVALID_FILE_TYPE, "수식/외부 링크는 허용하지 않습니다.")
+        yield tuple(c.value for c in cells)
