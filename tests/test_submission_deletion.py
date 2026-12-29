@@ -25,6 +25,11 @@ async def test_student_soft_delete_keeps_evidence_and_logs(monkeypatch,status):
     audit=AsyncMock()
     monkeypatch.setattr(service,"record_audit_log",audit)
     await service.delete_submission(conn,SimpleNamespace(uuid="u",role="student",student_id=1),5,2,None)
+    sql, params = next(call.args for call in cur.execute.await_args_list
+                       if "FROM submissions s JOIN students" in call.args[0])
+    assert "JOIN users u ON u.uuid=st.uuid" in sql and "u.is_deleted=FALSE" in sql
+    assert "st.retention_until >= %s" in sql and "FOR UPDATE" in sql
+    assert sql.count("%s") == len(params)
     assert any("is_deleted=TRUE,version=version+1" in call.args[0] for call in cur.execute.await_args_list)
     assert not any("DELETE FROM" in call.args[0] for call in cur.execute.await_args_list)
     assert audit.await_args.kwargs["details"]["version"]==3
