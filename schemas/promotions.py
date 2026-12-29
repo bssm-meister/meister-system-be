@@ -8,6 +8,13 @@ from schemas.years import Year
 Grade = Annotated[int, Field(strict=True, ge=1, le=3)]
 Seat = Annotated[int, Field(strict=True, ge=1, le=127)]
 RosterToken = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
+DelegatedPermission = Literal["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE", "DEMERIT_ALERT_RECEIVER"]
+ALL_DELEGATED_PERMISSIONS: tuple[DelegatedPermission, ...] = (
+    "EXCEL_UPLOAD",
+    "BATCH_CONFIRM",
+    "COMMITTEE_DELIBERATE",
+    "DEMERIT_ALERT_RECEIVER",
+)
 
 
 class Prepare(StrictBaseModel):
@@ -37,9 +44,7 @@ class Assignment(StrictBaseModel):
     grade: Grade | None = None
     class_num: Seat | None = None
     position: Literal["정담임", "부담임", "일반교사"]
-    delegated_permissions: list[
-        Literal["EXCEL_UPLOAD", "BATCH_CONFIRM", "COMMITTEE_DELIBERATE", "DEMERIT_ALERT_RECEIVER"]
-    ] = Field(default_factory=list, max_length=4)
+    delegated_permissions: list[DelegatedPermission] | None = Field(default=None, max_length=4)
 
     @model_validator(mode="after")
     def valid_scope(self):
@@ -48,8 +53,8 @@ class Assignment(StrictBaseModel):
                 raise ValueError("일반교사에게 담당 학급을 지정할 수 없습니다.")
         elif not self.grade or not self.class_num:
             raise ValueError("담임 배정에는 학년과 반이 필요합니다.")
-        if len(set(self.delegated_permissions)) != len(self.delegated_permissions):
-            raise ValueError("중복된 위임 권한입니다.")
+        if self.delegated_permissions is not None:
+            raise ValueError("담임·부담임 권한은 직책에 따라 자동 적용되므로 별도로 설정할 수 없습니다.")
         return self
 
 
@@ -125,3 +130,65 @@ class Confirmed(StrictBaseModel):
     graduated_count: int
     academic_records_created: int
     executed_at: str
+
+
+class SourceRosterStudent(StrictBaseModel):
+    student_id: int
+    student_uid: str
+    name: str
+    current_grade: int | None
+    current_class: int | None
+    current_number: int | None
+    department: str | None = None
+    enrollment_status: str
+
+
+class SourceRosterResponse(StrictBaseModel):
+    source_year: int
+    target_year: int
+    students: list[SourceRosterStudent]
+
+
+class ConnectedAssignmentRow(StrictBaseModel):
+    student_id: PositiveInt | None = None
+    current_grade: Grade | None = None
+    current_class: Seat | None = None
+    current_number: Seat | None = None
+    next_grade: Grade | None = None
+    next_class: Seat | None = None
+    next_number: Seat | None = None
+    department: str | None = Field(default=None, max_length=60)
+    action: Literal["PROMOTE", "RETAIN", "GRADUATE", "LEAVE", "TRANSFER_OUT", "DROP_OUT"] | None = None
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        has_current_seat = (
+            self.current_grade is not None
+            and self.current_class is not None
+            and self.current_number is not None
+        )
+        any_current_seat = (
+            self.current_grade is not None
+            or self.current_class is not None
+            or self.current_number is not None
+        )
+        if any_current_seat and not has_current_seat:
+            raise ValueError("현재 학년도 학년, 반, 번호를 모두 입력해야 합니다.")
+        if self.student_id is None and not has_current_seat:
+            raise ValueError("student_id 또는 현재 학년도 학년·반·번호가 필요합니다.")
+
+        next_tuple = (self.next_grade, self.next_class, self.next_number)
+        has_all_next = all(v is not None for v in next_tuple)
+        has_any_next = any(v is not None for v in next_tuple)
+        if has_any_next and not has_all_next:
+            raise ValueError("다음 학년도 진급 학년, 반, 번호를 모두 입력해야 합니다.")
+        if self.action in {"PROMOTE", "RETAIN"} and not has_all_next:
+            raise ValueError("진급·유급 대상 학생은 다음 학년도 학년, 반, 번호를 모두 입력해야 합니다.")
+        if self.action in {"GRADUATE", "LEAVE", "TRANSFER_OUT", "DROP_OUT"} and has_any_next:
+            raise ValueError("졸업·휴학·전출·자퇴 학생에게는 다음 학년도 반편성을 지정할 수 없습니다.")
+        return self
+
+
+class ConnectedAssignmentsRequest(StrictBaseModel):
+    target_year: Year
+    entries: list[ConnectedAssignmentRow] = Field(min_length=1, max_length=5000)

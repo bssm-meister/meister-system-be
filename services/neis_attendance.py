@@ -244,14 +244,29 @@ async def confirm_attendance(
     granted_count = 0
     grant_errors: list[AttendanceGrantError] = []
     if body.score_mode == "PERFECT_OR_DEDUCT" and body.item_id is not None and body.perfect_score is not None:
+        early_penalty = (
+            body.unexcused_early_leave_penalty
+            if body.unexcused_early_leave_penalty is not None
+            else body.unexcused_late_penalty
+        )
+        result_penalty = (
+            body.unexcused_result_penalty
+            if body.unexcused_result_penalty is not None
+            else body.unexcused_late_penalty
+        )
         for item in items:
-            computed = body.perfect_score - (
-                Decimal(item["absence_unexcused"]) * body.unexcused_absence_penalty
-            ) - (Decimal(item["tardy_unexcused"]) * body.unexcused_late_penalty)
+            computed = (
+                body.perfect_score
+                - (Decimal(item["absence_unexcused"]) * body.unexcused_absence_penalty)
+                - (Decimal(item["tardy_unexcused"]) * body.unexcused_late_penalty)
+                - (Decimal(item.get("early_leave_unexcused", 0)) * early_penalty)
+                - (Decimal(item.get("result_unexcused", 0)) * result_penalty)
+            )
             score = max(_ZERO, computed).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             content = (
                 f"{payload['year']}학년도 {semester}학기 출결 "
-                f"(미인정결석 {item['absence_unexcused']}, 미인정지각 {item['tardy_unexcused']})"
+                f"(미인정결석 {item['absence_unexcused']}, 미인정지각 {item['tardy_unexcused']}, "
+                f"미인정조퇴 {item.get('early_leave_unexcused', 0)}, 미인정결과 {item.get('result_unexcused', 0)})"
             )
             try:
                 await grant_direct(

@@ -101,12 +101,12 @@ class TeacherRoleUpdate(StrictBaseModel):
     position: TeacherPosition
     grade: Annotated[int, Field(ge=1, le=3)] | None = None
     class_no: Annotated[int, Field(ge=1, le=127)] | None = None
-    delegated_permissions: list[DelegatedPermission] = Field(default_factory=list)
+    delegated_permissions: list[DelegatedPermission] | None = None
 
     @model_validator(mode="after")
     def validate_assignment(self) -> "TeacherRoleUpdate":
-        if len(self.delegated_permissions) != len(set(self.delegated_permissions)):
-            raise ValueError("중복된 위임 권한이 포함되어 있습니다.")
+        if self.delegated_permissions is not None:
+            raise ValueError("담임·부담임 권한은 직책에 따라 자동 적용되므로 별도로 설정할 수 없습니다.")
         if self.position == "일반교사":
             if self.grade is not None or self.class_no is not None:
                 raise ValueError("일반교사는 학년과 반을 지정할 수 없습니다.")

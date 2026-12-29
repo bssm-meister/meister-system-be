@@ -7,6 +7,7 @@ from core.exceptions import AppException, ErrorCode
 from core.optimistic_lock import assert_optimistic_lock
 from core.security import get_client_ip
 from schemas.submission_approval import StudentApprovalTotals, SubmissionApprovalView
+from services.calculator import extract_fixed_item_score, to_decimal
 from services.student_annual_status import load_annual_status
 
 
@@ -30,6 +31,7 @@ async def approve_submission(conn, actor, submission_id, body, request):
             await cur.execute(
                 """SELECT s.student_id,s.status_code,s.granted_score,s.version,s.activity_date,s.data_source,s.approval_stage,
                 COALESCE(s.activity_grade,r.grade) AS activity_grade, a.area_id,
+                i.scoring_type, i.rule_config,
                 COALESCE(i.max_score,a.max_score) AS max_score
                 FROM submissions s JOIN students st ON st.student_id=s.student_id
                 JOIN evaluation_items i ON i.item_id=s.item_id JOIN certification_areas a ON a.area_id=i.area_id
@@ -43,6 +45,9 @@ async def approve_submission(conn, actor, submission_id, body, request):
                 raise AppException(ErrorCode.SUBMISSION_NOT_FOUND)
             await authorize_submission_access(actor, submission_id, conn, action="approve", request=request)
             if body.score > row["max_score"]:
+                raise AppException(ErrorCode.INVALID_SCORE)
+            fixed_score = extract_fixed_item_score(row)
+            if fixed_score is not None and to_decimal(body.score) != fixed_score:
                 raise AppException(ErrorCode.INVALID_SCORE)
             if row["version"] != body.version:
                 await assert_optimistic_lock(conn, "submissions", "submission_id", submission_id, body.version, 0)

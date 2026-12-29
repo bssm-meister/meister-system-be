@@ -1,11 +1,10 @@
 """통합 감사 Part C 재현: 풀 획득 전 JWT, 요청 내 Actor, 연도별 인가, 정리 실패."""
 
 import pytest
-from test_volunteer_plans import form as plan_form
-from test_volunteer_plans import headers
+from test_volunteer_plans import headers, seed_plan
 from test_volunteer_records import client as record_client
 from test_volunteer_records import plan_conn as record_conn
-from test_volunteer_records import submit
+from test_volunteer_records import seed_record
 
 client = record_client
 plan_conn = record_conn
@@ -13,13 +12,9 @@ pytestmark = pytest.mark.security
 
 
 async def test_old_grace_homeroom_read_and_review_with_new_active_year(client, db_state):
-    pid = (await client.post("/api/v2/volunteer/plans", headers=headers(db_state), data=plan_form())).json()["data"][
-        "plan_id"
-    ]
-    rid = (await submit(client, db_state)).json()["data"]["volunteer_id"]
-    foreign_pid = (
-        await client.post("/api/v2/volunteer/plans", headers=headers(db_state, "student22"), data=plan_form())
-    ).json()["data"]["plan_id"]
+    pid = seed_plan(db_state, student_id=101)
+    rid = seed_record(db_state, student_id=101)
+    foreign_pid = seed_plan(db_state, student_id=102)
     db_state.academic_years[0].update(status="GRACE_PERIOD", is_activated=False)
     db_state.student_academic_records[0]["record_status"] = "PROMOTED"
     db_state.academic_years.append({"year_id": 3, "year": 2027, "status": "ACTIVE", "is_activated": True})

@@ -2,7 +2,7 @@ from contextlib import aclosing
 from typing import Annotated, Any
 
 from asyncmy.errors import MySQLError
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import TypeAdapter, ValidationError
 from python_multipart.exceptions import FormParserError
@@ -19,6 +19,7 @@ from core.security import check_rate_limit, get_client_ip
 from schemas.common import SrFormat
 from schemas.promotions import (
     Confirmed,
+    ConnectedAssignmentsRequest,
     Prepare,
     Prepared,
     Preview,
@@ -28,6 +29,7 @@ from schemas.promotions import (
     Reviewed,
     RosterRequest,
     RosterRow,
+    SourceRosterResponse,
     Uploaded,
 )
 from schemas.years import Year
@@ -126,6 +128,34 @@ async def upload(
     target_year, roster = parsed
     return await execute(
         promotions.upload(conn, actor, target_year, roster, get_client_ip(request)), "반편성 명단을 적재했습니다."
+    )
+
+
+@router.get("/source-roster")
+async def get_source_roster(
+    target_year: Year | None = Query(default=None),
+    actor: Actor = Depends(require_admin),
+    conn: Any = Depends(get_db),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[SourceRosterResponse]:
+    await check_rate_limit(redis, f"rl:promotions:source_roster:{actor.uuid}", limit=120, window_seconds=60)
+    return await execute(
+        promotions.source_roster(conn, target_year), "이전 학년도 학생 명단을 조회했습니다."
+    )
+
+
+@router.post("/assignments/connected")
+async def connected_assignments(
+    request: Request,
+    body: ConnectedAssignmentsRequest,
+    actor: Actor = Depends(require_admin),
+    conn: Any = Depends(get_db),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[Uploaded]:
+    await check_rate_limit(redis, f"rl:promotions:connected:{actor.uuid}", limit=60, window_seconds=60)
+    return await execute(
+        promotions.connected_upload(conn, actor, body, get_client_ip(request)),
+        "연결된 진급 반편성 명단을 적재했습니다.",
     )
 
 

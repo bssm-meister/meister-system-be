@@ -1,5 +1,6 @@
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, field_serializer, field_validator
 
@@ -31,6 +32,9 @@ class SubmissionDetailView(BaseModel):
     student_id: int
     item_id: int
     item_name: str | None
+    scoring_type: int | None = None
+    rule_config: dict[str, Any] | None = None
+    achieved_value: str | None = None
     detail: str | None
     description: str | None
     activity_date: date | None

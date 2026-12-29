@@ -8,8 +8,20 @@ from asyncmy.cursors import DictCursor
 from core.authorization import authorize_student_access
 from core.exceptions import AppException, ErrorCode
 from schemas.common import KST
-from schemas.volunteer_statistics import SemesterHours, SummaryPage, SummaryRow, VolunteerStats
-from services.calculator import calculate_cumulative_certification
+from schemas.volunteer_statistics import (
+    SemesterHours,
+    SummaryPage,
+    SummaryRow,
+    VolunteerSimulateRequest,
+    VolunteerSimulateResult,
+    VolunteerStats,
+)
+from services.calculator import (
+    calculate_cumulative_certification,
+    calculate_volunteer_certification_score,
+    round_decimal,
+    to_decimal,
+)
 from services.partc_scope import academic_year, audit_scope_denials, class_scope
 from services.volunteer_audit import audit_plan
 from services.volunteer_criteria import read_limits
@@ -175,4 +187,57 @@ async def summary(
                 )
                 for r in rows
             ],
+        )
+
+
+@audit_scope_denials
+async def simulate_volunteer(
+    conn, actor, payload: VolunteerSimulateRequest, *, year=None, request=None
+) -> VolunteerSimulateResult:
+    if actor.role != "student" or actor.student_id is None:
+        raise AppException(ErrorCode.FORBIDDEN)
+    sid = int(actor.student_id)
+    async with plan_transaction(conn):
+        ay = await academic_year(conn, year)
+        await authorize_student_access(
+            actor.model_copy(update={"year_id": None}), sid, conn, year_id=ay["year_id"], request=request
+        )
+        async with conn.cursor(cursor=DictCursor) as cur:
+            await cur.execute(
+                """SELECT s.student_id FROM students s JOIN users u ON u.uuid=s.uuid
+                WHERE s.student_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
+                  AND (s.retention_until IS NULL OR s.retention_until>=DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR)) AND u.is_deleted=FALSE""",
+                (sid,),
+            )
+            if await cur.fetchone() is None:
+                raise AppException(ErrorCode.NOT_FOUND)
+            await cur.execute(
+                """SELECT COALESCE(SUM(vr.approved_hours),0) AS hours
+                FROM volunteer_records vr
+                WHERE vr.student_id=%s AND vr.status='APPROVED' AND vr.is_deleted=FALSE
+                  AND vr.is_disciplinary=FALSE AND vr.is_counted_as_volunteer=TRUE""",
+                (sid,),
+            )
+            row = await cur.fetchone()
+        base_hours = max(Decimal(0), to_decimal((row or {}).get("hours"), "0"))
+        add_hours = max(Decimal(0), to_decimal(payload.additional_hours, "0"))
+        projected_hours = base_hours + add_hours
+        cap = Decimal(80)
+        current_recognized = min(base_hours, cap)
+        projected_recognized = min(projected_hours, cap)
+        current_score = calculate_volunteer_certification_score(base_hours)
+        projected_score = calculate_volunteer_certification_score(projected_hours)
+        score_delta = projected_score - current_score
+        return VolunteerSimulateResult(
+            current_hours=round_decimal(base_hours, 2),
+            additional_hours=round_decimal(add_hours, 2),
+            projected_hours=round_decimal(projected_hours, 2),
+            recognized_hours_cap=80.0,
+            current_recognized_hours=round_decimal(current_recognized, 2),
+            projected_recognized_hours=round_decimal(projected_recognized, 2),
+            current_score=round_decimal(current_score, 2),
+            projected_score=round_decimal(projected_score, 2),
+            score_delta=round_decimal(score_delta, 2),
+            max_cert_score=24.0,
+            is_saved=False,
         )

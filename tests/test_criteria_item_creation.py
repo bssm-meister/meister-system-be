@@ -93,3 +93,64 @@ def test_create_accepts_existing_composite_types(kind):
     body = CriteriaItemCreate(name="평가", target_grade=2, max_score=50, scoring_type=1,
                               rule_config={"type": kind, "max_score": 45})
     assert body.rule_config["type"] == kind
+
+
+@pytest.mark.parametrize("bad_type", [2, 5, 6, 7, 8])
+async def test_create_rejects_disallowed_scoring_types(monkeypatch, bad_type):
+    conn, cur = db()
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+    body = CriteriaItemCreate(
+        name="자격증",
+        target_grade=2,
+        max_score=30,
+        scoring_type=bad_type,
+        rule_config={"type": SCORING_TYPE_NAMES[bad_type]},
+    )
+    with pytest.raises(AppException) as exc:
+        await service.create_criteria_item(conn, SimpleNamespace(), 2, body, "127.0.0.1")
+    assert exc.value.error_code.value == "VALIDATION_ERROR"
+    assert not any("INSERT INTO evaluation_items" in call.args[0] for call in cur.execute.await_args_list)
+    conn.rollback.assert_awaited_once()
+    conn.commit.assert_not_awaited()
+
+
+async def test_create_hourly_restricted_to_volunteer_items(monkeypatch):
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+
+    conn1, _ = db()
+    non_vol = CriteriaItemCreate(
+        name="교내 경진대회",
+        target_grade=2,
+        max_score=30,
+        scoring_type=4,
+        rule_config={"type": "HOURLY_ACCUMULATED", "unit_score": 1},
+    )
+    with pytest.raises(AppException) as exc:
+        await service.create_criteria_item(conn1, SimpleNamespace(), 2, non_vol, "127.0.0.1")
+    assert exc.value.error_code.value == "VALIDATION_ERROR"
+    conn1.rollback.assert_awaited_once()
+
+    conn2, _ = db()
+    vol = CriteriaItemCreate(
+        name="교내외 봉사시간",
+        target_grade=0,
+        max_score=24,
+        scoring_type=4,
+        rule_config={"type": "HOURLY_ACCUMULATED", "unit_score": 0.3, "max_score": 24},
+    )
+    created = await service.create_criteria_item(conn2, SimpleNamespace(), 2, vol, "127.0.0.1")
+    assert created.item_id == 8
+    conn2.commit.assert_awaited_once()
+
+
+async def test_create_allows_fixed_and_lookup_table(monkeypatch):
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+    for sc_type, cfg in [
+        (1, {"type": "FIXED", "score": 10}),
+        (3, {"type": "LOOKUP_TABLE", "table": [{"label": "최우수상(1위)", "score": 20}]}),
+    ]:
+        conn, _ = db()
+        body = CriteriaItemCreate(name="수상 실적", target_grade=0, max_score=20, scoring_type=sc_type, rule_config=cfg)
+        created = await service.create_criteria_item(conn, SimpleNamespace(), 2, body, "127.0.0.1")
+        assert created.item_id == 8
+        conn.commit.assert_awaited_once()

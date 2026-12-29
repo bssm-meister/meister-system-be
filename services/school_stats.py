@@ -10,7 +10,7 @@ from services.student_annual_status import annual_status
 from services.thresholds import load_thresholds
 
 
-async def activity_batch(cur, year_id, students):
+async def activity_batch(cur, year_id, students, *, include_attendance=False):
     """Restrict each aggregate to the IDs already selected by the authorized class query."""
     args = (json.dumps([s["student_id"] for s in students]), year_id)
     await cur.execute(
@@ -28,8 +28,10 @@ async def activity_batch(cur, year_id, students):
     for row in await cur.fetchall():
         submissions[row["student_id"]].append(row)
     await cur.execute(
-        """SELECT m.student_id,m.type,m.points,m.related_area
-        FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$')) ids JOIN merits m ON ids.sid=m.student_id
+        """SELECT m.student_id,m.type,m.points,m.related_area,m.year_id,COALESCE(m.grade,r.grade) AS grade
+        FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$')) ids
+        JOIN merits m ON ids.sid=m.student_id
+        LEFT JOIN student_academic_records r ON r.student_id=m.student_id AND r.year_id=m.year_id
         WHERE m.year_id=%s AND m.is_reflected=TRUE AND COALESCE(m.is_deleted,0)=0""",
         args,
     )
@@ -44,7 +46,18 @@ async def activity_batch(cur, year_id, students):
         args,
     )
     hours = {row["student_id"]: row["hours"] for row in await cur.fetchall()}
-    return submissions, merits, hours
+    attendance = defaultdict(list)
+    if include_attendance:
+        await cur.execute(
+            """SELECT a.student_id,a.absence_unexcused,a.tardy_unexcused,a.early_leave_unexcused,a.result_unexcused
+            FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$')) ids
+            JOIN student_attendance a ON a.student_id=ids.sid
+            WHERE a.year_id=%s""",
+            args,
+        )
+        for row in await cur.fetchall():
+            attendance[row["student_id"]].append(row)
+    return submissions, merits, hours, attendance
 
 
 async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
@@ -84,9 +97,16 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
     )
     policy = await cur.fetchone()
     thresholds = {g: await load_thresholds(conn, year["year"], g) for g in sorted({s["grade"] for s in students})}
+    has_personality_area = any(
+        str(a.get("name") or "").strip() == "인성/직업의식"
+        for g_areas in areas.values()
+        for a in g_areas
+    )
     for offset in range(0, len(students), 100):
         chunk = students[offset : offset + 100]
-        submissions, merits, hours = await activity_batch(cur, year_id, chunk)
+        submissions, merits, hours, attendance = await activity_batch(
+            cur, year_id, chunk, include_attendance=has_personality_area
+        )
         for index, student in enumerate(chunk, offset):
             if progress and index % 10 == 0:
                 await progress(index, len(students))
@@ -102,6 +122,7 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
                     groups,
                     hours.get(sid, 0),
                     thresholds[g],
+                    attendance_records=attendance.get(sid),
                 )
             )
     return students
