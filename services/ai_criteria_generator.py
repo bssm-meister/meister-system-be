@@ -281,7 +281,7 @@ async def generate_from_pdf(
         progress_cb,
         "CALLING_AI",
         60,
-        f"AI({model})가 운영계획서를 분석해 세부 항목을 생성하고 있습니다...",
+        "AI가 운영계획서를 분석해 세부 항목을 생성하고 있습니다...",
     )
     try:
         content = await _call_openai_criteria(
@@ -306,7 +306,7 @@ async def generate_from_pdf(
         elif status_code == 429:
             msg = "AI 요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요."
         elif status_code in (400, 404):
-            msg = f"AI 모델({model}) 호출이 거부되었습니다. 모델 설정을 확인하세요."
+            msg = "AI 모델 호출이 거부되었습니다. 모델 설정을 확인하세요."
         else:
             msg = "AI 세부 기준 생성 호출에 실패했습니다."
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, msg) from exc
@@ -467,6 +467,24 @@ async def consume_ws_ticket(redis: Any, ticket: str) -> str | None:
     return str(uid)
 
 
+async def _notify_user_pdf_job(
+    recipient_uuid: str,
+    title: str,
+    message: str,
+    job_id: str,
+) -> None:
+    try:
+        async with plan_database() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """INSERT INTO notifications (recipient_uuid, category, title, message, target_type, target_id)
+                VALUES (%s, 'AI_CRITERIA', %s, %s, 'ai_pdf_job', %s)""",
+                (recipient_uuid, title, message, job_id),
+            )
+            await conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to record PDF job notification %s: %s", job_id, type(exc).__name__)
+
+
 async def _run_pdf_job(
     redis: Any,
     job_id: str,
@@ -513,6 +531,12 @@ async def _run_pdf_job(
                 "result": draft.model_dump(mode="json"),
             },
         )
+        await _notify_user_pdf_job(
+            actor.uuid,
+            "AI 세부 기준 초안 생성 완료",
+            f"{draft.year}학년도 운영계획 PDF 분석이 완료되어 초안 {len(draft.items)}건을 생성했습니다.",
+            job_id,
+        )
     except AppException as exc:
         await _write_pdf_job(
             redis,
@@ -525,6 +549,12 @@ async def _run_pdf_job(
                 "message": exc.message,
                 "error": exc.message,
             },
+        )
+        await _notify_user_pdf_job(
+            actor.uuid,
+            "AI 세부 기준 초안 생성 실패",
+            exc.message,
+            job_id,
         )
     except Exception as exc:
         logger.exception("Unexpected failure in AI criteria PDF job %s: %s", job_id, type(exc).__name__)
@@ -539,6 +569,12 @@ async def _run_pdf_job(
                 "message": "AI 세부 기준 생성 호출에 실패했습니다.",
                 "error": "AI 세부 기준 생성 호출에 실패했습니다.",
             },
+        )
+        await _notify_user_pdf_job(
+            actor.uuid,
+            "AI 세부 기준 초안 생성 실패",
+            "AI 세부 기준 생성 호출에 실패했습니다.",
+            job_id,
         )
 
 
