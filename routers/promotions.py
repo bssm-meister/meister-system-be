@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
+from starlette.responses import Response
 
 from core.authorization import Actor, _require_access_credentials, get_current_user, require_admin
 from core.database import get_db, get_redis
@@ -31,7 +32,7 @@ from schemas.promotions import (
 )
 from schemas.years import Year
 from services import promotions
-from services.promotion_roster import parse_roster
+from services.promotion_roster import build_roster_template_xlsx, parse_roster
 
 router = APIRouter(prefix="/admin/promotions", tags=["Part D - Admin Ops & AI"])
 
@@ -166,6 +167,23 @@ async def reassign(
     await check_rate_limit(redis, f"rl:promotions:reassign:{actor.uuid}", limit=120, window_seconds=60)
     return await execute(
         promotions.reassign(conn, actor, body, get_client_ip(request)), "확정 시 반영할 교사 배정을 저장했습니다."
+    )
+
+
+@router.get("/roster-template")
+async def download_roster_template(
+    actor: Actor = Depends(require_admin),
+    redis: Any = Depends(get_redis),
+) -> Response:
+    await check_rate_limit(redis, f"rl:promotions:template:{actor.uuid}", limit=60, window_seconds=60)
+    data = await run_in_threadpool(build_roster_template_xlsx)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="promotion_roster_template.xlsx"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
