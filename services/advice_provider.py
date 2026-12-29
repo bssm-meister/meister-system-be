@@ -123,3 +123,69 @@ async def advise(data, key, task, metrics, *, redis, uid):
         data[key] += "\n\n" + suggestion
         data.update(analysis_source=source, fallback_used=False)
     return data
+
+
+async def classify_with_llm(rows, message, fallback_data, *, redis, uid):
+    """활성 후보 항목 중 학생 활동에 가장 적합한 1개 item_id를 OpenAI로 판별합니다."""
+    cfg = get_settings()
+    if cfg.AI_PROVIDER != "openai" or not (cfg.OPENAI_API_KEY or "").strip() or not rows:
+        return {**fallback_data, "analysis_source": "RULE_FALLBACK", "fallback_used": True}
+    model = (getattr(cfg, "OPENAI_MODEL", "") or "").strip() or (cfg.AI_MODEL or "").strip() or DEFAULT_OPENAI_MODEL
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", model):
+        return {**fallback_data, "analysis_source": "RULE_FALLBACK", "fallback_used": True}
+    if not await reserve_call(redis, "openai", uid):
+        return {**fallback_data, "analysis_source": "RULE_FALLBACK", "fallback_used": True}
+
+    catalog = [
+        {"item_id": int(r["item_id"]), "area": r["area_name"], "item": r["item_name"]}
+        for r in rows[:80]
+    ]
+    prompt = (
+        "학교 마이스터 역량인증제 증빙 분류기입니다. 학생 활동 설명에 가장 알맞은 후보 항목 1개를 골라 "
+        'JSON으로만 응답하세요: {"item_id": number|null, "confidence": 0.0~0.99, "reason": "한 줄 한국어 사유"}.\n'
+        f"후보: {json.dumps(catalog, ensure_ascii=False)}\n"
+        f"학생 입력: {message[:500]}"
+    )
+    host = "api.openai.com"
+    url = f"https://{host}/v1/chat/completions"
+    timeout = max(0.1, min(20.0, cfg.AI_TIMEOUT_SECONDS))
+    try:
+        async with asyncio.timeout(timeout):
+            response = await safe_http_request(
+                "POST",
+                url,
+                headers={"Authorization": f"Bearer {cfg.OPENAI_API_KEY}"},
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "max_completion_tokens": 256,
+                },
+                allowed_hosts=[host],
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            raw = response.json()["choices"][0]["message"]["content"]
+            parsed = json.loads(raw)
+            picked_id = parsed.get("item_id")
+            matched = next((r for r in rows if int(r["item_id"]) == int(picked_id)), None) if picked_id is not None else None
+            if not matched:
+                return {**fallback_data, "analysis_source": "RULE_FALLBACK", "fallback_used": True}
+            conf = max(0.1, min(0.99, round(float(parsed.get("confidence", 0.85)), 2)))
+            reason = str(parsed.get("reason") or "AI가 활동 내용과 평가 항목을 매칭했습니다.").strip()[:300]
+            if UNSAFE_MARKDOWN_RE.search(reason):
+                reason = "AI가 활동 내용과 평가 항목을 매칭했습니다."
+            return {
+                "recommended_area_id": matched["area_id"],
+                "recommended_area_name": matched["area_name"],
+                "recommended_item_id": matched["item_id"],
+                "recommended_item_name": matched["item_name"],
+                "confidence": conf,
+                "reason": reason,
+                "analysis_source": "LLM_OPENAI",
+                "fallback_used": False,
+            }
+    except (TimeoutError, httpx.HTTPError, AppException, ValueError, TypeError, KeyError, IndexError, OSError):
+        if await increment_counter_with_ttl(redis, "ai:failures:openai", 60) >= FAILURES_PER_MINUTE:
+            await redis.setex("ai:open:openai", COOLDOWN_SECONDS, "1")
+        return {**fallback_data, "analysis_source": "RULE_FALLBACK", "fallback_used": True}

@@ -95,6 +95,11 @@ async def create_submission(
                         ErrorCode.FORBIDDEN,
                         "봉사활동은 1365 및 NEIS 연계로 반영되므로 학생 직접 신청이 비활성화되었습니다.",
                     )
+                if str(item.get("area_name") or "").replace(" ", "") == "직업기초능력":
+                    raise AppException(
+                        ErrorCode.FORBIDDEN,
+                        "직업기초능력 영역은 학교·교육청 평가로 반영되므로 학생 직접 제출 대상이 아닙니다.",
+                    )
                 if item["target_grade"] not in (0, record["grade"]) or item["area_grade"] not in (0, record["grade"]):
                     raise AppException(ErrorCode.VALIDATION_ERROR)
                 if item["requires_evidence"] and not (saved or link_url):
