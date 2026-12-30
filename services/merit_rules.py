@@ -92,7 +92,10 @@ async def mutate_rule(conn, actor, *, payload=None, rule_id=None, delete=False, 
                     )
                     rule_id = int(cur.lastrowid)
                 elif delete:
-                    await cur.execute("SELECT 1 FROM merits WHERE rule_id=%s LIMIT 1", (rule_id,))
+                    await cur.execute(
+                        "SELECT 1 FROM merits WHERE rule_id=%s AND COALESCE(is_deleted,FALSE)=FALSE LIMIT 1",
+                        (rule_id,),
+                    )
                     used_in_merits = await cur.fetchone()
                     if not used_in_merits:
                         await cur.execute(
