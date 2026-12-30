@@ -93,23 +93,10 @@ async def mutate_rule(conn, actor, *, payload=None, rule_id=None, delete=False, 
                     rule_id = int(cur.lastrowid)
                 elif delete:
                     await cur.execute(
-                        "SELECT 1 FROM merits WHERE rule_id=%s AND COALESCE(is_deleted,FALSE)=FALSE LIMIT 1",
-                        (rule_id,),
+                        "DELETE FROM merit_rules WHERE rule_id=%s AND year_id=%s",
+                        (rule_id, year["year_id"]),
                     )
-                    used_in_merits = await cur.fetchone()
-                    if not used_in_merits:
-                        await cur.execute(
-                            "DELETE FROM merit_rules WHERE rule_id=%s AND year_id=%s",
-                            (rule_id, year["year_id"]),
-                        )
-                        hard_deleted = True
-                    elif not old["is_active"]:
-                        raise AppException(ErrorCode.CONFLICT, "이미 상벌점 부여에 사용된 규정은 삭제할 수 없습니다.")
-                    else:
-                        await cur.execute(
-                            "UPDATE merit_rules SET is_active=FALSE WHERE rule_id=%s AND year_id=%s",
-                            (rule_id, year["year_id"]),
-                        )
+                    hard_deleted = True
                 else:
                     await cur.execute(
                         """UPDATE merit_rules SET title=%s,type=%s,default_points=%s,
