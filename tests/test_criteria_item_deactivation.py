@@ -53,3 +53,44 @@ async def test_admin_only(monkeypatch,redis_wrapper,role):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as c:
         result=await c.delete("/api/v2/criteria/items/5")
     assert result.status_code==403
+
+
+async def test_hard_delete_removes_unused_item_and_blocks_if_submissions_exist(monkeypatch):
+    conn, cur = MagicMock(), MagicMock()
+    conn.autocommit, conn.commit, conn.rollback = AsyncMock(), AsyncMock(), AsyncMock()
+    cur.execute = AsyncMock()
+    cur.fetchone = AsyncMock(side_effect=[{"year_id": 1}, {"status": "ACTIVE"}, {"is_active": False}, None])
+    conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
+    conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(service, "record_audit_log", AsyncMock())
+
+    result = await service.deactivate_criteria_item(conn, SimpleNamespace(), 5, "127.0.0.1", hard=True)
+    assert result.is_deleted
+    assert any("DELETE FROM evaluation_items" in call.args[0] for call in cur.execute.await_args_list)
+    conn.commit.assert_awaited_once()
+
+    # 제출 실적이 존재하면 409 CONFLICT
+    cur.fetchone = AsyncMock(side_effect=[{"year_id": 1}, {"status": "ACTIVE"}, {"is_active": False}, {"1": 1}])
+    with pytest.raises(AppException) as err:
+        await service.deactivate_criteria_item(conn, SimpleNamespace(), 5, "127.0.0.1", hard=True)
+    assert err.value.status_code == 409
+
+
+def test_job_basic_cumulative_picks_best_self_eval_grade_round():
+    from services.calculator import calculate_cumulative_certification
+
+    areas = [{"area_id": 1, "name": "직업기초능력", "max_score": 40}]
+    subs = [
+        # 1학년: 5 + 3 + 4 + 3 = 15점
+        {"item_id": 10, "item_name": "의사소통능력(국어)", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 5, "activity_year_id": 1, "grade": 1},
+        {"item_id": 11, "item_name": "의사소통능력(영어)", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 3, "activity_year_id": 1, "grade": 1},
+        {"item_id": 12, "item_name": "수리활용능력", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 4, "activity_year_id": 1, "grade": 1},
+        {"item_id": 13, "item_name": "문제해결능력", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 3, "activity_year_id": 1, "grade": 1},
+        # 2학년: 4 + 4 + 5 + 5 = 18점 (최우수 회차)
+        {"item_id": 10, "item_name": "의사소통능력(국어)", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 4, "activity_year_id": 2, "grade": 2},
+        {"item_id": 11, "item_name": "의사소통능력(영어)", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 4, "activity_year_id": 2, "grade": 2},
+        {"item_id": 12, "item_name": "수리활용능력", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 5, "activity_year_id": 2, "grade": 2},
+        {"item_id": 13, "item_name": "문제해결능력", "area_id": 1, "area_name": "직업기초능력", "item_max_score": 5, "scoring_type": 3, "status_code": 7, "granted_score": 5, "activity_year_id": 2, "grade": 2},
+    ]
+    res = calculate_cumulative_certification(areas, subs, merits=[], volunteer_records=[])
+    assert res["areas"][0]["score"] == 18.0
