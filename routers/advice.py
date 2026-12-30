@@ -306,6 +306,21 @@ async def get_criteria_pdf_job(
     )
 
 
+@router.post("/criteria/jobs/{job_id}/cancel")
+async def cancel_criteria_pdf_job(
+    job_id: str,
+    actor: Actor = Depends(require_school_staff),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[dict[str, Any]]:
+    job = await ai_criteria_generator.cancel_pdf_job(redis, job_id, actor.uuid)
+    if job is None:
+        raise AppException(ErrorCode.NOT_FOUND, "분석 작업을 찾을 수 없습니다.")
+    return SrFormat.ok(
+        data={k: v for k, v in job.items() if k != "actor_uuid"},
+        message="PDF 분석 작업을 중단했습니다.",
+    )
+
+
 @router.post("/criteria/jobs/{job_id}/ws-ticket")
 async def issue_criteria_pdf_ws_ticket(
     job_id: str,
@@ -339,6 +354,7 @@ async def criteria_pdf_progress_ws(
 
     await websocket.accept()
     last_snapshot: tuple[str, int, str] | None = None
+    ticks_since_send = 0
     try:
         for _ in range(1000):
             job = await ai_criteria_generator.get_pdf_job(redis, job_id, actor_uuid)
@@ -348,8 +364,14 @@ async def criteria_pdf_progress_ws(
             snapshot = (str(job.get("stage")), int(job.get("progress", 0)), str(job.get("message", "")))
             if snapshot != last_snapshot:
                 last_snapshot = snapshot
+                ticks_since_send = 0
                 await websocket.send_json({k: v for k, v in job.items() if k != "actor_uuid"})
-            if job.get("stage") in ("COMPLETED", "FAILED"):
+            elif ticks_since_send >= 50:
+                ticks_since_send = 0
+                await websocket.send_json({"stage": snapshot[0], "progress": snapshot[1], "message": snapshot[2], "heartbeat": True})
+            else:
+                ticks_since_send += 1
+            if job.get("stage") in ("COMPLETED", "FAILED", "CANCELLED"):
                 await websocket.close(code=1000)
                 return
             await asyncio.sleep(0.3)
