@@ -148,7 +148,8 @@ def _build_prompts(extracted_text: str, year_num: int, grade: int | None, area_n
         "- scoring_type=4일 때 rule_config는 {\"type\":\"HOURLY_ACCUMULATED\",\"unit_score\":시간당점수,\"max_score\":최대점수} 형식입니다.\n"
         "- target_grade는 0(공통), 1, 2, 3 중 하나입니다.\n"
         "- max_score는 0 이상 999.99 이하 숫자입니다.\n"
-        "- 각 item 객체에는 area_name, name, target_grade, max_score, scoring_type, requires_evidence, rule_config 필드만 포함하세요.\n"
+        "- 같은 하위 요소의 상한을 공유하는 여러 항목(예: 외국어 공인인증 자격 취득 30점 [TOEIC/TOEIC Speaking/HSK/JLPT], 영어과 행사 참여 25점 [영어 말하기/단어왕/영어 캠프/입상 가산점], 인문교과 대회 10점, 체육활동 10점 등)은 각 item에 \"group_name\":\"그룹명\",\"group_max_score\":공유상한점수 를 함께 지정하세요. 단일 항목이면 생략하거나 null로 두세요.\n"
+        "- 각 item 객체에는 area_name, name, target_grade, max_score, scoring_type, requires_evidence, rule_config(및 공유 상한 시 group_name, group_max_score) 필드만 포함하세요.\n"
         "- warnings에는 관리자 확인이 꼭 필요한 핵심 사항만 간결한 1문장씩 최대 5개 이내로 요약하세요."
     )
     user_prompt = (
@@ -344,6 +345,8 @@ async def generate_from_pdf(
             item_dict["target_grade"] = grade if grade in (1, 2, 3) else 0
         if item_dict.get("rule_config") is None:
             item_dict["rule_config"] = {}
+        if isinstance(item_dict.get("group_name"), str):
+            item_dict["group_name"] = item_dict["group_name"].strip() or None
         effective_grade = grade if grade in (1, 2, 3) else item_dict.get("target_grade")
         if not isinstance(effective_grade, int) or isinstance(effective_grade, bool):
             effective_grade = 0
@@ -413,13 +416,37 @@ async def apply_criteria(
                     "일반 세부 항목은 고정점수형 또는 구간/등급표 환산만 사용할 수 있습니다. 시간비례 누적은 봉사시간 항목에만 사용할 수 있습니다.",
                 )
 
+        group_cache: dict[tuple[int, str], int] = {}
         for item in body.items:
+            group_id: int | None = None
+            raw_gname = (item.group_name or "").strip()
+            if raw_gname:
+                gkey = (item.area_id, raw_gname)
+                group_id = group_cache.get(gkey)
+                if group_id is None:
+                    await cur.execute(
+                        "SELECT group_id FROM evaluation_item_groups WHERE area_id=%s AND name=%s LIMIT 1",
+                        (item.area_id, raw_gname),
+                    )
+                    existing_group = await cur.fetchone()
+                    if existing_group:
+                        group_id = int(existing_group["group_id"])
+                    else:
+                        gcap = item.group_max_score if item.group_max_score is not None else item.max_score
+                        await cur.execute(
+                            """INSERT INTO evaluation_item_groups (area_id, name, max_score, aggregation_type)
+                            VALUES (%s, %s, %s, 'SUM_CAP')""",
+                            (item.area_id, raw_gname, gcap),
+                        )
+                        group_id = cur.lastrowid
+                    group_cache[gkey] = group_id
             await cur.execute(
                 """INSERT INTO evaluation_items
-                (area_id,name,target_grade,max_score,scoring_type,requires_evidence,rule_config,is_active,is_temporary)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,FALSE)""",
+                (area_id,group_id,name,target_grade,max_score,scoring_type,requires_evidence,rule_config,is_active,is_temporary)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)""",
                 (
                     item.area_id,
+                    group_id,
                     item.name,
                     item.target_grade,
                     item.max_score,
