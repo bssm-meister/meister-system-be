@@ -280,13 +280,121 @@ def extract_fixed_item_score(item_row: dict[str, Any] | None) -> Decimal | None:
     return fixed_d
 
 
+def default_cohort_scoring_policy(admission_year: int | None = None) -> dict[str, Any]:
+    """입학년도별 인성/직업의식 기본 배점 정책.
+
+    - 2026년 입학생 이후(또는 미지정): 출결 10점, 교내+교외 통합 80h×0.3=24점(헌혈 합산), 그린마일리지 10점
+    - 2025년 입학생 이하(2024·2025): 출결 5점, 교내 50h×0.2=10점 + 교외 35h×0.2=7점 + 헌혈 별도(회당 1점, 최대 3회=3점), 그린마일리지 5점
+    """
+    if admission_year is not None and int(admission_year) <= 2025:
+        return {
+            "attendance_base_score": Decimal(5),
+            "attendance_absence_penalty": Decimal(1),
+            "attendance_minor_penalty": Decimal("0.2"),
+            "volunteer_mode": "SPLIT",
+            "volunteer_combined_max_hours": Decimal(80),
+            "volunteer_combined_rate_per_hour": Decimal("0.3"),
+            "volunteer_inschool_max_hours": Decimal(50),
+            "volunteer_inschool_rate_per_hour": Decimal("0.2"),
+            "volunteer_outschool_max_hours": Decimal(35),
+            "volunteer_outschool_rate_per_hour": Decimal("0.2"),
+            "blood_donation_mode": "SEPARATE",
+            "blood_donation_points_per_visit": Decimal(1),
+            "blood_donation_max_count": 3,
+            "green_mileage_max_score": Decimal(5),
+            "green_mileage_full_merit_points": None,
+        }
+    return {
+        "attendance_base_score": Decimal(10),
+        "attendance_absence_penalty": Decimal(1),
+        "attendance_minor_penalty": Decimal("0.2"),
+        "volunteer_mode": "COMBINED",
+        "volunteer_combined_max_hours": Decimal(80),
+        "volunteer_combined_rate_per_hour": Decimal("0.3"),
+        "volunteer_inschool_max_hours": Decimal(50),
+        "volunteer_inschool_rate_per_hour": Decimal("0.2"),
+        "volunteer_outschool_max_hours": Decimal(35),
+        "volunteer_outschool_rate_per_hour": Decimal("0.2"),
+        "blood_donation_mode": "COMBINED",
+        "blood_donation_points_per_visit": Decimal(1),
+        "blood_donation_max_count": 3,
+        "green_mileage_max_score": Decimal(10),
+        "green_mileage_full_merit_points": None,
+    }
+
+
+def resolve_cohort_scoring_policy(
+    admission_year: int | None,
+    *,
+    limits: dict[str, Any] | None = None,
+    student_grade: int | None = None,
+) -> dict[str, Any]:
+    """DB `volunteer_criteria` 설정과 입학년도 기본값을 병합해 최종 인성/직업의식 배점 정책을 반환합니다."""
+    policy = default_cohort_scoring_policy(admission_year)
+    if not limits:
+        return policy
+
+    raw_policies = parse_rule_config(limits.get("cohort_scoring_policies"))
+    year_key = str(admission_year) if admission_year is not None else ""
+    explicit = raw_policies.get(year_key) if year_key and isinstance(raw_policies.get(year_key), dict) else None
+    if explicit is not None:
+        for key in (
+            "attendance_base_score",
+            "attendance_absence_penalty",
+            "attendance_minor_penalty",
+            "volunteer_combined_max_hours",
+            "volunteer_combined_rate_per_hour",
+            "volunteer_inschool_max_hours",
+            "volunteer_inschool_rate_per_hour",
+            "volunteer_outschool_max_hours",
+            "volunteer_outschool_rate_per_hour",
+            "blood_donation_points_per_visit",
+            "green_mileage_max_score",
+        ):
+            if explicit.get(key) is not None:
+                policy[key] = to_decimal(explicit[key], policy[key])
+        if explicit.get("green_mileage_full_merit_points") is not None:
+            policy["green_mileage_full_merit_points"] = to_decimal(explicit["green_mileage_full_merit_points"], "0")
+        elif "green_mileage_full_merit_points" in explicit:
+            policy["green_mileage_full_merit_points"] = None
+        if explicit.get("blood_donation_max_count") is not None:
+            policy["blood_donation_max_count"] = max(0, int(explicit["blood_donation_max_count"]))
+        v_mode = str(explicit.get("volunteer_mode") or policy["volunteer_mode"]).strip().upper()
+        if v_mode in ("COMBINED", "SPLIT"):
+            policy["volunteer_mode"] = v_mode
+        b_mode = str(explicit.get("blood_donation_mode") or policy["blood_donation_mode"]).strip().upper()
+        if b_mode in ("COMBINED", "SEPARATE"):
+            policy["blood_donation_mode"] = b_mode
+        return policy
+
+    # 명시적 코호트 설정이 없을 때는 2026+ 입학생에 한해 기존 단일(0013) 설정을 폴백으로 적용
+    if admission_year is None or int(admission_year) >= 2026:
+        if limits.get("attendance_base_score") is not None:
+            policy["attendance_base_score"] = to_decimal(limits["attendance_base_score"], "10")
+        if limits.get("attendance_absence_penalty") is not None:
+            policy["attendance_absence_penalty"] = to_decimal(limits["attendance_absence_penalty"], "1")
+        if limits.get("attendance_minor_penalty") is not None:
+            policy["attendance_minor_penalty"] = to_decimal(limits["attendance_minor_penalty"], "0.2")
+        if limits.get("volunteer_cert_max_hours") is not None:
+            policy["volunteer_combined_max_hours"] = to_decimal(limits["volunteer_cert_max_hours"], "80")
+        if limits.get("volunteer_rate_per_hour") is not None:
+            policy["volunteer_combined_rate_per_hour"] = to_decimal(limits["volunteer_rate_per_hour"], "0.3")
+    return policy
+
+
+def is_blood_donation_record(record: dict[str, Any]) -> bool:
+    """봉사활동명 또는 활동내용에 '헌혈' 키워드가 포함되었는지 판정합니다."""
+    text = f"{record.get('title') or ''} {record.get('activity_content') or ''}"
+    return "헌혈" in text
+
+
 def calculate_volunteer_certification_score(
     hours: Any,
     *,
     max_hours: Any = "80",
     rate_per_hour: Any = "0.3",
 ) -> Decimal:
-    """2026 운영계획 봉사활동 환산: 시간당 0.3점, 최대 80시간(24.0점)."""
+    """봉사활동 시간 환산: 인정 상한 내 시간 × 시간당 배점."""
     hours_d = max(_ZERO, to_decimal(hours, "0"))
     cap_d = max(_ZERO, to_decimal(max_hours, "80"))
     rate_d = max(_ZERO, to_decimal(rate_per_hour, "0.3"))
@@ -294,35 +402,119 @@ def calculate_volunteer_certification_score(
     return (recognized * rate_d).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def calculate_volunteer_records_score(
+    volunteer_records: Sequence[dict[str, Any]] | None = None,
+    *,
+    fallback_hours: Any = None,
+    policy: dict[str, Any] | None = None,
+    max_hours_override: Any = None,
+) -> Decimal:
+    """입학년도별 봉사활동 배점 정책(통합/교내·교외 분리, 헌혈 합산/별도 가산)으로 점수를 산출합니다."""
+    eff = policy if policy is not None else default_cohort_scoring_policy(None)
+    vol_mode = str(eff.get("volunteer_mode") or "COMBINED").strip().upper()
+    blood_mode = str(eff.get("blood_donation_mode") or "COMBINED").strip().upper()
+    comb_cap = max(_ZERO, to_decimal(
+        max_hours_override if max_hours_override is not None else eff.get("volunteer_combined_max_hours"),
+        "80",
+    ))
+    comb_rate = max(_ZERO, to_decimal(eff.get("volunteer_combined_rate_per_hour"), "0.3"))
+    in_cap = max(_ZERO, to_decimal(eff.get("volunteer_inschool_max_hours"), "50"))
+    in_rate = max(_ZERO, to_decimal(eff.get("volunteer_inschool_rate_per_hour"), "0.2"))
+    out_cap = max(_ZERO, to_decimal(eff.get("volunteer_outschool_max_hours"), "35"))
+    out_rate = max(_ZERO, to_decimal(eff.get("volunteer_outschool_rate_per_hour"), "0.2"))
+    blood_pts = max(_ZERO, to_decimal(eff.get("blood_donation_points_per_visit"), "1"))
+    blood_max = max(0, int(eff.get("blood_donation_max_count") if eff.get("blood_donation_max_count") is not None else 3))
+
+    if volunteer_records is None:
+        return calculate_volunteer_certification_score(
+            fallback_hours if fallback_hours is not None else _ZERO,
+            max_hours=comb_cap,
+            rate_per_hour=comb_rate,
+        )
+
+    inschool_hours = _ZERO
+    outschool_hours = _ZERO
+    blood_count = 0
+    for rec in volunteer_records:
+        if rec.get("is_deleted"):
+            continue
+        status = rec.get("status")
+        if status is not None and status != "APPROVED":
+            continue
+        if not rec.get("is_counted_as_volunteer", True):
+            continue
+        if rec.get("is_disciplinary", False):
+            continue
+
+        if blood_mode == "SEPARATE" and is_blood_donation_record(rec):
+            blood_count += 1
+            continue
+
+        hrs = max(_ZERO, to_decimal(rec.get("approved_hours"), "0"))
+        loc = str(rec.get("location_type") or "").strip().upper()
+        if loc == "INSCHOOL":
+            inschool_hours += hrs
+        else:
+            outschool_hours += hrs
+
+    blood_score = (Decimal(min(blood_count, blood_max)) * blood_pts) if blood_mode == "SEPARATE" else _ZERO
+    if vol_mode == "SPLIT":
+        in_score = min(inschool_hours, in_cap) * in_rate
+        out_score = min(outschool_hours, out_cap) * out_rate
+        return (in_score + out_score + blood_score).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    total_hours = inschool_hours + outschool_hours
+    vol_score = min(total_hours, comb_cap) * comb_rate
+    return (vol_score + blood_score).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def calculate_green_mileage_score(
     merit_points: Any,
     demerit_points: Any,
     *,
     grade: int | None = None,
+    max_score: Any = None,
+    full_merit_points: Any = None,
 ) -> Decimal:
-    """2026 운영계획 그린마일리지 상벌점 환산 (1·2학년 기준 / 3학년 1학기 기준)."""
+    """그린마일리지 상벌점 환산 (입학년도별 만점 및 1·2학년 / 3학년 1학기 기준 지원)."""
     net_merit = to_decimal(merit_points, "0") - to_decimal(demerit_points, "0")
     if net_merit < _ZERO:
         return _ZERO
-    if grade == 3:
-        if net_merit >= Decimal(6):
-            return Decimal(10)
-        if net_merit >= Decimal(5):
-            return Decimal(8)
-        if net_merit >= Decimal(4):
-            return Decimal(6)
-        if net_merit >= Decimal(3):
-            return Decimal(4)
-        return Decimal(2)
-    if net_merit >= Decimal(20):
-        return Decimal(10)
-    if net_merit >= Decimal(15):
-        return Decimal(8)
-    if net_merit >= Decimal(10):
-        return Decimal(6)
-    if net_merit >= Decimal(5):
-        return Decimal(4)
-    return Decimal(2)
+    max_d = max(_ZERO, to_decimal(max_score, "10")) if max_score is not None else Decimal(10)
+    if full_merit_points is not None:
+        full_d = max(_ZERO, to_decimal(full_merit_points, "0"))
+    elif grade == 3:
+        full_d = Decimal(6)
+    elif max_d <= Decimal(5):
+        full_d = Decimal(10)
+    else:
+        full_d = Decimal(20)
+
+    if full_d <= _ZERO:
+        return max_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if full_d <= Decimal(6):
+        if net_merit >= full_d:
+            ratio = Decimal(1)
+        elif net_merit >= full_d - Decimal(1):
+            ratio = Decimal("0.8")
+        elif net_merit >= full_d - Decimal(2):
+            ratio = Decimal("0.6")
+        elif net_merit >= full_d - Decimal(3):
+            ratio = Decimal("0.4")
+        else:
+            ratio = Decimal("0.2")
+    else:
+        if net_merit >= full_d:
+            ratio = Decimal(1)
+        elif net_merit >= full_d * Decimal("0.75"):
+            ratio = Decimal("0.8")
+        elif net_merit >= full_d * Decimal("0.5"):
+            ratio = Decimal("0.6")
+        elif net_merit >= full_d * Decimal("0.25"):
+            ratio = Decimal("0.4")
+        else:
+            ratio = Decimal("0.2")
+    return (max_d * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def calculate_attendance_score(
@@ -777,9 +969,12 @@ def calculate_student_certification(
     policy: dict[str, Any] | None = None,
     item_groups: dict[int, dict[str, Any]] | None = None,
     student_grade: int | None = None,
+    admission_year: int | None = None,
+    cohort_policy: dict[str, Any] | None = None,
     is_cumulative: bool = False,
     strict_thresholds: bool = False,
     volunteer_hours: Any = None,
+    volunteer_records: Sequence[dict[str, Any]] | None = None,
     volunteer_max_hours: Any = None,
     attendance_records: Sequence[dict[str, Any]] | None = None,
     apply_operating_plan_personality_rules: bool = False,
@@ -1154,10 +1349,20 @@ def calculate_student_certification(
             )
             has_attendance_sub = any("출결" in str(m.get("name") or "") for m in submitted_meta)
 
-            if not has_volunteer_sub and volunteer_hours is not None:
-                area_raw_score += calculate_volunteer_certification_score(
-                    volunteer_hours,
-                    max_hours=volunteer_max_hours if volunteer_max_hours is not None else "80",
+            eff_cohort_policy = (
+                cohort_policy
+                if cohort_policy is not None
+                else default_cohort_scoring_policy(admission_year)
+            )
+            green_max = eff_cohort_policy.get("green_mileage_max_score")
+            green_full_merit = eff_cohort_policy.get("green_mileage_full_merit_points")
+
+            if not has_volunteer_sub and (volunteer_records is not None or volunteer_hours is not None):
+                area_raw_score += calculate_volunteer_records_score(
+                    volunteer_records,
+                    fallback_hours=volunteer_hours,
+                    policy=eff_cohort_policy,
+                    max_hours_override=volunteer_max_hours,
                 )
 
             if not has_green_sub:
@@ -1176,6 +1381,7 @@ def calculate_student_certification(
                             bucket[1] += pts
                         else:
                             bucket[0] += pts
+                    green_cap = max(_ZERO, to_decimal(green_max, "10")) * Decimal(3)
                     if merit_buckets:
                         green_total = sum(
                             (
@@ -1183,27 +1389,38 @@ def calculate_student_certification(
                                     vals[0],
                                     vals[1],
                                     grade=b_key[1] if b_key[1] is not None else (student_grade if student_grade is not None else 1),
+                                    max_score=green_max,
+                                    full_merit_points=green_full_merit,
                                 )
                                 for b_key, vals in merit_buckets.items()
                             ),
                             _ZERO,
                         )
-                        area_raw_score += min(green_total, Decimal(30))
+                        area_raw_score += min(green_total, green_cap)
                     else:
                         area_raw_score += calculate_green_mileage_score(
                             _ZERO,
                             _ZERO,
                             grade=student_grade if student_grade is not None else 1,
+                            max_score=green_max,
+                            full_merit_points=green_full_merit,
                         )
                 else:
                     area_raw_score += calculate_green_mileage_score(
                         active_merits,
                         active_demerits,
                         grade=student_grade,
+                        max_score=green_max,
+                        full_merit_points=green_full_merit,
                     )
 
             if not has_attendance_sub and attendance_records:
-                area_raw_score += calculate_attendance_score(attendance_records=attendance_records)
+                area_raw_score += calculate_attendance_score(
+                    attendance_records=attendance_records,
+                    base_score=eff_cohort_policy.get("attendance_base_score"),
+                    absence_penalty=eff_cohort_policy.get("attendance_absence_penalty"),
+                    minor_penalty=eff_cohort_policy.get("attendance_minor_penalty"),
+                )
 
             merit_adj = _ZERO
         else:
@@ -1334,6 +1551,8 @@ def calculate_cumulative_certification(
     volunteer_max_hours: Any = None,
     strict_thresholds: bool = False,
     student_grade: int | None = None,
+    admission_year: int | None = None,
+    cohort_policy: dict[str, Any] | None = None,
     attendance_records: Sequence[dict[str, Any]] | None = None,
     apply_operating_plan_personality_rules: bool = False,
 ) -> dict[str, Any]:
@@ -1364,9 +1583,12 @@ def calculate_cumulative_certification(
         policy=policy,
         item_groups=item_groups,
         student_grade=student_grade,
+        admission_year=admission_year,
+        cohort_policy=cohort_policy,
         is_cumulative=True,
         strict_thresholds=strict_thresholds,
         volunteer_hours=cumulative_hours if apply_operating_plan_personality_rules else None,
+        volunteer_records=volunteer_records if apply_operating_plan_personality_rules else None,
         volunteer_max_hours=volunteer_max_hours,
         attendance_records=attendance_records if apply_operating_plan_personality_rules else None,
         apply_operating_plan_personality_rules=apply_operating_plan_personality_rules,

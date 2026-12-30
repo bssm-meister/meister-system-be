@@ -1,7 +1,7 @@
 from asyncmy.cursors import DictCursor
 
 from core.exceptions import AppException, ErrorCode
-from services.calculator import calculate_student_certification, round_decimal
+from services.calculator import calculate_student_certification, resolve_cohort_scoring_policy, round_decimal
 from services.thresholds import load_thresholds
 from services.volunteer_criteria import read_limits
 
@@ -20,7 +20,7 @@ async def resolve_annual_year(conn, year):
 async def load_annual_status(conn, student_id, year):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT y.year, y.year_id, r.grade, r.class AS class_no, r.number
+            """SELECT y.year, y.year_id, r.grade, r.class AS class_no, r.number, s.admission_year
             FROM student_academic_records r JOIN academic_years y ON y.year_id=r.year_id
             JOIN students s ON s.student_id=r.student_id
             WHERE r.student_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
@@ -78,8 +78,19 @@ async def load_annual_status(conn, student_id, year):
         )
         hours = (await cur.fetchone())["hours"]
         has_personality_area = any(str(row.get("name") or "").strip() == "인성/직업의식" for row in areas)
+        volunteer_records = None
         attendance_records = None
         if has_personality_area:
+            await cur.execute(
+                """SELECT location_type,title,activity_content,approved_hours,status,
+                          is_counted_as_volunteer,is_disciplinary
+                FROM volunteer_records
+                WHERE student_id=%s AND year_id=%s AND status='APPROVED'
+                  AND is_counted_as_volunteer=TRUE AND is_disciplinary=FALSE
+                  AND COALESCE(is_deleted,FALSE)=FALSE""",
+                (student_id, year_id),
+            )
+            volunteer_records = await cur.fetchall()
             await cur.execute(
                 """SELECT absence_unexcused,tardy_unexcused,early_leave_unexcused,result_unexcused
                 FROM student_attendance WHERE student_id=%s AND year_id=%s
@@ -90,10 +101,16 @@ async def load_annual_status(conn, student_id, year):
 
     thresholds = await load_thresholds(conn, record["year"], grade)
     limits = await read_limits(conn, year_id) if has_personality_area else {}
+    cohort_policy = (
+        resolve_cohort_scoring_policy(record.get("admission_year"), limits=limits, student_grade=grade)
+        if has_personality_area
+        else None
+    )
     return annual_status(
         record, areas, submissions, merits, policy, groups, hours, thresholds,
         attendance_records=attendance_records,
-        volunteer_max_hours=limits.get(f"grade_{grade}_goal_hours") if has_personality_area else None,
+        volunteer_records=volunteer_records,
+        cohort_policy=cohort_policy,
     )
 
 
@@ -108,7 +125,9 @@ def annual_status(
     thresholds,
     *,
     attendance_records=None,
+    volunteer_records=None,
     volunteer_max_hours=None,
+    cohort_policy=None,
 ):
     """Shared calculation for an individual student and a prefetched school cohort."""
     grade = record["grade"]
@@ -117,8 +136,11 @@ def annual_status(
     result = calculate_student_certification(
         areas, [row for row in submissions if row["area_id"] in ratios], merits,
         policy=policy, item_groups=groups, student_grade=grade,
+        admission_year=record.get("admission_year"),
+        cohort_policy=cohort_policy,
         thresholds_by_area={row["area_id"]: row for row in thresholds}, strict_thresholds=True,
         volunteer_hours=hours if has_personality_area else None,
+        volunteer_records=volunteer_records if has_personality_area else None,
         volunteer_max_hours=volunteer_max_hours,
         attendance_records=attendance_records if has_personality_area else None,
         apply_operating_plan_personality_rules=has_personality_area,
