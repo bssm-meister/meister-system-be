@@ -22,6 +22,11 @@ class CriteriaUpdate(StrictBaseModel):
     weekday_reason_max_hours: Limit = Field(default=Decimal(8), le=8)
     holiday_max_hours: Limit = Field(default=Decimal(8), le=8)
     semester_assistant_max_hours: Limit = Field(default=Decimal(20), le=20)
+    attendance_base_score: Decimal | None = Field(default=None, ge=0, le=100)
+    attendance_absence_penalty: Decimal | None = Field(default=None, ge=0, le=100)
+    attendance_minor_penalty: Decimal | None = Field(default=None, ge=0, le=100)
+    volunteer_cert_max_hours: Decimal | None = Field(default=None, ge=0, le=999.5)
+    volunteer_rate_per_hour: Decimal | None = Field(default=None, ge=0, le=10)
 
     @model_validator(mode="after")
     def invariant(self):
@@ -40,6 +45,11 @@ class CriteriaView(StrictBaseModel):
     weekday_max_special_cap_hours: JsonDecimal
     holiday_daily_cap_hours: JsonDecimal
     assistant_semester_cap_hours: JsonDecimal
+    attendance_base_score: JsonDecimal = Decimal(10)
+    attendance_absence_penalty: JsonDecimal = Decimal(1)
+    attendance_minor_penalty: JsonDecimal = Decimal("0.2")
+    volunteer_cert_max_hours: JsonDecimal = Decimal(80)
+    volunteer_rate_per_hour: JsonDecimal = Decimal("0.3")
 
 
 class SemesterHours(StrictBaseModel):

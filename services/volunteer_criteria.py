@@ -19,6 +19,11 @@ DEFAULTS = {
     "weekday_max_special_cap_hours": Decimal(8),
     "holiday_daily_cap_hours": Decimal(8),
     "assistant_semester_cap_hours": Decimal(20),
+    "attendance_base_score": Decimal(10),
+    "attendance_absence_penalty": Decimal(1),
+    "attendance_minor_penalty": Decimal("0.2"),
+    "volunteer_cert_max_hours": Decimal(80),
+    "volunteer_rate_per_hour": Decimal("0.3"),
 }
 
 
@@ -44,6 +49,11 @@ def _to_criteria_view(year: int, limits: dict) -> CriteriaView:
         weekday_max_special_cap_hours=limits["weekday_max_special_cap_hours"],
         holiday_daily_cap_hours=limits["holiday_daily_cap_hours"],
         assistant_semester_cap_hours=limits["assistant_semester_cap_hours"],
+        attendance_base_score=limits.get("attendance_base_score") if limits.get("attendance_base_score") is not None else DEFAULTS["attendance_base_score"],
+        attendance_absence_penalty=limits.get("attendance_absence_penalty") if limits.get("attendance_absence_penalty") is not None else DEFAULTS["attendance_absence_penalty"],
+        attendance_minor_penalty=limits.get("attendance_minor_penalty") if limits.get("attendance_minor_penalty") is not None else DEFAULTS["attendance_minor_penalty"],
+        volunteer_cert_max_hours=limits.get("volunteer_cert_max_hours") if limits.get("volunteer_cert_max_hours") is not None else DEFAULTS["volunteer_cert_max_hours"],
+        volunteer_rate_per_hour=limits.get("volunteer_rate_per_hour") if limits.get("volunteer_rate_per_hour") is not None else DEFAULTS["volunteer_rate_per_hour"],
     )
 
 
@@ -53,7 +63,9 @@ async def read_limits(conn, year_id):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
             """SELECT graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
-            weekday_daily_cap_hours,weekday_max_special_cap_hours,holiday_daily_cap_hours,assistant_semester_cap_hours
+            weekday_daily_cap_hours,weekday_max_special_cap_hours,holiday_daily_cap_hours,assistant_semester_cap_hours,
+            attendance_base_score,attendance_absence_penalty,attendance_minor_penalty,
+            volunteer_cert_max_hours,volunteer_rate_per_hour
             FROM volunteer_criteria WHERE year_id=%s FOR SHARE""",
             (year_id,),
         )
@@ -107,12 +119,20 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
                 payload.weekday_reason_max_hours,
                 payload.holiday_max_hours,
                 payload.semester_assistant_max_hours,
+                payload.attendance_base_score,
+                payload.attendance_absence_penalty,
+                payload.attendance_minor_penalty,
+                payload.volunteer_cert_max_hours,
+                payload.volunteer_rate_per_hour,
             )
             await cur.execute(
                 """INSERT INTO volunteer_criteria
                 (year_id,graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
                  weekday_daily_cap_hours,weekday_max_special_cap_hours,
-                 holiday_daily_cap_hours,assistant_semester_cap_hours) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 holiday_daily_cap_hours,assistant_semester_cap_hours,
+                 attendance_base_score,attendance_absence_penalty,attendance_minor_penalty,
+                 volunteer_cert_max_hours,volunteer_rate_per_hour)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON DUPLICATE KEY UPDATE graduation_goal_hours=VALUES(graduation_goal_hours),
                  grade_1_goal_hours=VALUES(grade_1_goal_hours),
                  grade_2_goal_hours=VALUES(grade_2_goal_hours),
@@ -120,7 +140,12 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
                  weekday_daily_cap_hours=VALUES(weekday_daily_cap_hours),
                  weekday_max_special_cap_hours=VALUES(weekday_max_special_cap_hours),
                  holiday_daily_cap_hours=VALUES(holiday_daily_cap_hours),
-                 assistant_semester_cap_hours=VALUES(assistant_semester_cap_hours)""",
+                 assistant_semester_cap_hours=VALUES(assistant_semester_cap_hours),
+                 attendance_base_score=COALESCE(VALUES(attendance_base_score),attendance_base_score),
+                 attendance_absence_penalty=COALESCE(VALUES(attendance_absence_penalty),attendance_absence_penalty),
+                 attendance_minor_penalty=COALESCE(VALUES(attendance_minor_penalty),attendance_minor_penalty),
+                 volunteer_cert_max_hours=COALESCE(VALUES(volunteer_cert_max_hours),volunteer_cert_max_hours),
+                 volunteer_rate_per_hour=COALESCE(VALUES(volunteer_rate_per_hour),volunteer_rate_per_hour)""",
                 (year["year_id"], *values),
             )
         after = await read_limits(conn, year["year_id"])

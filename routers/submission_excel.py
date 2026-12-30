@@ -2,8 +2,9 @@ from io import BytesIO
 from typing import Any
 from zipfile import BadZipFile
 
+from asyncmy.cursors import DictCursor
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from core.authorization import Actor, require_roles
@@ -12,8 +13,9 @@ from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
 from core.security import check_rate_limit, get_client_ip
 from schemas.common import SrFormat
+from schemas.teacher_direct_grant import DirectGrant
 from services.partc_scope import academic_year
-from services.submission_excel import parse_submission_excel
+from services.submission_excel import parse_submission_excel_rows
 from services.teacher_direct_grant import grant_direct
 
 router = APIRouter(tags=["Part B - Submissions"])
@@ -56,14 +58,37 @@ async def upload_submission_excel(
         raise AppException(ErrorCode.FILE_TOO_LARGE)
     if not content.startswith(b"PK\x03\x04"):
         raise AppException(ErrorCode.INVALID_FILE_TYPE)
+    target_item_id = item_id or camel_item_id
     try:
-        valid, errors = await run_in_threadpool(parse_submission_excel, BytesIO(content), item_id or camel_item_id)
+        mode, valid, errors = await run_in_threadpool(parse_submission_excel_rows, BytesIO(content), target_item_id)
     except (BadZipFile, KeyError, ValueError, OSError) as exc:
         raise AppException(ErrorCode.INVALID_FILE_TYPE) from exc
     active = await academic_year(conn)
     if year is not None and year != active["year"]:
         raise AppException(ErrorCode.INACTIVE_YEAR)
     total = len(valid) + len(errors)
+    if mode == "student_number":
+        async with conn.cursor(cursor=DictCursor) as cur:
+            await cur.execute(
+                """SELECT r.student_id, (r.grade * 1000 + r.class * 100 + r.number) AS student_number
+                FROM student_academic_records r
+                JOIN students s ON s.student_id = r.student_id
+                WHERE r.year_id = %s AND COALESCE(s.is_deleted, FALSE) = FALSE
+                  AND r.record_status NOT IN ('TRANSFERRED_OUT','DROPPED_OUT','LEAVE')""",
+                (active["year_id"],),
+            )
+            num_map = {int(r["student_number"]): int(r["student_id"]) for r in await cur.fetchall()}
+        resolved = []
+        for row_number, (student_number, score) in valid:
+            sid = num_map.get(student_number)
+            if sid is None:
+                errors.append({"row": row_number, "reason": ErrorCode.USER_NOT_FOUND.value})
+                continue
+            try:
+                resolved.append((row_number, DirectGrant(student_id=sid, item_id=target_item_id, score=score)))
+            except ValidationError:
+                errors.append({"row": row_number, "student_id": sid, "reason": "INVALID_ROW"})
+        valid = resolved
     for row_number, row in valid:
         try:
             await grant_direct(conn, actor, row, get_client_ip(request), excel_import=True,
