@@ -101,3 +101,13 @@ def test_openapi_camel_case_request_is_accepted():
     assert body.award_date == date(2027, 2, 10)
     assert body.serial_prefix == "BSSM-"
     assert body.year == 2026
+
+
+async def test_award_allows_grade_1_and_unqualified_without_submissions(monkeypatch):
+    conn, _ = database([])
+    monkeypatch.setattr(route, "cumulative_record", AsyncMock(return_value=[{"year_id": 2, "year": 2026, "grade": 1}]))
+    monkeypatch.setattr(route, "load_cumulative_status", AsyncMock(return_value={"graduation_cert_eligible": False}))
+    result = await run(conn)
+    assert result.data.awarded_students_count == 1
+    assert result.data.serial_numbers[0].serial_no == "BSSM-MEISTER-2026-0012"
+    conn.commit.assert_awaited_once()

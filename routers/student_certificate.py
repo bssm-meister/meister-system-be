@@ -27,45 +27,75 @@ class CertificateScores(BaseModel):
     total: float
 
 
+class CertificateAreaGrades(BaseModel):
+    job_basic: str = "미달성"
+    major_tech: str = "미달성"
+    personality: str = "미달성"
+    humanities: str = "미달성"
+    language: str = "미달성"
+
+
 class CertificateView(BaseModel):
     certificate_no: str | None
     student_name: str
     birth_date: date | None = None
+    department: str | None = None
     grade: int
     class_no: int
     number: int
     awarded_date: date | None
     principal_name: str = "부산소프트웨어마이스터고등학교장"
     scores: CertificateScores
+    area_grades: CertificateAreaGrades | None = None
+
+
+_AREA_FIELD_MAP = {
+    "직업기초능력": "job_basic",
+    "전문기술역량": "major_tech",
+    "인성/직업의식": "personality",
+    "인문학적 소양": "humanities",
+    "외국어 능력": "language",
+}
+
+
+def _format_grade_label(grade: Any) -> str:
+    value = str(grade or "").strip()
+    if value in {"S", "A", "B", "C", "D"}:
+        return f"{value}등급"
+    return value or "미달성"
 
 
 def certificate_scores(areas, total):
-    names = {
-        "직업기초능력": "job_basic",
-        "전문기술역량": "major_tech",
-        "인성/직업의식": "personality",
-        "인문학적 소양": "humanities",
-        "외국어 능력": "language",
-    }
     scores = {}
     for area in areas:
         if not isinstance(area, dict):
             raise AppException(ErrorCode.CONFLICT, "인증 영역 기록을 확인하세요.")
         name = area.get("area_name", area.get("name"))
-        if name in names:
-            key = names[name]
+        if name in _AREA_FIELD_MAP:
+            key = _AREA_FIELD_MAP[name]
             if key in scores:
                 raise AppException(ErrorCode.CONFLICT, "인증 영역이 중복되었습니다.")
             scores[key] = area.get("total_score", area.get("score"))
-    if len(scores) != len(names) or any(value is None for value in scores.values()):
+    if len(scores) != len(_AREA_FIELD_MAP) or any(value is None for value in scores.values()):
         raise AppException(ErrorCode.CONFLICT, "공식 5개 인증 영역을 확인하세요.")
     return CertificateScores(**scores, total=total)
+
+
+def certificate_area_grades(areas) -> CertificateAreaGrades:
+    grades = {}
+    for area in areas:
+        if not isinstance(area, dict):
+            continue
+        name = area.get("area_name", area.get("name"))
+        if name in _AREA_FIELD_MAP:
+            grades[_AREA_FIELD_MAP[name]] = _format_grade_label(area.get("grade"))
+    return CertificateAreaGrades(**grades)
 
 
 async def student_year_record(conn, student_id, year):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT s.name,r.grade,r.class AS class_no,r.number FROM students s
+            """SELECT s.name,r.grade,r.class AS class_no,r.number,r.department FROM students s
             JOIN users u ON u.uuid=s.uuid JOIN student_academic_records r ON r.student_id=s.student_id
             JOIN academic_years y ON y.year_id=r.year_id
             WHERE s.student_id=%s AND y.year=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
@@ -97,12 +127,11 @@ async def student_certificate(
             await authorize_student_access(actor, student_id, conn, year=year, request=request)
         record = await student_year_record(conn, student_id, year)
         annual = await load_annual_status(conn, student_id, year)
-        if not annual["can_print_evaluation"]:
-            raise AppException(ErrorCode.FORBIDDEN, "인증 기준을 충족한 경우에만 출력할 수 있습니다.")
         result = CertificateView(
-            certificate_no=None, student_name=record["name"], grade=record["grade"],
-            class_no=record["class_no"], number=record["number"], awarded_date=None,
+            certificate_no=None, student_name=record["name"], department=record.get("department"),
+            grade=record["grade"], class_no=record["class_no"], number=record["number"], awarded_date=None,
             scores=certificate_scores(annual["areas"], annual["total_score"]),
+            area_grades=certificate_area_grades(annual["areas"]),
         )
     else:
         async with conn.cursor(cursor=DictCursor) as cur:
@@ -126,7 +155,6 @@ async def student_certificate(
                 raise AppException(ErrorCode.CONFLICT, "인증서 사정 기록을 확인하세요.") from exc
         if (
             not isinstance(snapshot, dict)
-            or not snapshot.get("graduation_cert_eligible")
             or not isinstance(snapshot.get("name"), str)
             or not isinstance(snapshot.get("area_cumulative"), list)
             or not isinstance(snapshot.get("cumulative_score"), (int, float))
@@ -134,9 +162,10 @@ async def student_certificate(
         ):
             raise AppException(ErrorCode.CONFLICT, "인증서 사정 기록을 확인하세요.")
         result = CertificateView(
-            certificate_no=award["serial_no"], student_name=snapshot["name"], grade=record["grade"],
-            class_no=record["class_no"], number=record["number"], awarded_date=award["award_date"],
+            certificate_no=award["serial_no"], student_name=snapshot["name"], department=record.get("department"),
+            grade=record["grade"], class_no=record["class_no"], number=record["number"], awarded_date=award["award_date"],
             scores=certificate_scores(snapshot["area_cumulative"], snapshot["cumulative_score"]),
+            area_grades=certificate_area_grades(snapshot["area_cumulative"]),
         )
     await record_audit_log(
         conn, actor=actor, action_type="CERTIFICATE_READ", target_type="students", target_id=student_id,

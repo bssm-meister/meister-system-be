@@ -42,11 +42,36 @@ async def test_yearly_uses_annual_print_eligibility(monkeypatch):
     assert result.data.birth_date is None
 
 
-async def test_yearly_denies_unqualified(monkeypatch):
-    monkeypatch.setattr(route, "load_annual_status", AsyncMock(return_value={"can_print_evaluation": False}))
-    with pytest.raises(AppException) as error:
-        await route.student_certificate(request(), 12, "yearly", actor(), object(), None)
-    assert error.value.error_code == ErrorCode.FORBIDDEN
+async def test_yearly_allows_unqualified_and_returns_area_grades(monkeypatch):
+    annual = {
+        "can_print_evaluation": False,
+        "total_score": 120,
+        "areas": [{"name": name, "score": 24, "grade": "미달성" if i == 0 else "B"} for i, name in enumerate(NAMES)],
+    }
+    monkeypatch.setattr(route, "load_annual_status", AsyncMock(return_value=annual))
+    result = await route.student_certificate(request(), 12, "yearly", actor(), object(), None)
+    assert result.data.scores.total == 120
+    assert result.data.area_grades.job_basic == "미달성"
+    assert result.data.area_grades.major_tech == "B등급"
+
+
+async def test_graduation_allows_unqualified_award_snapshot(monkeypatch):
+    monkeypatch.setattr(route, "student_year_record", AsyncMock(return_value={
+        "name": "차한별", "department": "공통과정", "grade": 1, "class_no": 3, "number": 1,
+    }))
+    conn, cur = MagicMock(), AsyncMock()
+    conn.cursor.return_value.__aenter__.return_value = cur
+    cur.fetchone.return_value = {
+        "serial_no": "BSSM-0002", "award_date": date(2026, 12, 28), "year": 2026,
+        "assessment_json": json.dumps({"name": "차한별", "graduation_cert_eligible": False,
+            "cumulative_score": 200, "area_cumulative": [
+                {"area_name": name, "total_score": 40, "grade": "B"} for name in NAMES
+            ]}),
+    }
+    result = await route.student_certificate(request(), 12, "graduation", actor("teacher"), conn, None)
+    assert result.data.department == "공통과정"
+    assert result.data.area_grades.language == "B등급"
+    assert result.data.certificate_no == "BSSM-0002"
 
 
 async def test_graduation_uses_award_snapshot_and_historical_scope():

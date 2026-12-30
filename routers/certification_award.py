@@ -79,11 +79,7 @@ async def award_certificates(
                 records = await cumulative_record(conn, student_id)
                 if body.year is not None and records[0]["year"] != body.year:
                     raise AppException(ErrorCode.VALIDATION_ERROR, "요청 학년도와 학생 학적이 일치하지 않습니다.")
-                if records[0]["grade"] != 3:
-                    raise AppException(ErrorCode.VALIDATION_ERROR, "3학년 학생만 수여할 수 있습니다.")
                 assessment = await load_cumulative_status(conn, student_id, records, include_yearly_summary=False)
-                if not assessment["graduation_cert_eligible"]:
-                    raise AppException(ErrorCode.VALIDATION_ERROR, "졸업 인증 적격 기준을 충족하지 못했습니다.")
                 year_ids = [record["year_id"] for record in records]
                 year_scope = (*year_ids, *((year_ids[-1],) * (3 - len(year_ids))))
                 await cur.execute(
@@ -94,9 +90,7 @@ async def award_certificates(
                     ORDER BY s.submission_id FOR UPDATE""", (student_id, *year_scope),
                 )
                 submissions = await cur.fetchall()
-                if not any(row["status_code"] == 7 for row in submissions) or any(
-                    row["status_code"] != 7 for row in submissions
-                ):
+                if any(row["status_code"] != 7 for row in submissions):
                     raise AppException(ErrorCode.VALIDATION_ERROR, "모든 미완료 실적의 위원회 심의를 확인하세요.")
                 await cur.execute(
                     """INSERT INTO certification_awards(student_id,year_id,award_date,awarded_by_uuid,assessment_json)
