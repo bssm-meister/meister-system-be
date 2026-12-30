@@ -1,6 +1,9 @@
+from datetime import datetime
+
 from asyncmy.cursors import DictCursor
 
 from core.exceptions import AppException, ErrorCode
+from schemas.common import KST
 from services.calculator import calculate_cumulative_certification
 from services.student_annual_status import load_annual_status
 from services.thresholds import load_thresholds
@@ -13,10 +16,10 @@ async def cumulative_record(conn, student_id, *, through_year=None):
             FROM student_academic_records r JOIN academic_years y ON y.year_id=r.year_id
             JOIN students s ON s.student_id=r.student_id JOIN users u ON u.uuid=s.uuid
             WHERE r.student_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE
-              AND (s.retention_until IS NULL OR s.retention_until>=CURDATE())
+              AND (s.retention_until IS NULL OR s.retention_until >= %s)
               AND (%s IS NULL OR y.year<=%s)
               AND r.record_status NOT IN ('TRANSFERRED_OUT','DROPPED_OUT','LEAVE')
-            ORDER BY y.year DESC LIMIT 3""", (student_id, through_year, through_year),
+            ORDER BY y.year DESC LIMIT 3""", (student_id, datetime.now(KST).date(), through_year, through_year),
         )
         records = await cur.fetchall()
     if not records:
