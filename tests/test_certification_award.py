@@ -48,13 +48,12 @@ async def test_award_uses_persisted_id_and_promotes_approved_submissions():
     conn.commit.assert_awaited_once()
 
 
-async def test_unreviewed_submission_blocks_award():
-    conn, _ = database([{"submission_id": 3, "status_code": 3, "version": 2}])
-    with pytest.raises(AppException) as error:
-        await run(conn)
-    assert error.value.error_code == ErrorCode.VALIDATION_ERROR
-    conn.rollback.assert_awaited_once()
-    conn.commit.assert_not_awaited()
+async def test_teacher_approved_submission_allows_award():
+    conn, cur = database([{"submission_id": 3, "status_code": 3, "version": 2}])
+    result = await run(conn)
+    assert result.data.awarded_students_count == 1
+    assert not any("status_code=8" in call.args[0] for call in cur.execute.await_args_list)
+    conn.commit.assert_awaited_once()
 
 
 async def test_audit_failure_rolls_back_award(monkeypatch):

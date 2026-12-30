@@ -16,7 +16,7 @@ from schemas.ai_criteria import (
 )
 from schemas.common import SrFormat
 from schemas.school import YearGrade
-from services import advice, ai_criteria_generator, anomalies, school_stats
+from services import advice, ai_criteria_generator, ai_merit_rules, anomalies, school_stats
 from services.advice_provider import advise, classify_with_llm, topics
 from services.operations import (
     get_current_operator,
@@ -390,3 +390,35 @@ async def apply_generated_criteria(
     await throttle(request, actor, redis, 20)
     result = await ai_criteria_generator.apply_criteria(actor, get_client_ip(request), body)
     return SrFormat.ok(data=result, message="AI가 생성한 세부 기준을 반영했습니다.")
+
+
+@router.post("/merit-rules/from-pdf")
+async def generate_merit_rules_from_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    year: int | None = Form(default=None, ge=1000, le=9998),
+    actor: Actor = Depends(require_manager),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[ai_merit_rules.GeneratedMeritRulesDraft]:
+    await throttle(request, actor, redis, 10)
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise AppException(ErrorCode.INVALID_FILE_TYPE, "PDF 파일만 업로드할 수 있습니다.")
+    data = await file.read(ai_criteria_generator.MAX_PDF_BYTES + 1)
+    if len(data) > ai_criteria_generator.MAX_PDF_BYTES:
+        raise AppException(ErrorCode.FILE_TOO_LARGE, "PDF 파일 크기는 10MB를 초과할 수 없습니다.")
+    result = await ai_merit_rules.generate_merit_rules_from_pdf(
+        actor, get_client_ip(request), data, year=year
+    )
+    return SrFormat.ok(data=result, message="상벌점제 PDF에서 생활규정 초안을 생성했습니다.")
+
+
+@router.post("/merit-rules/apply")
+async def apply_generated_merit_rules(
+    request: Request,
+    body: ai_merit_rules.ApplyGeneratedMeritRulesRequest,
+    actor: Actor = Depends(require_manager),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[ai_merit_rules.ApplyGeneratedMeritRulesResponse]:
+    await throttle(request, actor, redis, 20)
+    result = await ai_merit_rules.apply_merit_rules(actor, get_client_ip(request), body)
+    return SrFormat.ok(data=result, message="AI가 생성한 생활규정을 반영했습니다.")

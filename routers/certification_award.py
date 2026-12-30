@@ -90,8 +90,8 @@ async def award_certificates(
                     ORDER BY s.submission_id FOR UPDATE""", (student_id, *year_scope),
                 )
                 submissions = await cur.fetchall()
-                if any(row["status_code"] != 7 for row in submissions):
-                    raise AppException(ErrorCode.VALIDATION_ERROR, "모든 미완료 실적의 위원회 심의를 확인하세요.")
+                if any(row["status_code"] == 8 for row in submissions):
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "이미 수여 완료된 실적이 존재합니다.")
                 await cur.execute(
                     """INSERT INTO certification_awards(student_id,year_id,award_date,awarded_by_uuid,assessment_json)
                     VALUES (%s,%s,%s,%s,%s)""",
@@ -103,6 +103,8 @@ async def award_certificates(
                 serial = f"{prefix.rstrip('-')}-{award_id:04d}"
                 await cur.execute("UPDATE certification_awards SET serial_no=%s WHERE award_id=%s", (serial, award_id))
                 for submission in submissions:
+                    if submission["status_code"] != 7:
+                        continue
                     await cur.execute(
                         """UPDATE submissions SET status_code=8,approval_stage='AWARDED',version=version+1
                         WHERE submission_id=%s AND version=%s AND status_code=7 AND approval_stage='COMMITTEE_APPROVED'""",
