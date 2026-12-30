@@ -1,6 +1,6 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 
 from core.authorization import Actor, require_roles
 from core.circuit_breaker import StrictRedisWrapper
@@ -17,10 +17,12 @@ router = APIRouter(tags=["Part B - Criteria"])
 async def deactivate(
     request: Request,
     item_id: int = Path(ge=1, le=2147483647),
+    hard: bool = Query(default=False),
     actor: Actor = Depends(require_roles("admin")),
     conn: Any = Depends(get_db),
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> SrFormat[DeactivatedCriteriaItem]:
     await check_rate_limit(redis, f"rl:criteria-item-deactivate:{actor.uuid}", limit=60, window_seconds=60)
-    return SrFormat.ok(data=await deactivate_criteria_item(conn, actor, item_id, get_client_ip(request)),
-                       message="평가 항목이 비활성화되었습니다.")
+    data = await deactivate_criteria_item(conn, actor, item_id, get_client_ip(request), hard=hard)
+    msg = "평가 항목이 삭제되었습니다." if hard else "평가 항목이 비활성화되었습니다."
+    return SrFormat.ok(data=data, message=msg)

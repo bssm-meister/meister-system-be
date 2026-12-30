@@ -897,6 +897,7 @@ def calculate_student_certification(
             prev_meta = area_item_meta.get(item_key)
             if prev_meta is None:
                 area_item_meta[item_key] = {
+                    "name": item_name_key,
                     "scoring_type": sc_type,
                     "item_max_score": item_max,
                     "rule_config": sub.get("rule_config"),
@@ -949,7 +950,8 @@ def calculate_student_certification(
             if aid:
                 area_pending_counts[aid] = area_pending_counts.get(aid, 0) + 1
         elif st_code in (3, 7, 8) and aid and item_key:
-            area_item_scores.setdefault(aid, {}).setdefault(item_key, []).append((bucket_key, g_score))
+            sub_grade = sub.get("grade") or target_grade
+            area_item_scores.setdefault(aid, {}).setdefault(item_key, []).append(((bucket_key, sub_grade), g_score))
             area_submitted_items_meta.setdefault(aid, []).append(
                 {"name": item_name_key, "scoring_type": sc_type}
             )
@@ -1001,9 +1003,42 @@ def calculate_student_certification(
 
         ungrouped_sum = _ZERO
         grouped_scores: dict[int, list[Decimal]] = {}
+        self_eval_prefixes = (
+            "의사소통능력(국어)",
+            "의사소통능력(영어)",
+            "수리활용능력",
+            "문제해결능력",
+        )
+        # 직업기초능력 1·2학년 자체평가: 학년별 4개 역량 합계가 더 높은 학년 회차 1개만 반영
+        job_basic_self_eval_rounds: dict[int, dict[str, Decimal]] = {}
 
         for iid, bucketed_scores in items_dict.items():
             meta = area_item_meta.get(iid, {})
+            if not bucketed_scores:
+                continue
+            item_name = str(meta.get("name") or "").strip()
+            matched_prefix = next(
+                (p for p in self_eval_prefixes if item_name.startswith(p) and "교과" not in item_name),
+                None,
+            )
+            if is_cumulative and str(aname).strip() == "직업기초능력" and matched_prefix:
+                remaining_scores = []
+                eff_max = to_decimal(meta.get("item_max_score")) if meta.get("item_max_score") is not None else None
+                for bk, sc in bucketed_scores:
+                    bk_val = bk[0] if isinstance(bk, tuple) else bk
+                    bk_grade = bk[1] if isinstance(bk, tuple) and len(bk) > 1 else None
+                    if bk_grade in (1, 2):
+                        clamped_sc = _clamp(sc, eff_max)
+                        prev = job_basic_self_eval_rounds.setdefault(bk_grade, {}).get(matched_prefix, _ZERO)
+                        if clamped_sc > prev:
+                            job_basic_self_eval_rounds[bk_grade][matched_prefix] = clamped_sc
+                    else:
+                        remaining_scores.append((bk_val, sc))
+                bucketed_scores = remaining_scores
+                if not bucketed_scores:
+                    continue
+            else:
+                bucketed_scores = [(bk[0] if isinstance(bk, tuple) else bk, sc) for bk, sc in bucketed_scores]
             max_cnt = meta.get("max_count_per_year")
             effective_max = meta.get("item_max_score")
             per_grade_cap = meta.get("max_score_per_grade")
@@ -1097,6 +1132,13 @@ def calculate_student_certification(
                     g_meta.get("max_score"),
                 )
             )
+
+        if job_basic_self_eval_rounds:
+            best_round_total = max(
+                (sum(cap_scores.values(), _ZERO) for cap_scores in job_basic_self_eval_rounds.values()),
+                default=_ZERO,
+            )
+            ungrouped_sum += round_decimal_raw(best_round_total, 1)
 
         area_raw_score = ungrouped_sum + grouped_sum
         if apply_operating_plan_personality_rules and str(aname).strip() == "인성/직업의식":
