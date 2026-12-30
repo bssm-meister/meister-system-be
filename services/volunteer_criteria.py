@@ -1,11 +1,13 @@
 """연도별 봉사 상한. DB가 SSOT이며 미설정 연도는 공식 기본값을 사용합니다."""
 
+import json
 from decimal import Decimal
 
 from asyncmy.cursors import DictCursor
 
 from core.exceptions import AppException, ErrorCode
-from schemas.volunteer_statistics import GRADUATION_HOURS, CriteriaUpdate, CriteriaView
+from schemas.volunteer_statistics import GRADUATION_HOURS, CohortScoringPolicy, CriteriaUpdate, CriteriaView
+from services.calculator import parse_rule_config, resolve_cohort_scoring_policy
 from services.volunteer_access import lock_actor
 from services.volunteer_audit import audit_plan
 from services.volunteer_db import plan_transaction
@@ -24,6 +26,7 @@ DEFAULTS = {
     "attendance_minor_penalty": Decimal("0.2"),
     "volunteer_cert_max_hours": Decimal(80),
     "volunteer_rate_per_hour": Decimal("0.3"),
+    "cohort_scoring_policies": {},
 }
 
 
@@ -35,6 +38,24 @@ def goal_for_grade(limits: dict, grade: int | None = None) -> Decimal:
             return Decimal(str(val))
     base = limits.get("graduation_goal_hours")
     return Decimal(str(base)) if base is not None else GRADUATION_HOURS
+
+
+def _build_cohort_policies_view(year: int, limits: dict) -> dict[str, CohortScoringPolicy]:
+    raw_saved = parse_rule_config(limits.get("cohort_scoring_policies"))
+    keys = {str(year), str(year - 1), str(year - 2)}
+    keys.update(k for k in raw_saved if isinstance(k, str) and k.isdigit())
+    result: dict[str, CohortScoringPolicy] = {}
+    for key in sorted(keys, key=int, reverse=True):
+        resolved = resolve_cohort_scoring_policy(int(key), limits=limits)
+        result[key] = CohortScoringPolicy(**resolved)
+    return result
+
+
+def _serialize_cohort_policies(policies: dict[str, CohortScoringPolicy] | None) -> str | None:
+    if policies is None:
+        return None
+    payload = {key: val.model_dump(mode="json") for key, val in policies.items()}
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _to_criteria_view(year: int, limits: dict) -> CriteriaView:
@@ -54,6 +75,7 @@ def _to_criteria_view(year: int, limits: dict) -> CriteriaView:
         attendance_minor_penalty=limits.get("attendance_minor_penalty") if limits.get("attendance_minor_penalty") is not None else DEFAULTS["attendance_minor_penalty"],
         volunteer_cert_max_hours=limits.get("volunteer_cert_max_hours") if limits.get("volunteer_cert_max_hours") is not None else DEFAULTS["volunteer_cert_max_hours"],
         volunteer_rate_per_hour=limits.get("volunteer_rate_per_hour") if limits.get("volunteer_rate_per_hour") is not None else DEFAULTS["volunteer_rate_per_hour"],
+        cohort_scoring_policies=_build_cohort_policies_view(year, limits),
     )
 
 
@@ -65,16 +87,18 @@ async def read_limits(conn, year_id):
             """SELECT graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
             weekday_daily_cap_hours,weekday_max_special_cap_hours,holiday_daily_cap_hours,assistant_semester_cap_hours,
             attendance_base_score,attendance_absence_penalty,attendance_minor_penalty,
-            volunteer_cert_max_hours,volunteer_rate_per_hour
+            volunteer_cert_max_hours,volunteer_rate_per_hour,cohort_scoring_policies
             FROM volunteer_criteria WHERE year_id=%s FOR SHARE""",
             (year_id,),
         )
         row = await cur.fetchone()
     if not row:
         return dict(DEFAULTS)
+    parsed_cohorts = parse_rule_config(row.get("cohort_scoring_policies"))
     return {
         **DEFAULTS,
         **row,
+        "cohort_scoring_policies": parsed_cohorts,
     }
 
 
@@ -110,6 +134,7 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
                 raise AppException(ErrorCode.INACTIVE_YEAR)
             await lock_actor(conn, actor)
             before = await read_limits(conn, year["year_id"])
+            cohort_json = _serialize_cohort_policies(payload.cohort_scoring_policies)
             values = (
                 payload.total_target_hours,
                 payload.grade_1_target_hours,
@@ -124,6 +149,7 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
                 payload.attendance_minor_penalty,
                 payload.volunteer_cert_max_hours,
                 payload.volunteer_rate_per_hour,
+                cohort_json,
             )
             await cur.execute(
                 """INSERT INTO volunteer_criteria
@@ -131,8 +157,8 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
                  weekday_daily_cap_hours,weekday_max_special_cap_hours,
                  holiday_daily_cap_hours,assistant_semester_cap_hours,
                  attendance_base_score,attendance_absence_penalty,attendance_minor_penalty,
-                 volunteer_cert_max_hours,volunteer_rate_per_hour)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 volunteer_cert_max_hours,volunteer_rate_per_hour,cohort_scoring_policies)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON DUPLICATE KEY UPDATE graduation_goal_hours=VALUES(graduation_goal_hours),
                  grade_1_goal_hours=VALUES(grade_1_goal_hours),
                  grade_2_goal_hours=VALUES(grade_2_goal_hours),
@@ -145,7 +171,8 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
                  attendance_absence_penalty=COALESCE(VALUES(attendance_absence_penalty),attendance_absence_penalty),
                  attendance_minor_penalty=COALESCE(VALUES(attendance_minor_penalty),attendance_minor_penalty),
                  volunteer_cert_max_hours=COALESCE(VALUES(volunteer_cert_max_hours),volunteer_cert_max_hours),
-                 volunteer_rate_per_hour=COALESCE(VALUES(volunteer_rate_per_hour),volunteer_rate_per_hour)""",
+                 volunteer_rate_per_hour=COALESCE(VALUES(volunteer_rate_per_hour),volunteer_rate_per_hour),
+                 cohort_scoring_policies=COALESCE(VALUES(cohort_scoring_policies),cohort_scoring_policies)""",
                 (year["year_id"], *values),
             )
         after = await read_limits(conn, year["year_id"])

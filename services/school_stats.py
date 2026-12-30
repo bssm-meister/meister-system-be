@@ -4,6 +4,7 @@ from itertools import batched
 from time import monotonic
 
 from core.exceptions import AppException, ErrorCode
+from services.calculator import resolve_cohort_scoring_policy
 from services.operations import operation, school_year
 from services.partd_dates import kst_today
 from services.student_annual_status import annual_status
@@ -47,8 +48,20 @@ async def activity_batch(cur, year_id, students, *, include_attendance=False):
         args,
     )
     hours = {row["student_id"]: row["hours"] for row in await cur.fetchall()}
+    volunteer_records = defaultdict(list)
     attendance = defaultdict(list)
     if include_attendance:
+        await cur.execute(
+            """SELECT v.student_id,v.location_type,v.title,v.activity_content,v.approved_hours,
+                      v.status,v.is_counted_as_volunteer,v.is_disciplinary
+            FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$')) ids
+            JOIN volunteer_records v ON v.student_id=ids.sid
+            WHERE v.year_id=%s AND v.status='APPROVED' AND v.is_counted_as_volunteer=TRUE
+              AND v.is_disciplinary=FALSE AND COALESCE(v.is_deleted,0)=0""",
+            args,
+        )
+        for row in await cur.fetchall():
+            volunteer_records[row["student_id"]].append(row)
         await cur.execute(
             """SELECT a.student_id,a.absence_unexcused,a.tardy_unexcused,a.early_leave_unexcused,a.result_unexcused
             FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$')) ids
@@ -60,13 +73,13 @@ async def activity_batch(cur, year_id, students, *, include_attendance=False):
         for row in await cur.fetchall():
             if not attendance[row["student_id"]]:
                 attendance[row["student_id"]].append(row)
-    return submissions, merits, hours, attendance
+    return submissions, merits, hours, volunteer_records, attendance
 
 
 async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
     year_id = year["year_id"]
     await cur.execute(
-        """SELECT s.student_id,s.name,r.grade,r.class AS class_no,r.number
+        """SELECT s.student_id,s.name,s.admission_year,r.grade,r.class AS class_no,r.number
         FROM students s JOIN student_academic_records r ON r.student_id=s.student_id
         LEFT JOIN users su ON su.uuid=s.uuid
         WHERE r.year_id=%s AND r.grade BETWEEN 1 AND 3 AND (%s IS NULL OR r.grade=%s) AND (%s IS NULL OR r.class=%s)
@@ -108,7 +121,7 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
     )
     for offset in range(0, len(students), 100):
         chunk = students[offset : offset + 100]
-        submissions, merits, hours, attendance = await activity_batch(
+        submissions, merits, hours, volunteer_records, attendance = await activity_batch(
             cur, year_id, chunk, include_attendance=has_personality_area
         )
         for index, student in enumerate(chunk, offset):
@@ -116,6 +129,11 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
                 await progress(index, len(students))
             sid, g = student["student_id"], student["grade"]
             student["year"] = year["year"]
+            cohort_policy = (
+                resolve_cohort_scoring_policy(student.get("admission_year"), limits=limits, student_grade=g)
+                if has_personality_area
+                else None
+            )
             student.update(
                 annual_status(
                     student,
@@ -127,7 +145,8 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
                     hours.get(sid, 0),
                     thresholds[g],
                     attendance_records=attendance.get(sid),
-                    volunteer_max_hours=limits.get(f"grade_{g}_goal_hours"),
+                    volunteer_records=volunteer_records.get(sid) if has_personality_area else None,
+                    cohort_policy=cohort_policy,
                 )
             )
     return students

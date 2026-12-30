@@ -1,7 +1,7 @@
 from asyncmy.cursors import DictCursor
 
 from core.exceptions import AppException, ErrorCode
-from services.calculator import calculate_cumulative_certification
+from services.calculator import calculate_cumulative_certification, resolve_cohort_scoring_policy
 from services.student_annual_status import load_annual_status
 from services.thresholds import load_thresholds
 from services.volunteer_criteria import goal_for_grade, read_limits
@@ -10,7 +10,7 @@ from services.volunteer_criteria import goal_for_grade, read_limits
 async def cumulative_record(conn, student_id, *, through_year=None):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT r.grade,r.class AS class_no,r.number,y.year,y.year_id,s.name
+            """SELECT r.grade,r.class AS class_no,r.number,y.year,y.year_id,s.name,s.admission_year
             FROM student_academic_records r JOIN academic_years y ON y.year_id=r.year_id
             JOIN students s ON s.student_id=r.student_id JOIN users u ON u.uuid=s.uuid
             WHERE r.student_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE AND u.is_deleted=FALSE
@@ -67,7 +67,8 @@ async def load_cumulative_status(conn, student_id, records, *, include_yearly_su
         )
         merits = await cur.fetchall()
         await cur.execute(
-            """SELECT status,approved_hours,is_counted_as_volunteer,is_disciplinary
+            """SELECT status,approved_hours,is_counted_as_volunteer,is_disciplinary,
+                      location_type,title,activity_content
             FROM volunteer_records WHERE student_id=%s AND year_id IN (%s,%s,%s)
             AND status='APPROVED' AND COALESCE(is_deleted,FALSE)=FALSE""",
             (student_id, *scope),
@@ -97,12 +98,19 @@ async def load_cumulative_status(conn, student_id, records, *, include_yearly_su
     thresholds = await load_thresholds(conn, reference["year"], 0)
     limits = await read_limits(conn, reference["year_id"])
     ref_grade = reference.get("grade")
+    admission_year = reference.get("admission_year")
+    cohort_policy = (
+        resolve_cohort_scoring_policy(admission_year, limits=limits, student_grade=ref_grade)
+        if has_personality_area
+        else None
+    )
     result = calculate_cumulative_certification(
         areas, submissions, merits, volunteer, policy=policy, item_groups=groups, strict_thresholds=True,
         thresholds_by_area={row["area_id"]: row for row in thresholds},
         required_volunteer_hours=goal_for_grade(limits, ref_grade),
-        volunteer_max_hours=limits.get(f"grade_{ref_grade}_goal_hours"),
         student_grade=ref_grade,
+        admission_year=admission_year,
+        cohort_policy=cohort_policy,
         attendance_records=attendance_records,
         apply_operating_plan_personality_rules=has_personality_area,
     )
