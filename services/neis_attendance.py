@@ -12,7 +12,7 @@ from asyncmy.cursors import DictCursor
 from starlette.concurrency import run_in_threadpool
 
 from core.audit import record_audit_log
-from core.authorization import Actor, authorize_student_access, resolve_teacher_scope
+from core.authorization import Actor, authorize_student_access
 from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from core.security import consume_one_time_key
@@ -75,9 +75,10 @@ async def preview_attendance(
     redis: Any,
     data: bytes,
     *,
-    semester: int,
+    semester: int = 1,
     year: int | None = None,
 ) -> AttendancePreview:
+    normalized_semester = 1
     active = await academic_year(conn)
     if year is not None and year != active["year"]:
         raise AppException(ErrorCode.INACTIVE_YEAR)
@@ -119,7 +120,7 @@ async def preview_attendance(
         "owner": actor.uuid,
         "year_id": active["year_id"],
         "year": active["year"],
-        "semester": semester,
+        "semester": normalized_semester,
         "grade": grade,
         "class_no": class_no,
         "items": stored_items,
@@ -133,7 +134,7 @@ async def preview_attendance(
     return AttendancePreview(
         preview_token=token,
         year=active["year"],
-        semester=semester,
+        semester=normalized_semester,
         grade=grade,
         class_no=class_no,
         total_students=len(parsed["students"]),
@@ -164,12 +165,16 @@ async def confirm_attendance(
 
     items = payload["items"]
     year_id = payload["year_id"]
-    semester = payload["semester"]
+    semester = 1
 
     await conn.autocommit(False)
     try:
         async with conn.cursor(cursor=DictCursor) as cur:
             for item in items:
+                await cur.execute(
+                    "DELETE FROM student_attendance WHERE student_id = %s AND year_id = %s",
+                    (item["student_id"], year_id),
+                )
                 await cur.execute(
                     """INSERT INTO student_attendance (
                         student_id, year_id, semester, school_days,
@@ -178,23 +183,7 @@ async def confirm_attendance(
                         early_leave_illness, early_leave_unexcused, early_leave_other,
                         result_illness, result_unexcused, result_other,
                         remarks, uploaded_by_uuid
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE
-                        school_days=VALUES(school_days),
-                        absence_illness=VALUES(absence_illness),
-                        absence_unexcused=VALUES(absence_unexcused),
-                        absence_other=VALUES(absence_other),
-                        tardy_illness=VALUES(tardy_illness),
-                        tardy_unexcused=VALUES(tardy_unexcused),
-                        tardy_other=VALUES(tardy_other),
-                        early_leave_illness=VALUES(early_leave_illness),
-                        early_leave_unexcused=VALUES(early_leave_unexcused),
-                        early_leave_other=VALUES(early_leave_other),
-                        result_illness=VALUES(result_illness),
-                        result_unexcused=VALUES(result_unexcused),
-                        result_other=VALUES(result_other),
-                        remarks=VALUES(remarks),
-                        uploaded_by_uuid=VALUES(uploaded_by_uuid)""",
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         item["student_id"],
                         year_id,
@@ -264,7 +253,7 @@ async def confirm_attendance(
             )
             score = max(_ZERO, computed).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             content = (
-                f"{payload['year']}학년도 {semester}학기 출결 "
+                f"{payload['year']}학년도 출결 "
                 f"(미인정결석 {item['absence_unexcused']}, 미인정지각 {item['tardy_unexcused']}, "
                 f"미인정조퇴 {item.get('early_leave_unexcused', 0)}, 미인정결과 {item.get('result_unexcused', 0)})"
             )
@@ -327,12 +316,6 @@ async def list_attendance(
             student_id = await authorize_student_access(
                 actor, student_id, conn, year_id=year_id, action="read", request=request
             )
-        else:
-            scope = await resolve_teacher_scope(
-                actor, conn, requested_grade=grade, requested_class=class_no, request=request
-            )
-            grade = scope["grade"]
-            class_no = scope["class_no"]
     elif actor.role != "admin":
         raise AppException(ErrorCode.FORBIDDEN)
 
@@ -366,11 +349,21 @@ async def list_attendance(
         "JOIN users u ON u.uuid = s.uuid "
         "JOIN student_academic_records r ON r.student_id = a.student_id AND r.year_id = a.year_id "
         f"WHERE {where_sql} "
-        "ORDER BY r.grade, r.class, r.number, a.semester"
+        "ORDER BY r.grade, r.class, r.number, a.updated_at DESC, a.attendance_id DESC"
     )
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(query, tuple(params))
         rows = await cur.fetchall()
+
+    if semester is None:
+        seen_students: set[int] = set()
+        deduped_rows: list[dict[str, Any]] = []
+        for row in rows:
+            sid = int(row["student_id"])
+            if sid not in seen_students:
+                seen_students.add(sid)
+                deduped_rows.append(row)
+        rows = deduped_rows
 
     return [
         AttendanceRecordView(

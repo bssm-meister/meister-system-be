@@ -35,7 +35,7 @@ async def update_criteria_item(conn, actor, item_id, body, ip_address):
             if not year or year["status"] == "CLOSED":
                 raise AppException(ErrorCode.INACTIVE_YEAR)
             await cur.execute(
-                "SELECT max_score,name AS area_name FROM certification_areas WHERE area_id=%s AND year_id=%s FOR UPDATE",
+                "SELECT area_id,max_score,name AS area_name,grade FROM certification_areas WHERE area_id=%s AND year_id=%s FOR UPDATE",
                 (reference["area_id"], reference["year_id"]),
             )
             area = await cur.fetchone()
@@ -47,6 +47,22 @@ async def update_criteria_item(conn, actor, item_id, body, ip_address):
             previous = await cur.fetchone()
             if not area or not previous or previous["is_temporary"]:
                 raise AppException(ErrorCode.NOT_FOUND)
+            effective_area = area
+            if body.area_id is not None and body.area_id != reference["area_id"]:
+                await cur.execute(
+                    "SELECT area_id,max_score,name AS area_name,grade FROM certification_areas WHERE area_id=%s AND year_id=%s FOR UPDATE",
+                    (body.area_id, reference["year_id"]),
+                )
+                target_area = await cur.fetchone()
+                if not target_area:
+                    raise AppException(ErrorCode.NOT_FOUND, "대상 인증 영역을 찾을 수 없습니다.")
+                if (
+                    area.get("grade") not in (None, 0)
+                    and target_area.get("grade") not in (None, 0)
+                    and int(area["grade"]) != int(target_area["grade"])
+                ):
+                    raise AppException(ErrorCode.VALIDATION_ERROR, "같은 학년의 인증 영역으로만 이동할 수 있습니다.")
+                effective_area = target_area
             try:
                 config = previous["rule_config"]
                 if isinstance(config, str):
@@ -58,21 +74,21 @@ async def update_criteria_item(conn, actor, item_id, body, ip_address):
                     validate_rule_config(updated["rule_config"], updated["scoring_type"])
             except (ValueError, KeyError) as exc:
                 raise AppException(ErrorCode.VALIDATION_ERROR, "평가 항목의 배점 규칙을 확인하세요.") from exc
-            if updated["max_score"] is not None and updated["max_score"] > area["max_score"]:
+            if updated["max_score"] is not None and updated["max_score"] > effective_area["max_score"]:
                 raise AppException(ErrorCode.VALIDATION_ERROR, "영역 배점 상한을 초과했습니다.")
             if body.scoring_type is not None and int(updated["scoring_type"]) != int(previous["scoring_type"]):
                 new_type = int(updated["scoring_type"])
                 if new_type not in (SCORING_TYPE_FIXED, SCORING_TYPE_LOOKUP_TABLE, SCORING_TYPE_HOURLY_ACCUMULATED) or (
                     new_type == SCORING_TYPE_HOURLY_ACCUMULATED
-                    and not is_designated_hourly_item(area.get("area_name"), updated["name"])
+                    and not is_designated_hourly_item(effective_area.get("area_name"), updated["name"])
                 ):
                     raise AppException(
                         ErrorCode.VALIDATION_ERROR,
                         "일반 세부 항목은 고정점수형 또는 구간/등급표 환산만 사용할 수 있습니다. 시간비례 누적은 봉사시간 항목에만 사용할 수 있습니다.",
                     )
-            if (body.name is not None or body.scoring_type is not None) and (
+            if (body.name is not None or body.scoring_type is not None or body.area_id is not None) and (
                 int(updated["scoring_type"]) == SCORING_TYPE_HOURLY_ACCUMULATED
-                and not is_designated_hourly_item(area.get("area_name"), updated["name"])
+                and not is_designated_hourly_item(effective_area.get("area_name"), updated["name"])
             ):
                 raise AppException(
                     ErrorCode.VALIDATION_ERROR,
@@ -87,11 +103,14 @@ async def update_criteria_item(conn, actor, item_id, body, ip_address):
                 )
                 if await cur.fetchone():
                     raise AppException(ErrorCode.CONFLICT, "인정된 실적이 연결된 항목의 이름과 배점 규칙은 변경할 수 없습니다.")
+            area_changed = body.area_id is not None and body.area_id != reference["area_id"]
             config_json = json.dumps(updated["rule_config"], ensure_ascii=False) if updated["rule_config"] is not None else None
             await cur.execute(
-                """UPDATE evaluation_items SET name=%s,max_score=%s,scoring_type=%s,rule_config=%s,is_active=%s
+                """UPDATE evaluation_items
+                SET area_id=%s,group_id=CASE WHEN %s THEN NULL ELSE group_id END,
+                    name=%s,max_score=%s,scoring_type=%s,rule_config=%s,is_active=%s
                 WHERE item_id=%s""",
-                (updated["name"], updated["max_score"], updated["scoring_type"], config_json,
+                (updated["area_id"], area_changed, updated["name"], updated["max_score"], updated["scoring_type"], config_json,
                  bool(updated["is_active"]), item_id),
             )
             result = CriteriaItemUpdated(

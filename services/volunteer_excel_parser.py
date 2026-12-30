@@ -310,13 +310,15 @@ def _parse_neis_volunteer_sheet(rows: list[tuple]):
 def _parse_standard_volunteer_sheet(rows: list[tuple]):
     if not rows:
         raise AppException(ErrorCode.VALIDATION_ERROR, "표준 봉사 업로드 템플릿 헤더가 필요합니다.")
-    header = rows[0]
-    if header is None or tuple(header[:6]) != HEADERS[:6] or tuple(header) != HEADERS[: len(header)]:
+    header = tuple(rows[0]) if rows[0] is not None else ()
+    while header and _is_blank(header[-1]):
+        header = header[:-1]
+    if not header or tuple(header[:6]) != HEADERS[:6] or header != HEADERS[: len(header)]:
         raise AppException(ErrorCode.VALIDATION_ERROR, "표준 봉사 업로드 템플릿 헤더가 필요합니다.")
     valid, errors = [], []
     total = 0
     for rownum, values in enumerate(rows[1:], 2):
-        if not any(v is not None for v in values):
+        if all(_is_blank(v) for v in values):
             continue
         total += 1
         if total > 500:
@@ -342,7 +344,7 @@ def _parse_standard_volunteer_sheet(rows: list[tuple]):
 
 
 def parse_excel(path: Path):
-    validate_xlsx_workbook_limits(path, max_sheets=1, max_rows=2000, max_cols=15, max_total_cells=30000)
+    validate_xlsx_workbook_limits(path, max_sheets=1, max_rows=2000, max_cols=100, max_total_cells=100_000)
     try:
         with ZipFile(path) as archive:
             for entry in archive.infolist():
@@ -369,7 +371,7 @@ def parse_excel(path: Path):
         wb.close()
     if _is_neis_volunteer_sheet(rows):
         return _parse_neis_volunteer_sheet(rows)
-    if len(rows) > 501 or any(len(row) > 9 for row in rows):
+    if len(rows) > 501 or any(any(not _is_blank(cell) for cell in row[9:]) for row in rows):
         raise AppException(ErrorCode.VALIDATION_ERROR)
     return _parse_standard_volunteer_sheet(rows)
 

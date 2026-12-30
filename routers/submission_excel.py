@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from core.authorization import Actor, require_delegated_permission
+from core.authorization import Actor, require_roles
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
@@ -17,7 +17,7 @@ from services.submission_excel import parse_submission_excel
 from services.teacher_direct_grant import grant_direct
 
 router = APIRouter(tags=["Part B - Submissions"])
-require_excel_upload = require_delegated_permission("EXCEL_UPLOAD")
+require_excel_upload = require_roles("teacher", "admin")
 ROW_ERRORS = {ErrorCode.USER_NOT_FOUND, ErrorCode.INVALID_SCORE, ErrorCode.VALIDATION_ERROR,
               ErrorCode.EVALUATION_PERIOD_CLOSED}
 

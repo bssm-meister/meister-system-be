@@ -3,6 +3,7 @@ from asyncmy.cursors import DictCursor
 from core.exceptions import AppException, ErrorCode
 from services.calculator import calculate_student_certification, round_decimal
 from services.thresholds import load_thresholds
+from services.volunteer_criteria import read_limits
 
 
 async def resolve_annual_year(conn, year):
@@ -81,19 +82,34 @@ async def load_annual_status(conn, student_id, year):
         if has_personality_area:
             await cur.execute(
                 """SELECT absence_unexcused,tardy_unexcused,early_leave_unexcused,result_unexcused
-                FROM student_attendance WHERE student_id=%s AND year_id=%s""",
+                FROM student_attendance WHERE student_id=%s AND year_id=%s
+                ORDER BY updated_at DESC, attendance_id DESC LIMIT 1""",
                 (student_id, year_id),
             )
             attendance_records = await cur.fetchall()
 
     thresholds = await load_thresholds(conn, record["year"], grade)
+    limits = await read_limits(conn, year_id) if has_personality_area else {}
     return annual_status(
         record, areas, submissions, merits, policy, groups, hours, thresholds,
         attendance_records=attendance_records,
+        volunteer_max_hours=limits.get(f"grade_{grade}_goal_hours") if has_personality_area else None,
     )
 
 
-def annual_status(record, areas, submissions, merits, policy, groups, hours, thresholds, *, attendance_records=None):
+def annual_status(
+    record,
+    areas,
+    submissions,
+    merits,
+    policy,
+    groups,
+    hours,
+    thresholds,
+    *,
+    attendance_records=None,
+    volunteer_max_hours=None,
+):
     """Shared calculation for an individual student and a prefetched school cohort."""
     grade = record["grade"]
     ratios = {row["area_id"]: float(row["ratio_pct"] or 0) for row in areas}
@@ -103,6 +119,7 @@ def annual_status(record, areas, submissions, merits, policy, groups, hours, thr
         policy=policy, item_groups=groups, student_grade=grade,
         thresholds_by_area={row["area_id"]: row for row in thresholds}, strict_thresholds=True,
         volunteer_hours=hours if has_personality_area else None,
+        volunteer_max_hours=volunteer_max_hours,
         attendance_records=attendance_records if has_personality_area else None,
         apply_operating_plan_personality_rules=has_personality_area,
     )

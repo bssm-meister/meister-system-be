@@ -7,6 +7,7 @@ from services.calculator import SCORING_TYPE_NAMES, _resolve_rule_type
 
 
 class CriteriaItemUpdate(StrictBaseModel):
+    area_id: StrictInt | None = Field(default=None, ge=1, le=2147483647)
     name: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"\S")
     max_score: Decimal | None = Field(default=None, ge=0, le=999.99, max_digits=5, decimal_places=2)
     scoring_type: StrictInt | str | None = None

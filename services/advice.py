@@ -248,11 +248,17 @@ async def volunteer_totals(cur, year_id, sid=None, grade=None, class_no=None):
 DEFAULT_VOLUNTEER_GOAL_HOURS = 85.0
 
 
-async def volunteer_goal(cur, year_id: int) -> float:
-    await cur.execute("SELECT graduation_goal_hours FROM volunteer_criteria WHERE year_id=%s LIMIT 1", (year_id,))
+async def volunteer_goal(cur, year_id: int, grade: int | None = None) -> float:
+    await cur.execute(
+        "SELECT graduation_goal_hours, grade_1_goal_hours, grade_2_goal_hours, grade_3_goal_hours FROM volunteer_criteria WHERE year_id=%s LIMIT 1",
+        (year_id,),
+    )
     row = await cur.fetchone()
-    if row and row.get("graduation_goal_hours") is not None:
-        return float(row["graduation_goal_hours"])
+    if row:
+        if grade in (1, 2, 3) and row.get(f"grade_{grade}_goal_hours") is not None:
+            return float(row[f"grade_{grade}_goal_hours"])
+        if row.get("graduation_goal_hours") is not None:
+            return float(row["graduation_goal_hours"])
     return DEFAULT_VOLUNTEER_GOAL_HOURS
 
 

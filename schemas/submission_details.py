@@ -15,6 +15,7 @@ class SubmissionLogView(BaseModel):
     old_score: Decimal | None
     new_score: Decimal | None
     comment: str | None
+    modifier_name: str | None = None
     created_at: datetime
 
     @field_validator("created_at", mode="after")
@@ -46,8 +47,17 @@ class SubmissionDetailView(BaseModel):
     approval_stage: str
     granted_score: Decimal | None
     teacher_comment: str | None
+    reviewer_name: str | None = None
+    reviewed_at: datetime | None = None
     version: int
     logs: list[SubmissionLogView]
+
+    @field_validator("reviewed_at", mode="after")
+    @classmethod
+    def kst_reviewed_at(cls, value):
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC).astimezone(KST) if value.tzinfo is None else value.astimezone(KST)
 
     @field_serializer("granted_score", when_used="json")
     def score_number(self, value):

@@ -915,3 +915,76 @@ async def test_r1_4_student_submission_create_blocks_volunteer_item(monkeypatch,
         assert res.json()["code"] == "FORBIDDEN"
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_patch_criteria_item_allows_moving_area_within_same_year(monkeypatch, redis_wrapper):
+    admin = Actor(uuid="admin-u", id="admin01", name="관리자", role="admin", role_code=2)
+    monkeypatch.setattr(item_update_svc, "record_audit_log", AsyncMock())
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: admin)
+    monkeypatch.setitem(app.dependency_overrides, get_redis, lambda: redis_wrapper)
+    try:
+        prev = {
+            "item_id": 10,
+            "area_id": 3,
+            "name": "전공 자격증",
+            "max_score": Decimal(30),
+            "scoring_type": 1,
+            "rule_config": {"type": "FIXED", "score": 30},
+            "is_active": True,
+            "is_temporary": False,
+        }
+        conn, cur = MagicMock(), MagicMock(lastrowid=99)
+        conn.autocommit = AsyncMock()
+        conn.commit = AsyncMock()
+        conn.rollback = AsyncMock()
+        cur.execute = AsyncMock()
+        cur.fetchone = AsyncMock(
+            side_effect=[
+                {"year_id": 1, "area_id": 3},
+                {"status": "ACTIVE"},
+                {"area_id": 3, "max_score": Decimal(80), "area_name": "인성/직업의식", "grade": 2},
+                prev,
+                {"area_id": 2, "max_score": Decimal(100), "area_name": "전문기술역량", "grade": 2},
+                None,  # no approved submissions
+            ]
+        )
+        conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
+        conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
+        app.dependency_overrides[get_db] = lambda: conn
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            res = await client.patch("/api/v2/criteria/items/10", json={"area_id": 2})
+        assert res.status_code == 200, res.text
+        assert res.json()["data"]["area_id"] == 2
+        update_calls = [c for c in cur.execute.await_args_list if "UPDATE evaluation_items" in c.args[0]]
+        assert update_calls and update_calls[0].args[1][1] is True
+
+        # 대상 영역이 없으면 404
+        cur.fetchone = AsyncMock(
+            side_effect=[
+                {"year_id": 1, "area_id": 3},
+                {"status": "ACTIVE"},
+                {"area_id": 3, "max_score": Decimal(80), "area_name": "인성/직업의식", "grade": 2},
+                prev,
+                None,
+            ]
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            res_missing = await client.patch("/api/v2/criteria/items/10", json={"area_id": 999})
+        assert res_missing.status_code == 404
+
+        # 대상 영역 배점 상한 초과 시 400
+        cur.fetchone = AsyncMock(
+            side_effect=[
+                {"year_id": 1, "area_id": 3},
+                {"status": "ACTIVE"},
+                {"area_id": 3, "max_score": Decimal(80), "area_name": "인성/직업의식", "grade": 2},
+                prev,
+                {"area_id": 4, "max_score": Decimal(20), "area_name": "외국어 능력", "grade": 2},
+            ]
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            res_cap = await client.patch("/api/v2/criteria/items/10", json={"area_id": 4})
+        assert res_cap.status_code == 400
+    finally:
+        app.dependency_overrides.clear()

@@ -2,7 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 
-from core.authorization import Actor, require_delegated_permission, require_roles
+from core.authorization import Actor, require_roles
 from core.circuit_breaker import StrictRedisWrapper
 from core.database import get_db, get_redis
 from core.exceptions import AppException, ErrorCode
@@ -21,7 +21,7 @@ from services import neis_attendance, neis_grades
 from services.neis_excel_parser import MAX_NEIS_EXCEL_BYTES
 
 router = APIRouter(tags=["Part B - NEIS Excel"])
-require_excel_upload = require_delegated_permission("EXCEL_UPLOAD")
+require_excel_upload = require_roles("teacher", "admin")
 
 
 async def _read_xlsx_upload(file: UploadFile) -> bytes:
