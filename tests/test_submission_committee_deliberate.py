@@ -20,7 +20,7 @@ def database():
         "version": 1, "granted_score": 20, "activity_date": date(2026, 4, 1),
         "grade": 2, "year_id": 1, "year_status": "ACTIVE",
     }
-    cur.fetchone = AsyncMock(side_effect=[{"year_id": 1}, {"status": "ACTIVE"}, row])
+    cur.fetchone = AsyncMock(side_effect=[{"year_id": 1, "version": 1}, {"status": "ACTIVE"}, row])
     cur.test_row = row
     conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
     conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -91,7 +91,7 @@ async def test_rejection_in_closed_month_is_blocked():
     conn, cur = database()
     cur.test_row["grade"] = 3
     row = cur.test_row
-    cur.fetchone.side_effect = [{"year_id": 1}, {"status": "ACTIVE"}, row, {"is_closed": True}]
+    cur.fetchone.side_effect = [{"year_id": 1, "version": 1}, {"status": "ACTIVE"}, row, {"is_closed": True}]
     with pytest.raises(AppException) as error:
         await deliberate(conn, "REJECTED")
     assert error.value.error_code == ErrorCode.EVALUATION_PERIOD_CLOSED

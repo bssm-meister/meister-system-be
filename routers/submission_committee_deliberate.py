@@ -55,9 +55,10 @@ async def committee_deliberate(
         async with conn.cursor(cursor=DictCursor) as cur:
             # Lock all academic years first, in ID order, before locking submissions.
             year_ids = set()
+            observed = {}
             for submission_id in sorted(body.submission_ids):
                 await cur.execute(
-                    """SELECT COALESCE(s.activity_year_id,a.year_id) AS year_id
+                    """SELECT COALESCE(s.activity_year_id,a.year_id) AS year_id,s.version
                     FROM submissions s JOIN evaluation_items i ON i.item_id=s.item_id
                     JOIN certification_areas a ON a.area_id=i.area_id
                     WHERE s.submission_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE""",
@@ -67,6 +68,7 @@ async def committee_deliberate(
                 if not reference:
                     raise AppException(ErrorCode.SUBMISSION_NOT_FOUND)
                 year_ids.add(reference["year_id"])
+                observed[submission_id] = (reference["year_id"], reference["version"])
             for year_id in sorted(year_ids):
                 await cur.execute("SELECT status FROM academic_years WHERE year_id=%s FOR SHARE", (year_id,))
                 year = await cur.fetchone()
@@ -90,8 +92,10 @@ async def committee_deliberate(
                 row = await cur.fetchone()
                 if not row:
                     raise AppException(ErrorCode.SUBMISSION_NOT_FOUND)
-                if row["year_id"] not in year_ids:
+                if row["year_id"] != observed[submission_id][0]:
                     raise AppException(ErrorCode.CONFLICT, "활동 학년도가 변경되었습니다.")
+                if row["version"] != observed[submission_id][1]:
+                    raise AppException(ErrorCode.CONFLICT, "심의 중 제출 내용이 변경되었습니다. 다시 확인하세요.")
                 if row["year_status"] == "CLOSED":
                     raise AppException(ErrorCode.INACTIVE_YEAR)
                 if row["status_code"] != 3 or row["approval_stage"] != "TEACHER_CONFIRMED":
