@@ -274,3 +274,201 @@ async def test_confirm_attendance_deducts_early_leave_and_result(monkeypatch):
     )
     assert result.granted_count == 1
     assert grant.await_args.args[2].score == Decimal("7.00")
+
+
+async def test_confirm_attendance_overwrites_year_records_without_semester_split(monkeypatch):
+    executed_sqls: list[tuple[str, tuple]] = []
+
+    async def _track_execute(sql, params=()):
+        executed_sqls.append((sql, params))
+
+    conn = MagicMock()
+    conn.autocommit = AsyncMock()
+    conn.commit = AsyncMock()
+    conn.rollback = AsyncMock()
+    cur = MagicMock()
+    cur.execute = AsyncMock(side_effect=_track_execute)
+    cur.fetchall = AsyncMock(
+        return_value=[
+            {"student_id": 101, "student_uid": "20261301", "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
+        ]
+    )
+    conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
+    conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    store: dict[str, str] = {}
+    redis = MagicMock()
+    redis.setex = AsyncMock(side_effect=lambda k, ttl, v: store.__setitem__(k, v))
+
+    monkeypatch.setattr(neis_attendance, "academic_year", AsyncMock(return_value={"year_id": 1, "year": 2026}))
+    actor = SimpleNamespace(uuid="admin-u", role="admin", teachers_id=None, delegated_permissions=[])
+
+    # Even if semester=2 is passed by an older client, preview normalizes to 1
+    preview = await neis_attendance.preview_attendance(
+        conn, actor, redis, _build_attendance_xlsx(), semester=2, year=2026
+    )
+    assert preview.semester == 1
+
+    monkeypatch.setattr(
+        neis_attendance,
+        "consume_one_time_key",
+        AsyncMock(return_value=store.pop(f"neis_att_preview:{preview.preview_token}")),
+    )
+    monkeypatch.setattr(neis_attendance, "record_audit_log", AsyncMock())
+
+    result = await neis_attendance.confirm_attendance(
+        conn,
+        actor,
+        redis,
+        AttendanceConfirm(preview_token=preview.preview_token, score_mode="NONE"),
+        "127.0.0.1",
+    )
+    assert result.semester == 1
+    assert result.saved_count == 1
+
+    delete_calls = [args for sql, args in executed_sqls if "DELETE FROM student_attendance" in sql]
+    insert_calls = [args for sql, args in executed_sqls if "INSERT INTO student_attendance" in sql]
+    assert delete_calls == [(101, 1)]
+    assert len(insert_calls) == 1
+    assert insert_calls[0][0:3] == (101, 1, 1)
+
+
+async def test_cumulative_status_deduplicates_attendance_by_year(monkeypatch):
+    from services import student_cumulative_status
+
+    class _FakeCur:
+        def __init__(self):
+            self._idx = 0
+
+        async def execute(self, sql, params=()):
+            self._last_sql = sql
+
+        async def fetchall(self):
+            sql = self._last_sql
+            if "FROM student_academic_records" in sql:
+                return [{"year_id": 1, "year": 2026, "grade": 2, "class_no": 1, "number": 1, "name": "홍길동"}]
+            if "FROM certification_areas" in sql:
+                return [
+                    {"area_id": 1, "name": "직업기초능력", "max_score": Decimal(40)},
+                    {"area_id": 2, "name": "전문기술역량", "max_score": Decimal(120)},
+                    {"area_id": 3, "name": "인성/직업의식", "max_score": Decimal(80)},
+                    {"area_id": 4, "name": "인문학적 소양", "max_score": Decimal(80)},
+                    {"area_id": 5, "name": "외국어 능력", "max_score": Decimal(80)},
+                ]
+            if "FROM evaluation_item_groups" in sql:
+                return []
+            if "FROM evaluation_submissions" in sql:
+                return []
+            if "FROM merit_demerit_records" in sql:
+                return []
+            if "FROM volunteer_records" in sql:
+                return []
+            if "FROM student_attendance" in sql:
+                # Simulate legacy DB having 2 rows for year_id=1 (ordered newest first)
+                return [
+                    {"year_id": 1, "absence_unexcused": 1, "tardy_unexcused": 0, "early_leave_unexcused": 0, "result_unexcused": 0},
+                    {"year_id": 1, "absence_unexcused": 5, "tardy_unexcused": 0, "early_leave_unexcused": 0, "result_unexcused": 0},
+                ]
+            return []
+
+        async def fetchone(self):
+            return None
+
+    conn = MagicMock()
+    conn.cursor.return_value.__aenter__ = AsyncMock(return_value=_FakeCur())
+    conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    monkeypatch.setattr(student_cumulative_status, "load_thresholds", AsyncMock(return_value=[]))
+    captured: dict[str, object] = {}
+
+    def _fake_calc(*args, **kwargs):
+        captured["attendance_records"] = kwargs.get("attendance_records")
+        return {
+            "totalScore": 0.0,
+            "areas": [],
+            "activeDemerits": 0.0,
+            "netDemeritsExact": 0.0,
+            "canPrintEvaluation": False,
+            "graduationCertEligible": False,
+            "requiredVolunteerHours": 85.0,
+            "cumulativeVolunteerHours": 0.0,
+            "volunteerRequirementMet": False,
+            "demeritRequirementMet": True,
+        }
+
+    monkeypatch.setattr(student_cumulative_status, "calculate_cumulative_certification", _fake_calc)
+    records = [{"year_id": 1, "year": 2026, "grade": 2, "class_no": 1, "number": 1, "name": "홍길동"}]
+    await student_cumulative_status.load_cumulative_status(conn, 101, records, include_yearly_summary=False)
+    assert len(captured["attendance_records"]) == 1
+    assert captured["attendance_records"][0]["absence_unexcused"] == 1
+
+
+async def test_list_attendance_deduplicates_legacy_semesters_when_semester_omitted():
+    cur = MagicMock()
+    cur.execute = AsyncMock()
+    cur.fetchone = AsyncMock(return_value={"year_id": 1, "year": 2026})
+    cur.fetchall = AsyncMock(
+        return_value=[
+            {
+                "attendance_id": 20,
+                "student_id": 101,
+                "student_uid": "20261301",
+                "student_name": "강승곤",
+                "year": 2026,
+                "semester": 2,
+                "grade": 1,
+                "class_no": 3,
+                "number": 1,
+                "school_days": 159,
+                "absence_illness": 0,
+                "absence_unexcused": 1,
+                "absence_other": 0,
+                "tardy_illness": 0,
+                "tardy_unexcused": 0,
+                "tardy_other": 0,
+                "early_leave_illness": 0,
+                "early_leave_unexcused": 0,
+                "early_leave_other": 0,
+                "result_illness": 0,
+                "result_unexcused": 0,
+                "result_other": 0,
+                "remarks": None,
+                "updated_at": None,
+            },
+            {
+                "attendance_id": 10,
+                "student_id": 101,
+                "student_uid": "20261301",
+                "student_name": "강승곤",
+                "year": 2026,
+                "semester": 1,
+                "grade": 1,
+                "class_no": 3,
+                "number": 1,
+                "school_days": 93,
+                "absence_illness": 0,
+                "absence_unexcused": 0,
+                "absence_other": 0,
+                "tardy_illness": 0,
+                "tardy_unexcused": 0,
+                "tardy_other": 0,
+                "early_leave_illness": 0,
+                "early_leave_unexcused": 0,
+                "early_leave_other": 0,
+                "result_illness": 0,
+                "result_unexcused": 0,
+                "result_other": 0,
+                "remarks": None,
+                "updated_at": None,
+            },
+        ]
+    )
+    conn = MagicMock()
+    conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
+    conn.cursor.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    admin_actor = SimpleNamespace(uuid="admin-u", role="admin")
+    rows = await neis_attendance.list_attendance(conn, admin_actor, year=2026)
+    assert len(rows) == 1
+    assert rows[0].attendance_id == 20
+    assert rows[0].school_days == 159

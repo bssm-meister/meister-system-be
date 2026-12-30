@@ -273,8 +273,11 @@ async def test_r6_delegated_routes_and_import_permission_behavior(
     async def database():
         yield db_conn
 
+    async def fake_redis():
+        yield redis_wrapper
+
     app.dependency_overrides[get_db] = lambda: db_conn
-    app.dependency_overrides[get_redis] = lambda: redis_wrapper
+    app.dependency_overrides[get_redis] = fake_redis
     app.dependency_overrides[get_plan_database] = lambda: database
     try:
         async with httpx.AsyncClient(
@@ -299,12 +302,36 @@ async def test_r6_delegated_routes_and_import_permission_behavior(
             )
             assert r_cd.status_code == 403
 
-            r_neis = await client.post(
+            r_vol_excel = await client.post(
+                "/api/v2/volunteer/records/upload-excel",
+                headers={"Authorization": f"Bearer {normal_tok}"},
+                files={"file": ("vol.xlsx", b"dummy", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"source_type": "1365"},
+            )
+            assert r_vol_excel.status_code == 403
+
+            # 성적·출결·실적 일괄 업로드는 일반교사도 접근 가능 (403 아님)
+            r_neis_normal = await client.post(
                 "/api/v2/attendance/neis/preview",
                 headers={"Authorization": f"Bearer {normal_tok}"},
                 files={"file": ("att.xlsx", b"dummy", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
             )
-            assert r_neis.status_code == 403
+            assert r_neis_normal.status_code != 403
+
+            r_grade_normal = await client.post(
+                "/api/v2/submissions/neis-grade/preview",
+                headers={"Authorization": f"Bearer {normal_tok}"},
+                files={"file": ("grade.xlsx", b"dummy", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            assert r_grade_normal.status_code != 403
+
+            r_sub_excel_normal = await client.post(
+                "/api/v2/submissions/excel",
+                headers={"Authorization": f"Bearer {normal_tok}"},
+                files={"file": ("sub.xlsx", b"dummy", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"item_id": "1"},
+            )
+            assert r_sub_excel_normal.status_code != 403
 
             # 2) 부담임은 teacher_delegated_permissions 행이 없어도 권한 통과 (403 아님)
             r_bc_ok = await client.post(
@@ -321,12 +348,13 @@ async def test_r6_delegated_routes_and_import_permission_behavior(
             )
             assert r_cd_ok.status_code != 403
 
-            r_neis_ok = await client.post(
-                "/api/v2/attendance/neis/preview",
+            r_vol_excel_ok = await client.post(
+                "/api/v2/volunteer/records/upload-excel",
                 headers={"Authorization": f"Bearer {assistant_tok}"},
-                files={"file": ("att.xlsx", b"dummy", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                files={"file": ("vol.xlsx", b"dummy", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"source_type": "1365"},
             )
-            assert r_neis_ok.status_code != 403
+            assert r_vol_excel_ok.status_code != 403
     finally:
         app.dependency_overrides.clear()
 

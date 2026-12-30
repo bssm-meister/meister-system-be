@@ -3,7 +3,6 @@ from datetime import datetime
 from asyncmy.cursors import DictCursor
 
 from core.audit import record_audit_log
-from core.authorization import HOMEROOM_POSITIONS
 from core.database import restore_autocommit_or_close, rollback_or_close
 from core.exceptions import AppException, ErrorCode
 from schemas.common import KST
@@ -16,14 +15,7 @@ async def grant_direct(
     conn, actor, body, ip_address, *, activity_date=None, comment=None, allow_temporary=True, expected_year_id=None, excel_import=False,
 ):
     if excel_import:
-        if actor.role != "admin" and not (
-            actor.role == "teacher"
-            and actor.teachers_id is not None
-            and (
-                getattr(actor, "position", None) in HOMEROOM_POSITIONS
-                or "EXCEL_UPLOAD" in getattr(actor, "delegated_permissions", ())
-            )
-        ):
+        if actor.role != "admin" and not (actor.role == "teacher" and actor.teachers_id is not None):
             raise AppException(ErrorCode.FORBIDDEN)
         allow_temporary = False
     elif actor.role != "teacher" or actor.teachers_id is None:

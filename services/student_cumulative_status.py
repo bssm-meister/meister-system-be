@@ -4,6 +4,7 @@ from core.exceptions import AppException, ErrorCode
 from services.calculator import calculate_cumulative_certification
 from services.student_annual_status import load_annual_status
 from services.thresholds import load_thresholds
+from services.volunteer_criteria import goal_for_grade, read_limits
 
 
 async def cumulative_record(conn, student_id, *, through_year=None):
@@ -81,16 +82,27 @@ async def load_cumulative_status(conn, student_id, records, *, include_yearly_su
         attendance_records = None
         if has_personality_area:
             await cur.execute(
-                """SELECT absence_unexcused,tardy_unexcused,early_leave_unexcused,result_unexcused
-                FROM student_attendance WHERE student_id=%s AND year_id IN (%s,%s,%s)""",
+                """SELECT year_id,absence_unexcused,tardy_unexcused,early_leave_unexcused,result_unexcused
+                FROM student_attendance WHERE student_id=%s AND year_id IN (%s,%s,%s)
+                ORDER BY year_id, updated_at DESC, attendance_id DESC""",
                 (student_id, *scope),
             )
-            attendance_records = await cur.fetchall()
+            seen_years: set[int] = set()
+            attendance_records = []
+            for row in await cur.fetchall():
+                yid = row.get("year_id")
+                if yid not in seen_years:
+                    seen_years.add(yid)
+                    attendance_records.append(row)
     thresholds = await load_thresholds(conn, reference["year"], 0)
+    limits = await read_limits(conn, reference["year_id"])
+    ref_grade = reference.get("grade")
     result = calculate_cumulative_certification(
         areas, submissions, merits, volunteer, policy=policy, item_groups=groups, strict_thresholds=True,
         thresholds_by_area={row["area_id"]: row for row in thresholds},
-        student_grade=reference.get("grade"),
+        required_volunteer_hours=goal_for_grade(limits, ref_grade),
+        volunteer_max_hours=limits.get(f"grade_{ref_grade}_goal_hours"),
+        student_grade=ref_grade,
         attendance_records=attendance_records,
         apply_operating_plan_personality_rules=has_personality_area,
     )

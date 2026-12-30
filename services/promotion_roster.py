@@ -184,9 +184,11 @@ async def freeze_promotion_source(cur, src_year_id, tgt_year_id, actor_uuid):
     )
     await cur.execute(
         """INSERT INTO volunteer_criteria
-           (year_id,graduation_goal_hours,weekday_daily_cap_hours,weekday_max_special_cap_hours,
+           (year_id,graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
+            weekday_daily_cap_hours,weekday_max_special_cap_hours,
             holiday_daily_cap_hours,assistant_semester_cap_hours)
-           SELECT %s,graduation_goal_hours,weekday_daily_cap_hours,weekday_max_special_cap_hours,
+           SELECT %s,graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
+                  weekday_daily_cap_hours,weekday_max_special_cap_hours,
                   holiday_daily_cap_hours,assistant_semester_cap_hours
            FROM volunteer_criteria WHERE year_id=%s""",
         (tgt_year_id, src_year_id),

@@ -8,6 +8,7 @@ from services.operations import operation, school_year
 from services.partd_dates import kst_today
 from services.student_annual_status import annual_status
 from services.thresholds import load_thresholds
+from services.volunteer_criteria import read_limits
 
 
 async def activity_batch(cur, year_id, students, *, include_attendance=False):
@@ -52,11 +53,13 @@ async def activity_batch(cur, year_id, students, *, include_attendance=False):
             """SELECT a.student_id,a.absence_unexcused,a.tardy_unexcused,a.early_leave_unexcused,a.result_unexcused
             FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$')) ids
             JOIN student_attendance a ON a.student_id=ids.sid
-            WHERE a.year_id=%s""",
+            WHERE a.year_id=%s
+            ORDER BY a.student_id, a.updated_at DESC, a.attendance_id DESC""",
             args,
         )
         for row in await cur.fetchall():
-            attendance[row["student_id"]].append(row)
+            if not attendance[row["student_id"]]:
+                attendance[row["student_id"]].append(row)
     return submissions, merits, hours, attendance
 
 
@@ -97,6 +100,7 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
     )
     policy = await cur.fetchone()
     thresholds = {g: await load_thresholds(conn, year["year"], g) for g in sorted({s["grade"] for s in students})}
+    limits = await read_limits(conn, year_id)
     has_personality_area = any(
         str(a.get("name") or "").strip() == "인성/직업의식"
         for g_areas in areas.values()
@@ -123,6 +127,7 @@ async def cohort(conn, cur, year, grade=None, class_no=None, progress=None):
                     hours.get(sid, 0),
                     thresholds[g],
                     attendance_records=attendance.get(sid),
+                    volunteer_max_hours=limits.get(f"grade_{g}_goal_hours"),
                 )
             )
     return students

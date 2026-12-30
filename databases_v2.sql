@@ -463,13 +463,20 @@ CREATE TABLE volunteer_criteria
 (
  year_id INT NOT NULL PRIMARY KEY,
  graduation_goal_hours DECIMAL(5,2) NOT NULL DEFAULT 85.00,
+ grade_1_goal_hours DECIMAL(5,2) NULL DEFAULT NULL,
+ grade_2_goal_hours DECIMAL(5,2) NULL DEFAULT NULL,
+ grade_3_goal_hours DECIMAL(5,2) NULL DEFAULT NULL,
  weekday_daily_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 2.00,
  weekday_max_special_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 8.00,
  holiday_daily_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 8.00,
  assistant_semester_cap_hours DECIMAL(5,2) NOT NULL DEFAULT 20.00,
  CONSTRAINT fk_volunteer_criteria_year FOREIGN KEY(year_id) REFERENCES academic_years(year_id) ON DELETE CASCADE,
  CONSTRAINT ck_volunteer_criteria_bounds CHECK (
- graduation_goal_hours>0 AND graduation_goal_hours<=999.5 AND weekday_daily_cap_hours>0 AND weekday_daily_cap_hours<=2
+ graduation_goal_hours>0 AND graduation_goal_hours<=999.5
+ AND (grade_1_goal_hours IS NULL OR (grade_1_goal_hours>0 AND grade_1_goal_hours<=999.5))
+ AND (grade_2_goal_hours IS NULL OR (grade_2_goal_hours>0 AND grade_2_goal_hours<=999.5))
+ AND (grade_3_goal_hours IS NULL OR (grade_3_goal_hours>0 AND grade_3_goal_hours<=999.5))
+ AND weekday_daily_cap_hours>0 AND weekday_daily_cap_hours<=2
  AND weekday_max_special_cap_hours>=weekday_daily_cap_hours AND weekday_max_special_cap_hours<=8
  AND holiday_daily_cap_hours>=weekday_daily_cap_hours AND holiday_daily_cap_hours<=8
  AND assistant_semester_cap_hours>0 AND assistant_semester_cap_hours<=20)

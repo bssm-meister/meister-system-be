@@ -40,7 +40,11 @@ async def list_submissions(conn, actor, student_id, year, area_id, status_code, 
             await cur.execute(
                 """SELECT s.submission_id,s.student_id,st.name AS student_name,
                 sar.grade*1000+sar.`class`*100+sar.number AS student_number,a.name AS area_name,i.name AS item_name,
-                s.detail,s.activity_date,ss.description AS status,s.status_code,s.approval_stage,s.granted_score,
+                s.detail,s.achieved_value,s.activity_date,ss.description AS status,s.status_code,s.approval_stage,s.granted_score,
+                s.reviewed_at,
+                COALESCE(art.name, rt.name, rgt.name,
+                    CASE WHEN s.status_code IN (3,4,5,7,8) AND (s.reviewed_at IS NOT NULL OR s.registered_by_uuid IS NOT NULL) THEN '관리자' ELSE NULL END
+                ) AS reviewer_name,
                 s.version,s.created_at,i.item_id,a.area_id
                 FROM submissions s JOIN students st ON st.student_id=s.student_id
                 JOIN users u ON u.uuid=st.uuid
@@ -51,6 +55,9 @@ async def list_submissions(conn, actor, student_id, year, area_id, status_code, 
                 LEFT JOIN student_academic_records sar ON sar.student_id=s.student_id AND sar.year_id=y.year_id
                 LEFT JOIN teacher_yearly_assignments tya ON tya.teacher_id=%s AND tya.year_id=y.year_id
                     AND tya.is_active=TRUE
+                LEFT JOIN teachers rt ON rt.teachers_id=s.reviewer_id
+                LEFT JOIN teachers art ON art.teachers_id=s.appeal_reviewer_id
+                LEFT JOIN teachers rgt ON rgt.uuid=s.registered_by_uuid
                 WHERE COALESCE(s.is_deleted,FALSE)=FALSE AND COALESCE(st.is_deleted,FALSE)=FALSE
                 AND u.is_deleted=FALSE AND (st.retention_until IS NULL OR st.retention_until >= %s)
                 AND (%s IS NULL OR s.student_id=%s) AND (%s IS NULL OR y.year=%s)

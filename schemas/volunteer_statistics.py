@@ -15,6 +15,9 @@ Limit = Annotated[Decimal, Field(gt=0, max_digits=5, decimal_places=2, multiple_
 class CriteriaUpdate(StrictBaseModel):
     year: int = Field(ge=2000, le=2199)
     total_target_hours: Limit = Field(default=GRADUATION_HOURS, le=Decimal("999.5"))
+    grade_1_target_hours: Limit | None = Field(default=None, le=Decimal("999.5"))
+    grade_2_target_hours: Limit | None = Field(default=None, le=Decimal("999.5"))
+    grade_3_target_hours: Limit | None = Field(default=None, le=Decimal("999.5"))
     weekday_max_hours: Limit = Field(default=Decimal(2), le=2)
     weekday_reason_max_hours: Limit = Field(default=Decimal(8), le=8)
     holiday_max_hours: Limit = Field(default=Decimal(8), le=8)
@@ -30,6 +33,9 @@ class CriteriaUpdate(StrictBaseModel):
 class CriteriaView(StrictBaseModel):
     year: int
     graduation_goal_hours: JsonDecimal
+    grade_1_goal_hours: JsonDecimal
+    grade_2_goal_hours: JsonDecimal
+    grade_3_goal_hours: JsonDecimal
     weekday_daily_cap_hours: JsonDecimal
     weekday_max_special_cap_hours: JsonDecimal
     holiday_daily_cap_hours: JsonDecimal

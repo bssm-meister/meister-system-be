@@ -962,6 +962,15 @@ class FakeCursor:
             self._results = [{"student_id": s["student_id"]} for s in db.students if s["student_id"] == sid and not s["is_deleted"]][:1]
             return
 
+        if "SELECT GRADE FROM STUDENT_ACADEMIC_RECORDS WHERE STUDENT_ID = %S AND YEAR_ID = %S" in norm_upper:
+            sid, yid = int(params[0]), int(params[1])
+            self._results = [
+                {"grade": r["grade"]}
+                for r in db.student_academic_records
+                if r["student_id"] == sid and r["year_id"] == yid
+            ][:1]
+            return
+
         if "FROM STUDENT_ACADEMIC_RECORDS SAR JOIN ACADEMIC_YEARS AY" in norm_upper:
             sid = int(params[0])
             yr_map = {y["year_id"]: y for y in db.academic_years}

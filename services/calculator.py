@@ -780,6 +780,7 @@ def calculate_student_certification(
     is_cumulative: bool = False,
     strict_thresholds: bool = False,
     volunteer_hours: Any = None,
+    volunteer_max_hours: Any = None,
     attendance_records: Sequence[dict[str, Any]] | None = None,
     apply_operating_plan_personality_rules: bool = False,
 ) -> dict[str, Any]:
@@ -1154,7 +1155,10 @@ def calculate_student_certification(
             has_attendance_sub = any("출결" in str(m.get("name") or "") for m in submitted_meta)
 
             if not has_volunteer_sub and volunteer_hours is not None:
-                area_raw_score += calculate_volunteer_certification_score(volunteer_hours)
+                area_raw_score += calculate_volunteer_certification_score(
+                    volunteer_hours,
+                    max_hours=volunteer_max_hours if volunteer_max_hours is not None else "80",
+                )
 
             if not has_green_sub:
                 if is_cumulative:
@@ -1327,6 +1331,7 @@ def calculate_cumulative_certification(
     policy: dict[str, Any] | None = None,
     item_groups: dict[int, dict[str, Any]] | None = None,
     required_volunteer_hours: Any = GRADUATION_HOURS,
+    volunteer_max_hours: Any = None,
     strict_thresholds: bool = False,
     student_grade: int | None = None,
     attendance_records: Sequence[dict[str, Any]] | None = None,
@@ -1362,6 +1367,7 @@ def calculate_cumulative_certification(
         is_cumulative=True,
         strict_thresholds=strict_thresholds,
         volunteer_hours=cumulative_hours if apply_operating_plan_personality_rules else None,
+        volunteer_max_hours=volunteer_max_hours,
         attendance_records=attendance_records if apply_operating_plan_personality_rules else None,
         apply_operating_plan_personality_rules=apply_operating_plan_personality_rules,
     )

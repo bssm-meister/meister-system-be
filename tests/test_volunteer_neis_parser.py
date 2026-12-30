@@ -184,6 +184,46 @@ def test_standard_template_backward_compatible_and_keeps_col_limit(tmp_path):
         parse_excel(p_wide)
 
 
+def test_parse_excel_allows_over_15_cols_with_trailing_blanks_and_wide_neis(tmp_path):
+    # 1) 표준 템플릿에 서식용 빈 열(18열까지 None)이 붙어 있어도 정상 파싱
+    p_std_padded = tmp_path / "std_padded.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append((*HEADERS[:6], None, None, None, None, None, None, None, None, None, None, None, None))
+    ws.append(["202600001", "CONF-2", "환경정화", "센터", date(2026, 5, 9), 2] + [None] * 12)
+    wb.save(p_std_padded)
+    wb.close()
+    total, valid, errors = parse_excel(p_std_padded)
+    assert total == 1 and not errors
+    assert isinstance(valid[0][1], ImportRow)
+
+    # 2) 15열을 초과하는 병합·레이아웃 열이 포함된 NEIS 봉사활동상황도 정상 파싱
+    p_neis_wide = tmp_path / "neis_wide.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["학교생활기록부 봉사활동상황"] + [None] * 19)
+    ws.append(["1학년 2반"] + [None] * 19)
+    ws.append(["번호", "성명", "학년", None, "일자 또는 기간", None, "장소 또는 주관기관명", None, "활동내용", None, "시간"] + [None] * 9)
+    ws.append([1, "홍길동", 1, None, "2026.05.09.", None, "(학교)본교", None, "교내 환경정화", None, 2] + [None] * 9)
+    wb.save(p_neis_wide)
+    wb.close()
+    total2, valid2, errors2 = parse_excel(p_neis_wide)
+    assert total2 == 1 and not errors2
+    assert isinstance(valid2[0][1], NeisVolunteerRow)
+
+    # 표준 템플릿에 공백 문자열만 있는 행이 있어도 빈 행으로 무시해야 한다.
+    p_std_ws = tmp_path / "std_ws.xlsx"
+    wb_std_ws = openpyxl.Workbook()
+    ws_std_ws = wb_std_ws.active
+    ws_std_ws.append(list(HEADERS))
+    ws_std_ws.append(["S20260001", "C-2", "환경 정화", "구청", date(2026, 4, 1), 2])
+    ws_std_ws.append(["   ", "", None])
+    wb_std_ws.save(p_std_ws)
+    wb_std_ws.close()
+    total3, valid3, errors3 = parse_excel(p_std_ws)
+    assert total3 == 1 and len(valid3) == 1 and not errors3
+
+
 class NeisImportCursor(AwardCursor):
     async def executemany(self, sql, entries):
         for params in entries:

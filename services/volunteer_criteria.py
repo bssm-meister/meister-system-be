@@ -12,6 +12,9 @@ from services.volunteer_db import plan_transaction
 
 DEFAULTS = {
     "graduation_goal_hours": GRADUATION_HOURS,
+    "grade_1_goal_hours": None,
+    "grade_2_goal_hours": None,
+    "grade_3_goal_hours": None,
     "weekday_daily_cap_hours": Decimal(2),
     "weekday_max_special_cap_hours": Decimal(8),
     "holiday_daily_cap_hours": Decimal(8),
@@ -19,18 +22,48 @@ DEFAULTS = {
 }
 
 
+def goal_for_grade(limits: dict, grade: int | None = None) -> Decimal:
+    """학년별 목표 봉사시간(미설정 시 기본 graduation_goal_hours)을 반환합니다."""
+    if grade in (1, 2, 3):
+        val = limits.get(f"grade_{grade}_goal_hours")
+        if val is not None:
+            return Decimal(str(val))
+    base = limits.get("graduation_goal_hours")
+    return Decimal(str(base)) if base is not None else GRADUATION_HOURS
+
+
+def _to_criteria_view(year: int, limits: dict) -> CriteriaView:
+    base = limits["graduation_goal_hours"]
+    return CriteriaView(
+        year=year,
+        graduation_goal_hours=base,
+        grade_1_goal_hours=limits.get("grade_1_goal_hours") or base,
+        grade_2_goal_hours=limits.get("grade_2_goal_hours") or base,
+        grade_3_goal_hours=limits.get("grade_3_goal_hours") or base,
+        weekday_daily_cap_hours=limits["weekday_daily_cap_hours"],
+        weekday_max_special_cap_hours=limits["weekday_max_special_cap_hours"],
+        holiday_daily_cap_hours=limits["holiday_daily_cap_hours"],
+        assistant_semester_cap_hours=limits["assistant_semester_cap_hours"],
+    )
+
+
 async def read_limits(conn, year_id):
     if year_id is None:
         return dict(DEFAULTS)
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT graduation_goal_hours,weekday_daily_cap_hours,
-            weekday_max_special_cap_hours,holiday_daily_cap_hours,assistant_semester_cap_hours
+            """SELECT graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
+            weekday_daily_cap_hours,weekday_max_special_cap_hours,holiday_daily_cap_hours,assistant_semester_cap_hours
             FROM volunteer_criteria WHERE year_id=%s FOR SHARE""",
             (year_id,),
         )
         row = await cur.fetchone()
-    return row or dict(DEFAULTS)
+    if not row:
+        return dict(DEFAULTS)
+    return {
+        **DEFAULTS,
+        **row,
+    }
 
 
 async def get_criteria(conn, actor, *, year=None, request=None):
@@ -44,7 +77,7 @@ async def get_criteria(conn, actor, *, year=None, request=None):
             row = await cur.fetchone()
         if row is None:
             raise AppException(ErrorCode.NOT_FOUND)
-        result = CriteriaView(year=row["year"], **await read_limits(conn, row["year_id"]))
+        result = _to_criteria_view(row["year"], await read_limits(conn, row["year_id"]))
         await audit_plan(conn, actor, "VOLUNTEER_CRITERIA_READ", row["year_id"], request=request)
         return result
 
@@ -67,6 +100,9 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
             before = await read_limits(conn, year["year_id"])
             values = (
                 payload.total_target_hours,
+                payload.grade_1_target_hours,
+                payload.grade_2_target_hours,
+                payload.grade_3_target_hours,
                 payload.weekday_max_hours,
                 payload.weekday_reason_max_hours,
                 payload.holiday_max_hours,
@@ -74,9 +110,13 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
             )
             await cur.execute(
                 """INSERT INTO volunteer_criteria
-                (year_id,graduation_goal_hours,weekday_daily_cap_hours,weekday_max_special_cap_hours,
-                 holiday_daily_cap_hours,assistant_semester_cap_hours) VALUES (%s,%s,%s,%s,%s,%s)
+                (year_id,graduation_goal_hours,grade_1_goal_hours,grade_2_goal_hours,grade_3_goal_hours,
+                 weekday_daily_cap_hours,weekday_max_special_cap_hours,
+                 holiday_daily_cap_hours,assistant_semester_cap_hours) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON DUPLICATE KEY UPDATE graduation_goal_hours=VALUES(graduation_goal_hours),
+                 grade_1_goal_hours=VALUES(grade_1_goal_hours),
+                 grade_2_goal_hours=VALUES(grade_2_goal_hours),
+                 grade_3_goal_hours=VALUES(grade_3_goal_hours),
                  weekday_daily_cap_hours=VALUES(weekday_daily_cap_hours),
                  weekday_max_special_cap_hours=VALUES(weekday_max_special_cap_hours),
                  holiday_daily_cap_hours=VALUES(holiday_daily_cap_hours),
@@ -92,4 +132,4 @@ async def set_criteria(conn, actor, payload: CriteriaUpdate, *, request=None):
             request=request,
             details={"before": before, "after": after},
         )
-        return CriteriaView(year=year["year"], **after)
+        return _to_criteria_view(year["year"], after)
