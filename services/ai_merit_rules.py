@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 import httpx
+from asyncmy.cursors import DictCursor
 from asyncmy.errors import IntegrityError
 from pydantic import Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -21,6 +22,8 @@ from services.ai_criteria_generator import (
     extract_pdf_text,
 )
 from services.operations import operation, school_year
+from services.volunteer_access import lock_actor
+from services.volunteer_db import plan_database
 
 logger = logging.getLogger(__name__)
 
@@ -93,20 +96,18 @@ async def generate_merit_rules_from_pdf(
     year: int | None = None,
 ) -> GeneratedMeritRulesDraft:
     extracted_pages, extracted_text, warnings = await run_in_threadpool(extract_pdf_text, pdf_bytes)
-    settings = get_settings()
-    if settings.AI_PROVIDER != "openai" or not settings.OPENAI_API_KEY.get_secret_value().strip():
-        raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "AI 기능이 비활성화되어 있습니다.")
+    cfg = get_settings()
+    model = (getattr(cfg, "OPENAI_MODEL", "") or "").strip() or (cfg.AI_MODEL or "").strip() or "gpt-6.1-sol"
+    api_key = (cfg.OPENAI_API_KEY or "").strip()
+    if not api_key:
+        raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "OpenAI API 키가 설정되지 않았습니다.")
 
-    async with operation(actor, ip_address, "AI_MERIT_RULES_PDF_READ", "ACADEMIC_YEAR", year or 0, {"year": year}) as (
-        _,
-        cur,
-    ):
+    async with plan_database() as conn, conn.cursor(cursor=DictCursor) as cur:
+        await lock_actor(conn, actor)
         year_row = await school_year(cur, year)
         year_num = int(year_row["year"])
 
-    model = (getattr(settings, "OPENAI_CRITERIA_MODEL", "") or settings.OPENAI_MODEL).strip() or settings.OPENAI_MODEL
-    timeout = min(max(float(getattr(settings, "OPENAI_TIMEOUT_SECONDS", 60.0)), MIN_AI_TIMEOUT_SECONDS), MAX_AI_TIMEOUT_SECONDS)
-    api_key = settings.OPENAI_API_KEY.get_secret_value().strip()
+    timeout = min(MAX_AI_TIMEOUT_SECONDS, max(float(getattr(cfg, "AI_TIMEOUT_SECONDS", 180.0)), MIN_AI_TIMEOUT_SECONDS))
     system_prompt, user_prompt = _build_merit_prompts(year_num, extracted_text)
 
     try:
