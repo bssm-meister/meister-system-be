@@ -71,6 +71,7 @@ async def mutate_rule(conn, actor, *, payload=None, rule_id=None, delete=False, 
             else ({**old, "is_active": False} if delete else payload.model_dump())
         )
         validate_sign(row["type"], row["points"])
+        hard_deleted = False
         try:
             async with conn.cursor(cursor=DictCursor) as cur:
                 if rule_id is None:
@@ -90,6 +91,22 @@ async def mutate_rule(conn, actor, *, payload=None, rule_id=None, delete=False, 
                         ),
                     )
                     rule_id = int(cur.lastrowid)
+                elif delete:
+                    await cur.execute("SELECT 1 FROM merits WHERE rule_id=%s LIMIT 1", (rule_id,))
+                    used_in_merits = await cur.fetchone()
+                    if not used_in_merits:
+                        await cur.execute(
+                            "DELETE FROM merit_rules WHERE rule_id=%s AND year_id=%s",
+                            (rule_id, year["year_id"]),
+                        )
+                        hard_deleted = True
+                    elif not old["is_active"]:
+                        raise AppException(ErrorCode.CONFLICT, "이미 상벌점 부여에 사용된 규정은 삭제할 수 없습니다.")
+                    else:
+                        await cur.execute(
+                            "UPDATE merit_rules SET is_active=FALSE WHERE rule_id=%s AND year_id=%s",
+                            (rule_id, year["year_id"]),
+                        )
                 else:
                     await cur.execute(
                         """UPDATE merit_rules SET title=%s,type=%s,default_points=%s,
@@ -109,7 +126,7 @@ async def mutate_rule(conn, actor, *, payload=None, rule_id=None, delete=False, 
             if exc.args and exc.args[0] == 1062:
                 raise AppException(ErrorCode.CONFLICT) from exc
             raise
-        after = await fetch_rule(conn, rule_id)
+        after = {**old, "is_active": False} if hard_deleted else await fetch_rule(conn, rule_id)
         await audit_plan(
             conn,
             actor,
