@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
+from secrets import token_urlsafe
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 from asyncmy.cursors import DictCursor
@@ -15,10 +19,18 @@ from core.exceptions import AppException, ErrorCode
 from schemas.common import StrictBaseModel
 from schemas.years import Year
 from services.ai_criteria_generator import (
+    _ACTIVE_JOB_TASKS,
+    _BACKGROUND_TASKS,
     MAX_AI_TIMEOUT_SECONDS,
     MIN_AI_TIMEOUT_SECONDS,
+    WS_TICKET_TTL_SECONDS,
     _call_openai_criteria,
     _extract_json_object,
+    _job_cancel_key,
+    _notify_progress,
+    _notify_user_pdf_job,
+    _write_pdf_job,
+    _ws_ticket_key,
     extract_pdf_text,
 )
 from services.operations import operation, school_year
@@ -94,7 +106,10 @@ async def generate_merit_rules_from_pdf(
     ip_address: str | None,
     pdf_bytes: bytes,
     year: int | None = None,
+    *,
+    progress_cb: Callable[[str, int, str], Awaitable[None]] | None = None,
 ) -> GeneratedMeritRulesDraft:
+    await _notify_progress(progress_cb, "EXTRACTING", 15, "상벌점제 PDF에서 텍스트를 추출하고 있습니다...")
     extracted_pages, extracted_text, warnings = await run_in_threadpool(extract_pdf_text, pdf_bytes)
     cfg = get_settings()
     model = (getattr(cfg, "OPENAI_MODEL", "") or "").strip() or (cfg.AI_MODEL or "").strip() or "gpt-6.1-sol"
@@ -102,6 +117,7 @@ async def generate_merit_rules_from_pdf(
     if not api_key:
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "OpenAI API 키가 설정되지 않았습니다.")
 
+    await _notify_progress(progress_cb, "MATCHING_AREAS", 35, f"학년도 정보를 확인하고 있습니다... ({extracted_pages}페이지 · {len(extracted_text):,}자)")
     async with plan_database() as conn, conn.cursor(cursor=DictCursor) as cur:
         await lock_actor(conn, actor)
         year_row = await school_year(cur, year)
@@ -110,6 +126,7 @@ async def generate_merit_rules_from_pdf(
     timeout = min(MAX_AI_TIMEOUT_SECONDS, max(float(getattr(cfg, "AI_TIMEOUT_SECONDS", 180.0)), MIN_AI_TIMEOUT_SECONDS))
     system_prompt, user_prompt = _build_merit_prompts(year_num, extracted_text)
 
+    await _notify_progress(progress_cb, "CALLING_AI", 60, "AI가 상벌점제 규정표를 분석해 생활규정을 생성하고 있습니다...")
     try:
         content = await _call_openai_criteria(
             api_key=api_key,
@@ -121,6 +138,8 @@ async def generate_merit_rules_from_pdf(
     except (httpx.HTTPError, AppException, ValueError, TypeError, KeyError, IndexError, OSError) as exc:
         logger.warning("AI merit rules PDF generation failed (%s, model=%s)", type(exc).__name__, model)
         raise AppException(ErrorCode.SERVICE_UNAVAILABLE, "AI 생활규정 생성 호출에 실패했습니다.") from exc
+
+    await _notify_progress(progress_cb, "FINALIZING", 85, "생성된 생활규정 항목을 검증하고 있습니다...")
 
     try:
         parsed_json = _extract_json_object(content)
@@ -209,3 +228,147 @@ async def apply_merit_rules(
         details["applied_count"] = applied
         details["skipped_count"] = skipped
     return ApplyGeneratedMeritRulesResponse(applied_count=applied, skipped_count=skipped)
+
+
+async def _run_merit_rules_pdf_job(
+    redis: Any,
+    job_id: str,
+    actor: Any,
+    ip_address: str | None,
+    *,
+    pdf_bytes: bytes,
+    year: int | None,
+) -> None:
+    async def _progress(stage: str, progress: int, message: str) -> None:
+        if await redis.get(_job_cancel_key(job_id)):
+            raise asyncio.CancelledError
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": stage,
+                "progress": progress,
+                "message": message,
+            },
+        )
+
+    try:
+        draft = await generate_merit_rules_from_pdf(
+            actor,
+            ip_address,
+            pdf_bytes,
+            year=year,
+            progress_cb=_progress,
+        )
+        if await redis.get(_job_cancel_key(job_id)):
+            return
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "COMPLETED",
+                "progress": 100,
+                "message": "상벌점제 PDF 기반 생활규정 초안 생성이 완료되었습니다.",
+                "result": draft.model_dump(mode="json"),
+            },
+        )
+        await _notify_user_pdf_job(
+            actor.uuid,
+            "AI 생활규정 초안 생성 완료",
+            f"{draft.year}학년도 상벌점제 PDF 분석이 완료되어 생활규정 초안 {len(draft.rules)}건을 생성했습니다.",
+            job_id,
+        )
+    except asyncio.CancelledError:
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "CANCELLED",
+                "progress": 100,
+                "message": "AI 분석이 중단되었습니다.",
+            },
+        )
+        return
+    except AppException as exc:
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "FAILED",
+                "progress": 100,
+                "message": exc.message,
+                "error": exc.message,
+            },
+        )
+        await _notify_user_pdf_job(actor.uuid, "AI 생활규정 초안 생성 실패", exc.message, job_id)
+    except Exception as exc:
+        logger.exception("Unexpected failure in AI merit rules PDF job %s: %s", job_id, type(exc).__name__)
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "FAILED",
+                "progress": 100,
+                "message": "AI 생활규정 생성 호출에 실패했습니다.",
+                "error": "AI 생활규정 생성 호출에 실패했습니다.",
+            },
+        )
+        await _notify_user_pdf_job(
+            actor.uuid,
+            "AI 생활규정 초안 생성 실패",
+            "AI 생활규정 생성 호출에 실패했습니다.",
+            job_id,
+        )
+
+
+async def start_merit_rules_pdf_job(
+    redis: Any,
+    actor: Any,
+    ip_address: str | None,
+    *,
+    pdf_bytes: bytes,
+    year: int | None = None,
+) -> dict[str, Any]:
+    job_id = str(uuid4())
+    ws_ticket = token_urlsafe(24)
+    await _write_pdf_job(
+        redis,
+        job_id,
+        {
+            "job_id": job_id,
+            "actor_uuid": actor.uuid,
+            "stage": "QUEUED",
+            "progress": 5,
+            "message": "상벌점제 PDF 분석 작업을 준비하고 있습니다...",
+        },
+    )
+    await redis.setex(_ws_ticket_key(ws_ticket), WS_TICKET_TTL_SECONDS, actor.uuid)
+    task = asyncio.create_task(
+        _run_merit_rules_pdf_job(
+            redis,
+            job_id,
+            actor,
+            ip_address,
+            pdf_bytes=pdf_bytes,
+            year=year,
+        )
+    )
+    _BACKGROUND_TASKS.add(task)
+    _ACTIVE_JOB_TASKS[job_id] = task
+
+    def _cleanup(done_task: asyncio.Task[Any]) -> None:
+        _BACKGROUND_TASKS.discard(done_task)
+        _ACTIVE_JOB_TASKS.pop(job_id, None)
+
+    task.add_done_callback(_cleanup)
+    return {"job_id": job_id, "ws_ticket": ws_ticket, "status": "QUEUED"}
