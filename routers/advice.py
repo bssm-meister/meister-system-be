@@ -412,6 +412,26 @@ async def generate_merit_rules_from_pdf(
     return SrFormat.ok(data=result, message="상벌점제 PDF에서 생활규정 초안을 생성했습니다.")
 
 
+@router.post("/merit-rules/from-pdf/jobs", status_code=202)
+async def start_merit_rules_pdf_job(
+    request: Request,
+    file: UploadFile = File(...),
+    year: int | None = Form(default=None, ge=1000, le=9998),
+    actor: Actor = Depends(require_manager),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[dict[str, Any]]:
+    await throttle(request, actor, redis, 10)
+    _, data = await _read_validated_pdf(file)
+    job = await ai_merit_rules.start_merit_rules_pdf_job(
+        redis,
+        actor,
+        get_client_ip(request),
+        pdf_bytes=data,
+        year=year,
+    )
+    return SrFormat.ok(data=job, status_code=202, message="상벌점제 PDF 분석 작업을 시작했습니다.")
+
+
 @router.post("/merit-rules/apply")
 async def apply_generated_merit_rules(
     request: Request,
