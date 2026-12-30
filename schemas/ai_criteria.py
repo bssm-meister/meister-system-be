@@ -30,8 +30,10 @@ class GeneratedCriteriaItemDraft(StrictBaseModel):
     scoring_type: Literal[1, 3, 4]
     requires_evidence: bool = Field(default=True, strict=True)
     rule_config: dict[str, JsonValue] = Field(default_factory=dict)
+    group_name: str | None = Field(default=None, max_length=100)
+    group_max_score: Decimal | None = Field(default=None, ge=0, le=999.99, decimal_places=2, max_digits=5)
 
-    @field_validator("max_score", mode="before")
+    @field_validator("max_score", "group_max_score", mode="before")
     @classmethod
     def _coerce_max_score(cls, value: object) -> object:
         if isinstance(value, bool):
@@ -68,7 +70,21 @@ class GeneratedCriteriaItemApply(StrictBaseModel):
     scoring_type: Literal[1, 3, 4]
     requires_evidence: bool = Field(default=True, strict=True)
     rule_config: dict[str, JsonValue] | None = None
+    group_name: str | None = Field(default=None, max_length=100)
+    group_max_score: Decimal | None = Field(default=None, ge=0, le=999.99, decimal_places=2, max_digits=5)
     is_active: bool = Field(default=True, strict=True)
+
+    @field_validator("group_max_score", mode="before")
+    @classmethod
+    def _coerce_group_max_score(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("그룹 상한에 Boolean을 사용할 수 없습니다.")  # noqa: TRY004 -- Pydantic validates ValueError
+        if isinstance(value, (int, float)):
+            try:
+                return Decimal(str(value))
+            except InvalidOperation as exc:
+                raise ValueError("그룹 상한 수치가 올바르지 않습니다.") from exc
+        return value
 
     @model_validator(mode="after")
     def _validate_scoring_and_rule(self) -> GeneratedCriteriaItemApply:
