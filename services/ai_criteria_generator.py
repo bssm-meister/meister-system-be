@@ -34,8 +34,8 @@ from services.volunteer_db import plan_database
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 50
 MAX_EXTRACTED_CHARS = 30_000
-MAX_AI_TIMEOUT_SECONDS = 120.0
-MIN_AI_TIMEOUT_SECONDS = 60.0
+MAX_AI_TIMEOUT_SECONDS = 240.0
+MIN_AI_TIMEOUT_SECONDS = 180.0
 JOB_TTL_SECONDS = 600
 WS_TICKET_TTL_SECONDS = 120
 
@@ -456,6 +456,15 @@ async def get_pdf_job(redis: Any, job_id: str, actor_uuid: str) -> dict[str, Any
     if data.get("actor_uuid") != actor_uuid:
         return None
     return data
+
+
+async def issue_ws_ticket(redis: Any, job_id: str, actor_uuid: str) -> str | None:
+    job = await get_pdf_job(redis, job_id, actor_uuid)
+    if job is None:
+        return None
+    ws_ticket = token_urlsafe(24)
+    await redis.setex(_ws_ticket_key(ws_ticket), WS_TICKET_TTL_SECONDS, actor_uuid)
+    return ws_ticket
 
 
 async def consume_ws_ticket(redis: Any, ticket: str) -> str | None:

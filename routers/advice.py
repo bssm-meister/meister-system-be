@@ -306,16 +306,28 @@ async def get_criteria_pdf_job(
     )
 
 
+@router.post("/criteria/jobs/{job_id}/ws-ticket")
+async def issue_criteria_pdf_ws_ticket(
+    job_id: str,
+    actor: Actor = Depends(require_school_staff),
+    redis: Any = Depends(get_redis),
+) -> SrFormat[dict[str, str]]:
+    ticket = await ai_criteria_generator.issue_ws_ticket(redis, job_id, actor.uuid)
+    if not ticket:
+        raise AppException(ErrorCode.NOT_FOUND, "분석 작업을 찾을 수 없습니다.")
+    return SrFormat.ok(
+        data={"job_id": job_id, "ws_ticket": ticket},
+        message="WebSocket 연결 티켓을 발급했습니다.",
+    )
+
+
 @router.websocket("/criteria/ws/{job_id}")
 async def criteria_pdf_progress_ws(
     websocket: WebSocket,
     job_id: str,
     ticket: str = Query(min_length=8, max_length=128),
+    redis: Any = Depends(get_redis),
 ) -> None:
-    redis = getattr(websocket.app.state, "redis", None)
-    if redis is None:
-        await websocket.close(code=1011)
-        return
     actor_uuid = await ai_criteria_generator.consume_ws_ticket(redis, ticket)
     if not actor_uuid:
         await websocket.close(code=4401)
@@ -328,7 +340,7 @@ async def criteria_pdf_progress_ws(
     await websocket.accept()
     last_snapshot: tuple[str, int, str] | None = None
     try:
-        for _ in range(500):
+        for _ in range(1000):
             job = await ai_criteria_generator.get_pdf_job(redis, job_id, actor_uuid)
             if job is None:
                 await websocket.close(code=4404)
