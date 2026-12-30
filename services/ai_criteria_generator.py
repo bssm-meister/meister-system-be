@@ -41,6 +41,7 @@ WS_TICKET_TTL_SECONDS = 120
 
 logger = logging.getLogger(__name__)
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_ACTIVE_JOB_TASKS: dict[str, asyncio.Task[Any]] = {}
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 _LEADING_INDEX_RE = re.compile(r"^[①-⑩\d\s.)\]]+")
@@ -147,7 +148,8 @@ def _build_prompts(extracted_text: str, year_num: int, grade: int | None, area_n
         "- scoring_type=4일 때 rule_config는 {\"type\":\"HOURLY_ACCUMULATED\",\"unit_score\":시간당점수,\"max_score\":최대점수} 형식입니다.\n"
         "- target_grade는 0(공통), 1, 2, 3 중 하나입니다.\n"
         "- max_score는 0 이상 999.99 이하 숫자입니다.\n"
-        "- 각 item 객체에는 area_name, name, target_grade, max_score, scoring_type, requires_evidence, rule_config 필드만 포함하세요."
+        "- 각 item 객체에는 area_name, name, target_grade, max_score, scoring_type, requires_evidence, rule_config 필드만 포함하세요.\n"
+        "- warnings에는 관리자 확인이 꼭 필요한 핵심 사항만 간결한 1문장씩 최대 5개 이내로 요약하세요."
     )
     user_prompt = (
         f"대상 학년도: {year_num}학년도\n"
@@ -444,6 +446,10 @@ def _ws_ticket_key(ticket: str) -> str:
     return f"ai_pdf_ws_ticket:{ticket}"
 
 
+def _job_cancel_key(job_id: str) -> str:
+    return f"ai_pdf_job_cancel:{job_id}"
+
+
 async def _write_pdf_job(redis: Any, job_id: str, payload: dict[str, Any]) -> None:
     await redis.setex(_job_key(job_id), JOB_TTL_SECONDS, json.dumps(payload, ensure_ascii=False))
 
@@ -494,6 +500,27 @@ async def _notify_user_pdf_job(
         logger.warning("Failed to record PDF job notification %s: %s", job_id, type(exc).__name__)
 
 
+async def cancel_pdf_job(redis: Any, job_id: str, actor_uuid: str) -> dict[str, Any] | None:
+    job = await get_pdf_job(redis, job_id, actor_uuid)
+    if job is None:
+        return None
+    if job.get("stage") in ("COMPLETED", "FAILED", "CANCELLED"):
+        return job
+    await redis.setex(_job_cancel_key(job_id), JOB_TTL_SECONDS, "1")
+    cancelled_payload = {
+        "job_id": job_id,
+        "actor_uuid": actor_uuid,
+        "stage": "CANCELLED",
+        "progress": 100,
+        "message": "AI 분석이 중단되었습니다.",
+    }
+    await _write_pdf_job(redis, job_id, cancelled_payload)
+    task = _ACTIVE_JOB_TASKS.get(job_id)
+    if task is not None and not task.done():
+        task.cancel()
+    return cancelled_payload
+
+
 async def _run_pdf_job(
     redis: Any,
     job_id: str,
@@ -506,6 +533,8 @@ async def _run_pdf_job(
     grade: int | None,
 ) -> None:
     async def _progress(stage: str, progress: int, message: str) -> None:
+        if await redis.get(_job_cancel_key(job_id)):
+            raise asyncio.CancelledError
         await _write_pdf_job(
             redis,
             job_id,
@@ -528,6 +557,8 @@ async def _run_pdf_job(
             grade=grade,
             progress_cb=_progress,
         )
+        if await redis.get(_job_cancel_key(job_id)):
+            return
         await _write_pdf_job(
             redis,
             job_id,
@@ -546,6 +577,19 @@ async def _run_pdf_job(
             f"{draft.year}학년도 운영계획 PDF 분석이 완료되어 초안 {len(draft.items)}건을 생성했습니다.",
             job_id,
         )
+    except asyncio.CancelledError:
+        await _write_pdf_job(
+            redis,
+            job_id,
+            {
+                "job_id": job_id,
+                "actor_uuid": actor.uuid,
+                "stage": "CANCELLED",
+                "progress": 100,
+                "message": "AI 분석이 중단되었습니다.",
+            },
+        )
+        return
     except AppException as exc:
         await _write_pdf_job(
             redis,
@@ -624,5 +668,11 @@ async def start_pdf_job(
         )
     )
     _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    _ACTIVE_JOB_TASKS[job_id] = task
+
+    def _cleanup(done_task: asyncio.Task[Any]) -> None:
+        _BACKGROUND_TASKS.discard(done_task)
+        _ACTIVE_JOB_TASKS.pop(job_id, None)
+
+    task.add_done_callback(_cleanup)
     return {"job_id": job_id, "ws_ticket": ws_ticket, "status": "QUEUED"}
