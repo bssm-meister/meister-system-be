@@ -158,7 +158,6 @@ async def preview_grades(
             continue
         item = GradePreviewItem(
             student_id=int(match["student_id"]),
-            student_uid=str(match["student_uid"]),
             grade=row["grade"],
             class_no=row["class_no"],
             number=row["number"],

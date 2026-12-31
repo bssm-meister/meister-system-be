@@ -50,7 +50,7 @@ async def _load_class_students(
 ) -> tuple[dict[tuple[int, int, int, str], dict[str, Any]], dict[tuple[int, int, int], str]]:
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT s.student_id, s.student_uid, r.grade, r.class AS class_no, r.number, s.name
+            """SELECT s.student_id, r.grade, r.class AS class_no, r.number, s.name
             FROM students s
             JOIN student_academic_records r ON r.student_id = s.student_id
             JOIN users u ON u.uuid = s.uuid
@@ -109,7 +109,6 @@ async def preview_attendance(
             continue
         item = AttendancePreviewItem(
             student_id=int(match["student_id"]),
-            student_uid=str(match["student_uid"]),
             **row,
         )
         items.append(item)
@@ -336,7 +335,7 @@ async def list_attendance(
 
     where_sql = " AND ".join(conditions)
     query = (
-        "SELECT a.attendance_id, a.student_id, s.student_uid, s.name AS student_name, "
+        "SELECT a.attendance_id, a.student_id, s.name AS student_name, "
         "y.year, a.semester, r.grade, r.class AS class_no, r.number, a.school_days, "
         "a.absence_illness, a.absence_unexcused, a.absence_other, "
         "a.tardy_illness, a.tardy_unexcused, a.tardy_other, "
@@ -369,7 +368,6 @@ async def list_attendance(
         AttendanceRecordView(
             attendance_id=int(row["attendance_id"]),
             student_id=int(row["student_id"]),
-            student_uid=str(row["student_uid"]),
             student_name=str(row["student_name"]),
             year=int(row["year"]),
             semester=int(row["semester"]),

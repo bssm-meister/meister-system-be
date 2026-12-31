@@ -5,6 +5,7 @@ from openpyxl import Workbook, load_workbook
 from pydantic import ValidationError
 
 from core.exceptions import AppException, ErrorCode
+from core.name_utils import parse_student_number, strip_homonym_suffix
 from core.security_utils import (
     DEFAULT_XLSX_PARSE_TIMEOUT_SECONDS,
     contains_excel_formula,
@@ -13,20 +14,35 @@ from core.security_utils import (
 from schemas.promotions import RosterRow
 
 HEADERS = {
-    "학생고유번호": "student_uid",
-    "학생개인번호": "student_uid",
+    "이름": "name",
+    "성명": "name",
+    "현재학년": "current_grade",
+    "현재반": "current_class",
+    "현재번호": "current_number",
+    "학번": "student_number",
+    "현재학번": "student_number",
+    "이메일": "email",
     "학년": "grade",
     "반": "class_no",
     "번호": "number",
     "학과": "department",
 }
-ALLOWED_ROSTER_KEYS = frozenset({"student_uid", "grade", "class_no", "number", "department"})
+ALLOWED_ROSTER_KEYS = frozenset(
+    {
+        "name",
+        "current_grade",
+        "current_class",
+        "current_number",
+        "student_number",
+        "email",
+        "grade",
+        "class_no",
+        "number",
+        "department",
+    }
+)
 IGNORED_PORTFOLIO_HEADERS = frozenset(
     {
-        "이름",
-        "현재학년",
-        "현재반",
-        "현재번호",
         "현재학과",
         "성별",
         "생년월일",
@@ -46,18 +62,18 @@ def build_roster_template_xlsx(students: list[dict] | None = None) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "반편성명단"
+    ws.append(["이름", "현재학년", "현재반", "현재번호", "이메일", "학년", "반", "번호", "학과"])
     if students:
-        ws.append(["학생고유번호", "이름", "현재학년", "현재반", "현재번호", "학년", "반", "번호", "학과"])
         for row in students:
             cur_grade = row.get("grade")
             next_grade = cur_grade + 1 if isinstance(cur_grade, int) and cur_grade in (1, 2) else None
             ws.append(
                 [
-                    row.get("student_uid") or "",
                     row.get("name") or "",
                     cur_grade,
                     row.get("class_no"),
                     row.get("number"),
+                    row.get("email") or "",
                     next_grade,
                     None,
                     None,
@@ -65,14 +81,13 @@ def build_roster_template_xlsx(students: list[dict] | None = None) -> bytes:
                 ]
             )
     else:
-        ws.append(["학생고유번호", "학년", "반", "번호", "학과"])
-        ws.append(["S2026-0001", 2, 1, 1, "소프트웨어개발과"])
+        ws.append(["홍길동", 1, 1, 1, "student@bssm.hs.kr", 2, 1, 1, "소프트웨어개발과"])
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-def parse_roster(data: bytes) -> dict[str, RosterRow]:
+def parse_roster(data: bytes) -> dict[tuple[int, int, int], RosterRow]:
     if not data.startswith(b"PK\x03\x04"):
         raise AppException(ErrorCode.INVALID_FILE_TYPE)
     try:
@@ -91,16 +106,24 @@ def parse_roster(data: bytes) -> dict[str, RosterRow]:
             rows = sheet.iter_rows()
             raw_headers = [c.value.strip() if isinstance(c.value, str) else c.value for c in next(rows)]
             headers = [HEADERS.get(h, h) for h in raw_headers]
-            required = {"student_uid", "grade", "class_no", "number"}
             active_headers = [h for h in headers if h not in IGNORED_PORTFOLIO_HEADERS]
+            active_set = set(active_headers)
+            has_current_seat = {"current_grade", "current_class", "current_number"} <= active_set
+            has_student_number = "student_number" in active_set
+            base_required = {"name", "grade", "class_no", "number"}
             if (
                 len(raw_headers) != len(set(raw_headers))
                 or len(active_headers) != len(set(active_headers))
-                or not required <= set(active_headers) <= ALLOWED_ROSTER_KEYS
+                or not base_required <= active_set <= ALLOWED_ROSTER_KEYS
+                or not (has_current_seat or has_student_number)
             ):
-                raise AppException(ErrorCode.VALIDATION_ERROR, "학생고유번호, 학년, 반, 번호 열을 확인하세요.")
-            roster = {}
+                raise AppException(
+                    ErrorCode.VALIDATION_ERROR,
+                    "이름, 학번(또는 현재학년·현재반·현재번호), 학년, 반, 번호 열을 확인하세요.",
+                )
+            roster: dict[tuple[int, int, int], RosterRow] = {}
             seats = set()
+            seen_emails = set()
             for index, cells in enumerate(rows, 2):
                 check_timeout()
                 if all(c.value is None for c in cells):
@@ -115,24 +138,37 @@ def parse_roster(data: bytes) -> dict[str, RosterRow]:
                     for k, c in zip(headers, cells, strict=False)
                     if k in ALLOWED_ROSTER_KEYS
                 }
-                for field in ("student_uid", "grade", "class_no", "number"):
+                for field in ("current_grade", "current_class", "current_number", "grade", "class_no", "number"):
                     value = values.get(field)
                     if isinstance(value, float) and value.is_integer():
                         values[field] = int(value)
-                if type(values.get("student_uid")) is int:
-                    values["student_uid"] = str(values["student_uid"])
+                if type(values.get("student_number")) in (int, float):
+                    val = values["student_number"]
+                    if isinstance(val, float) and val.is_integer():
+                        values["student_number"] = str(int(val))
+                    elif isinstance(val, int):
+                        values["student_number"] = str(val)
+                if isinstance(values.get("name"), str):
+                    values["name"] = strip_homonym_suffix(values["name"])
+                if values.get("student_number") is not None and values.get("current_grade") is None:
+                    parsed = parse_student_number(values["student_number"])
+                    if parsed is None:
+                        raise AppException(ErrorCode.VALIDATION_ERROR, f"{index}행의 학번 형식을 확인하세요.")
                 try:
                     entry = RosterRow.model_validate(values)
                 except ValidationError as exc:
                     raise AppException(
-                        ErrorCode.VALIDATION_ERROR, f"{index}행의 학생 번호와 학급을 확인하세요."
+                        ErrorCode.VALIDATION_ERROR, f"{index}행의 학생 정보와 학급을 확인하세요."
                     ) from exc
-                key = entry.student_uid.casefold()
+                key = (entry.current_grade, entry.current_class, entry.current_number)
                 seat = (entry.grade, entry.class_no, entry.number)
-                if key in roster or seat in seats:
+                email_key = entry.email.lower() if entry.email else None
+                if key in roster or seat in seats or (email_key and email_key in seen_emails):
                     raise AppException(ErrorCode.VALIDATION_ERROR, f"{index}행의 학생 또는 자리가 중복됩니다.")
                 roster[key] = entry
                 seats.add(seat)
+                if email_key:
+                    seen_emails.add(email_key)
             check_timeout()
             if not roster:
                 raise AppException(ErrorCode.VALIDATION_ERROR, "명단이 비어 있습니다.")
@@ -166,9 +202,9 @@ async def freeze_promotion_source(cur, src_year_id, tgt_year_id, actor_uuid):
     )
     await cur.execute(
         """INSERT INTO promotion_batch_items
-           (batch_id,student_id,student_uid,student_name,prev_grade,prev_class,prev_number,
+           (batch_id,student_id,student_name,prev_grade,prev_class,prev_number,
             next_department,change_type,needs_review)
-           SELECT %s,s.student_id,s.student_uid,REGEXP_REPLACE(s.name, '[[:space:]]*\\([0-9]+\\)$', ''),r.grade,r.`class`,r.number,
+           SELECT %s,s.student_id,REGEXP_REPLACE(s.name, '[[:space:]]*\\([0-9]+\\)$', ''),r.grade,r.`class`,r.number,
                   r.department,'UNMATCHED',TRUE
            FROM student_academic_records r JOIN students s ON s.student_id=r.student_id LEFT JOIN users su ON su.uuid=s.uuid
            WHERE r.year_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE AND COALESCE(su.is_deleted,FALSE)=FALSE

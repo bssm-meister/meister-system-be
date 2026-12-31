@@ -774,7 +774,6 @@ async def test_m06_purge_teacher_merit_alerts_and_unread_count_filtering(
         {
             "student_id": 998,
             "uuid": "99888888-8888-8888-8888-888888888888",
-            "student_uid": "S2020-998",
             "admission_year": 2020,
             "name": "만료학생",
             "email": "exp998@bssm.hs.kr",

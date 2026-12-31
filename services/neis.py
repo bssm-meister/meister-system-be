@@ -174,24 +174,23 @@ def _summarize_preview_items(items: list[dict]) -> dict:
 async def _diff_roster_rows(cur, year: int, year_id: int, grade: int, class_no: int | None, rows) -> list[dict]:
     if not rows:
         return []
-    uids = [r.student_uid for r in rows]
-    roster_uids = {u.casefold() for u in uids}
     login_ids = [r.id for r in rows]
-    emails = [r.email for r in rows]
+    emails = [r.email.lower() for r in rows]
+    roster_emails = set(emails)
 
     await cur.execute(
-        """SELECT s.student_id,s.student_uid,s.name,s.email,s.enrollment_status,s.is_deleted,
+        """SELECT s.student_id,s.name,s.email,s.enrollment_status,s.is_deleted,
         s.admission_year,u.id,u.role,u.email account_email,u.is_deleted disabled
         FROM students s LEFT JOIN users u ON u.uuid=s.uuid
-        JOIN JSON_TABLE(%s,'$[*]' COLUMNS(uid VARCHAR(30) PATH '$')) AS roster
-          ON s.student_uid=roster.uid COLLATE utf8mb4_unicode_ci""",
-        (json.dumps(uids),),
+        JOIN JSON_TABLE(%s,'$[*]' COLUMNS(email VARCHAR(255) PATH '$')) AS roster
+          ON s.email=roster.email COLLATE utf8mb4_unicode_ci""",
+        (json.dumps(emails),),
     )
-    by_uid = {r["student_uid"].casefold(): r for r in await cur.fetchall()}
+    by_email = {r["email"].lower(): r for r in await cur.fetchall()}
 
     records_by_sid = {}
-    if by_uid:
-        sids = [r["student_id"] for r in by_uid.values()]
+    if by_email:
+        sids = [r["student_id"] for r in by_email.values()]
         await cur.execute(
             """SELECT r.student_id,r.department,r.grade,r.`class` AS class_no,r.number,r.record_status
             FROM student_academic_records r
@@ -222,7 +221,7 @@ async def _diff_roster_rows(cur, year: int, year_id: int, grade: int, class_no: 
 
     if class_no is None:
         await cur.execute(
-            """SELECT s.student_uid, r.grade, r.`class` AS class_no, r.number
+            """SELECT s.email, r.grade, r.`class` AS class_no, r.number
             FROM student_academic_records r
             JOIN students s ON s.student_id=r.student_id
             WHERE r.year_id=%s AND r.grade=%s
@@ -231,7 +230,7 @@ async def _diff_roster_rows(cur, year: int, year_id: int, grade: int, class_no: 
         )
     else:
         await cur.execute(
-            """SELECT s.student_uid, r.grade, r.`class` AS class_no, r.number
+            """SELECT s.email, r.grade, r.`class` AS class_no, r.number
             FROM student_academic_records r
             JOIN students s ON s.student_id=r.student_id
             WHERE r.year_id=%s AND r.grade=%s AND r.`class`=%s
@@ -239,21 +238,21 @@ async def _diff_roster_rows(cur, year: int, year_id: int, grade: int, class_no: 
             (year_id, grade, class_no),
         )
     by_seat = {
-        (r["grade"], r["class_no"], r["number"]): r["student_uid"].casefold()
+        (r["grade"], r["class_no"], r["number"]): (r["email"] or "").lower()
         for r in await cur.fetchall()
     }
 
     items = []
     for row in rows:
-        uid_key = row.student_uid.casefold()
-        current = by_uid.get(uid_key)
+        email_key = row.email.lower()
+        current = by_email.get(email_key)
         record = records_by_sid.get(current["student_id"]) if current else None
         seat_owner = by_seat.get((row.grade, row.class_no, row.number))
-        seat_conflict = seat_owner is not None and seat_owner != uid_key and seat_owner not in roster_uids
+        seat_conflict = seat_owner is not None and seat_owner != email_key and seat_owner not in roster_emails
 
         item = {
-            "student_uid": row.student_uid,
             "id": row.id,
+            "email": row.email,
             "name": row.name,
             "grade": row.grade,
             "class_no": row.class_no,
@@ -365,7 +364,7 @@ async def preview_class_students(actor, ip, year, grade, class_no):
             {"grade": grade, "class_no": class_no, "roster_source": "DB_ONLY"},
         ) as (_, cur):
             await cur.execute(
-                """SELECT s.student_uid, u.id, s.name, r.grade, r.`class` AS class_no, r.number
+                """SELECT u.id, s.email, s.name, r.grade, r.`class` AS class_no, r.number
                 FROM student_academic_records r
                 JOIN students s ON s.student_id=r.student_id
                 JOIN users u ON u.uuid=s.uuid
@@ -378,8 +377,8 @@ async def preview_class_students(actor, ip, year, grade, class_no):
             db_rows = await cur.fetchall()
         items = [
             {
-                "student_uid": r["student_uid"],
                 "id": r["id"],
+                "email": r.get("email"),
                 "name": r["name"],
                 "grade": r["grade"],
                 "class_no": r["class_no"],

@@ -113,8 +113,8 @@ async def test_preview_and_confirm_attendance_flow(monkeypatch):
     cur.execute = AsyncMock()
     cur.fetchall = AsyncMock(
         return_value=[
-            {"student_id": 101, "student_uid": "20261301", "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
-            {"student_id": 102, "student_uid": "20261302", "grade": 1, "class_no": 3, "number": 2, "name": "다른이름"},
+            {"student_id": 101, "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
+            {"student_id": 102, "grade": 1, "class_no": 3, "number": 2, "name": "다른이름"},
         ]
     )
     conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
@@ -229,7 +229,6 @@ async def test_confirm_attendance_deducts_early_leave_and_result(monkeypatch):
                         {
                             "row_number": 1,
                             "student_id": 101,
-                            "student_uid": "20261101",
                             "grade": 1,
                             "class_no": 1,
                             "number": 1,
@@ -290,7 +289,7 @@ async def test_confirm_attendance_overwrites_year_records_without_semester_split
     cur.execute = AsyncMock(side_effect=_track_execute)
     cur.fetchall = AsyncMock(
         return_value=[
-            {"student_id": 101, "student_uid": "20261301", "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
+            {"student_id": 101, "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
         ]
     )
     conn.cursor.return_value.__aenter__ = AsyncMock(return_value=cur)
@@ -412,7 +411,6 @@ async def test_list_attendance_deduplicates_legacy_semesters_when_semester_omitt
             {
                 "attendance_id": 20,
                 "student_id": 101,
-                "student_uid": "20261301",
                 "student_name": "강승곤",
                 "year": 2026,
                 "semester": 2,
@@ -438,7 +436,6 @@ async def test_list_attendance_deduplicates_legacy_semesters_when_semester_omitt
             {
                 "attendance_id": 10,
                 "student_id": 101,
-                "student_uid": "20261301",
                 "student_name": "강승곤",
                 "year": 2026,
                 "semester": 1,

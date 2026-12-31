@@ -60,7 +60,6 @@ def test_placeholder_and_email_id_helpers():
 def test_student_and_teacher_create_schemas():
     stu = StudentCreate(
         name="홍길동(1)",
-        student_uid="202600123",
         grade=1,
         class_no=2,
         number=3,
@@ -255,7 +254,6 @@ async def test_create_student_and_teacher_services(monkeypatch):
     stu_cur = _ScriptedCursor(
         [
             {"year_id": 10, "year": 2026, "status": "ACTIVE"},  # school_year
-            None,  # uid unique
             None,  # seat unique
             None,  # login id unique
             None,  # users.email unique
@@ -270,7 +268,6 @@ async def test_create_student_and_teacher_services(monkeypatch):
     monkeypatch.setattr(account_service, "operation", fake_stu_op)
     stu_body = StudentCreate(
         name="홍길동(1)",
-        student_uid="202600009",
         grade=1,
         class_no=2,
         number=3,
@@ -278,8 +275,8 @@ async def test_create_student_and_teacher_services(monkeypatch):
     )
     created_stu = CreatedStudent.model_validate(await account_service.create_student(actor, "127.0.0.1", stu_body))
     assert created_stu.name == "홍길동"
-    assert created_stu.id == "pre_202600009"
-    assert created_stu.email == "pending-202600009@pending.local"
+    assert created_stu.id == f"pre_{created_stu.user_uuid}"
+    assert created_stu.email == f"pending-{created_stu.user_uuid}@pending.local"
     assert created_stu.must_change_password is True
     # INVITE_ONLY_MARKER used when initial_password omitted
     insert_user_params = next(p for sql, p in stu_cur.executed if "INSERT INTO users" in sql)
@@ -319,12 +316,12 @@ async def test_create_student_and_teacher_services(monkeypatch):
     assert any("INSERT INTO teacher_yearly_assignments" in sql for sql, _ in tch_cur.executed)
 
 
-async def test_create_student_rejects_duplicate_uid(monkeypatch):
+async def test_create_student_rejects_duplicate_seat(monkeypatch):
     actor = SimpleNamespace(uuid=str(uuid.uuid4()), id="admin01", name="관리자", role="admin")
     cur = _ScriptedCursor(
         [
             {"year_id": 10, "year": 2026, "status": "ACTIVE"},
-            {"student_id": 99},  # duplicate student_uid
+            {"student_id": 99},  # duplicate seat
         ]
     )
 
@@ -337,7 +334,7 @@ async def test_create_student_rejects_duplicate_uid(monkeypatch):
         await account_service.create_student(
             actor,
             "127.0.0.1",
-            StudentCreate(name="중복", student_uid="202600009", grade=1, class_no=1, number=1, target_year=2026),
+            StudentCreate(name="중복", grade=1, class_no=1, number=1, target_year=2026),
         )
     assert err.value.error_code == ErrorCode.CONFLICT
 
@@ -354,7 +351,6 @@ async def test_create_student_and_teacher_endpoints_require_admin(monkeypatch, d
 
     stu_payload = {
         "name": "홍길동",
-        "student_uid": "202600099",
         "grade": 1,
         "class_no": 1,
         "number": 1,
@@ -530,8 +526,8 @@ async def test_email_only_teacher_and_student_batch_import_issue_credentials(mon
 
     monkeypatch.setattr(account_imports, "operation", fake_s_op)
     student_xlsx = make_xlsx(
-        ["이메일", "이름", "학생고유번호", "학년", "반", "번호"],
-        ["stu1@bssm.hs.kr", "홍길동", "202600111", 1, 1, 1],
+        ["이메일", "이름", "학년", "반", "번호"],
+        ["stu1@bssm.hs.kr", "홍길동", 1, 1, 1],
     )
     s_res = StudentsImported.model_validate(
         await account_imports.import_accounts(actor, "127.0.0.1", student_xlsx, year=2026, redis=None, request=None)
@@ -539,7 +535,7 @@ async def test_email_only_teacher_and_student_batch_import_issue_credentials(mon
     assert s_res.created_count == 1
     assert len(s_res.issued_credentials) == 1
     assert s_res.issued_credentials[0].id == "stu1"
-    assert s_res.issued_credentials[0].student_uid == "202600111"
+    assert s_res.issued_credentials[0].email == "stu1@bssm.hs.kr"
     stu_pw_hash = next(p for sql, p in s_cur.executed if "INSERT INTO users" in sql)[3]
     assert verify_password_sync(s_res.issued_credentials[0].initial_password, stu_pw_hash)
 
@@ -552,8 +548,8 @@ async def test_email_only_teacher_and_student_batch_import_issue_credentials(mon
 
     monkeypatch.setattr(account_imports, "operation", fake_p_op)
     portfolio_xlsx = make_xlsx(
-        ["학생개인번호", "학과", "학년", "반", "번호", "이름"],
-        ["202600222", "공통과정", 1, 1, 2, "신입생"],
+        ["학과", "학년", "반", "번호", "이름"],
+        ["공통과정", 1, 1, 2, "신입생"],
     )
     p_res = StudentsImported.model_validate(
         await account_imports.import_accounts(actor, "127.0.0.1", portfolio_xlsx, year=2026, redis=None, request=None)
@@ -577,7 +573,6 @@ async def test_single_create_student_and_teacher_auto_issue_password(monkeypatch
             None,
             None,
             None,
-            None,
         ]
     )
 
@@ -594,7 +589,6 @@ async def test_single_create_student_and_teacher_auto_issue_password(monkeypatch
             "127.0.0.1",
             StudentCreate(
                 name="김신입",
-                student_uid="202600333",
                 grade=1,
                 class_no=1,
                 number=3,

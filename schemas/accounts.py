@@ -6,7 +6,7 @@ from pydantic import Field, TypeAdapter, field_validator, model_validator
 from core.email import validate_email_format
 from core.name_utils import strip_homonym_suffix
 from schemas.common import StrictBaseModel
-from schemas.promotions import RosterRow
+from schemas.promotions import Grade, Seat
 from schemas.years import Year
 
 InviteRole = Literal["student", "teacher"]
@@ -51,8 +51,11 @@ class AccountRow(StrictBaseModel):
         return value.lower()
 
 
-class StudentRow(AccountRow, RosterRow):
-    student_uid: str | None = Field(default=None, max_length=36)
+class StudentRow(AccountRow):
+    grade: Grade
+    class_no: Seat
+    number: Seat
+    department: str | None = Field(default=None, max_length=60)
     admission_year: int | None = Field(default=None, ge=1900, le=9998)
 
 
@@ -148,7 +151,6 @@ class StudentPlacementView(StrictBaseModel):
 
 class StudentCreate(StrictBaseModel):
     name: str = Field(min_length=1, max_length=20)
-    student_uid: str | None = Field(default=None, max_length=36)
     grade: Annotated[int, Field(ge=1, le=3)]
     class_no: Annotated[int, Field(ge=1, le=127)]
     number: Annotated[int, Field(ge=1, le=127)]
@@ -166,14 +168,6 @@ class StudentCreate(StrictBaseModel):
         if not cleaned:
             raise ValueError("학생 이름을 확인하세요.")
         return cleaned
-
-    @field_validator("student_uid", mode="before")
-    @classmethod
-    def normalize_uid(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = str(value).strip()
-        return cleaned or None
 
     @field_validator("email", mode="before")
     @classmethod
@@ -199,7 +193,6 @@ class StudentCreate(StrictBaseModel):
 class CreatedStudent(StrictBaseModel):
     user_uuid: str
     student_id: int
-    student_uid: str
     id: str
     email: str
     name: str
@@ -281,7 +274,6 @@ class IssuedCredential(StrictBaseModel):
     name: str
     initial_password: str
     id: str | None = None
-    student_uid: str | None = None
 
 
 class Imported(StrictBaseModel):

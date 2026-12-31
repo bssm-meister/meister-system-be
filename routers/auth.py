@@ -575,7 +575,6 @@ async def get_me(
         data.update(
             {
                 "student_id": actor.student_id,
-                "student_uid": actor.student_uid,
                 "grade": actor.grade,
                 "class_no": actor.class_no,
                 "number": actor.number,
@@ -1213,13 +1212,12 @@ async def register_with_invitation(
                 if role_str == "student":
                     if yr_row is None:
                         raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
-                    student_uid = new_uuid
                     await cur.execute(
                         """
-                        INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)
-                        VALUES (%s, %s, %s, %s, %s, 'ENROLLED', FALSE)
+                        INSERT INTO students (uuid, admission_year, name, email, enrollment_status, is_deleted)
+                        VALUES (%s, %s, %s, %s, 'ENROLLED', FALSE)
                         """,
-                        (new_uuid, student_uid, target_year, clean_name, email),
+                        (new_uuid, target_year, clean_name, email),
                     )
                     student_id = cur.lastrowid
 

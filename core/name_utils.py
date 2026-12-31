@@ -27,15 +27,43 @@ def derive_login_id_from_email(email: str, *, fallback: str = "user") -> str:
     return cleaned[:42]
 
 
-def derive_student_placeholder_id(student_uid: str) -> str:
+STUDENT_NUMBER_4_RE = re.compile(r"^([1-3])([1-9])(\d{2})$")
+STUDENT_NUMBER_5_RE = re.compile(r"^([1-3])(\d{2})(\d{2})$")
+
+
+def parse_student_number(value: str | int | None) -> tuple[int, int, int] | None:
+    """Parse Korean school student number (4-digit GCNN or 5-digit GCCNN) into (grade, class_no, number)."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text.isdigit():
+        return None
+    if len(text) == 4:
+        m = STUDENT_NUMBER_4_RE.match(text)
+        if not m:
+            return None
+        grade, class_no, number = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    elif len(text) == 5:
+        m = STUDENT_NUMBER_5_RE.match(text)
+        if not m:
+            return None
+        grade, class_no, number = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        return None
+    if not (1 <= grade <= 3 and 1 <= class_no <= 127 and 1 <= number <= 127):
+        return None
+    return grade, class_no, number
+
+
+def derive_student_placeholder_id(key: str) -> str:
     """Generate a deterministic placeholder login ID for a pre-registered student roster row."""
-    cleaned = INVALID_ID_CHARS_RE.sub("_", student_uid.strip()).strip("._-") or "stu"
+    cleaned = INVALID_ID_CHARS_RE.sub("_", key.strip()).strip("._-") or "stu"
     return f"{PLACEHOLDER_ID_PREFIX}{cleaned}"[:42]
 
 
-def derive_student_placeholder_email(student_uid: str) -> str:
+def derive_student_placeholder_email(key: str) -> str:
     """Generate a unique placeholder email satisfying students.email NOT NULL UNIQUE."""
-    cleaned = INVALID_EMAIL_LOCAL_RE.sub("-", student_uid.strip().lower()).strip("._-") or "student"
+    cleaned = INVALID_EMAIL_LOCAL_RE.sub("-", key.strip().lower()).strip("._-") or "student"
     return f"pending-{cleaned[:200]}{PLACEHOLDER_EMAIL_DOMAIN}"
 
 

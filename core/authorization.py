@@ -115,7 +115,6 @@ class Actor(BaseModel):
 
     # Student attributes
     student_id: int | None = None
-    student_uid: str | None = None
     admission_year: int | None = None
     enrollment_status: str | None = None
 
@@ -184,7 +183,7 @@ async def _load_actor_from_db(
         if role_str == "student":
             await cur.execute(
                 """
-                SELECT s.student_id, s.student_uid, s.admission_year, s.name, s.email,
+                SELECT s.student_id, s.admission_year, s.name, s.email,
                        s.enrollment_status, s.is_deleted,
                        sar.grade, sar.class AS class_no, sar.number, sar.year_id
                 FROM students s
@@ -200,7 +199,6 @@ async def _load_actor_from_db(
             if not st_row:
                 raise AppException(ErrorCode.UNAUTHORIZED, "유효하지 않거나 삭제된 학생 계정입니다.")
             actor_data["student_id"] = st_row["student_id"]
-            actor_data["student_uid"] = st_row["student_uid"]
             actor_data["admission_year"] = st_row["admission_year"]
             actor_data["name"] = st_row["name"]
             actor_data["enrollment_status"] = st_row["enrollment_status"]

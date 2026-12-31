@@ -65,12 +65,12 @@ def test_account_upload_limits(kind):
 
 
 def test_student_identifiers_and_duplicate_seats():
-    headers = ["아이디", "이름", "이메일", "학생고유번호", "학년", "반", "번호"]
-    first = ["s01", "동명", "one@example.org", "001", 2.0, 2, 1]
-    second = ["s02", "동명", "two@example.org", "002", 2, 2, 2]
+    headers = ["아이디", "이름", "이메일", "학년", "반", "번호"]
+    first = ["s01", "동명", "one@example.org", 2.0, 2, 1]
+    second = ["s02", "동명", "two@example.org", 2, 2, 2]
     rows = parse_accounts(book(headers, first, second), True)
-    assert [r.student_uid for r in rows] == ["001", "002"]
-    for index in [0, 2, 3, 6]:
+    assert [r.email for r in rows] == ["one@example.org", "two@example.org"]
+    for index in [0, 2, 5]:
         conflict = second.copy()
         conflict[index] = first[index]
         with pytest.raises(AppException) as err:

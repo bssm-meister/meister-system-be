@@ -203,7 +203,6 @@ CREATE TABLE students
 (
   uuid              VARCHAR(36)  NULL     COMMENT '유저 고유 ID',
   student_id        INT          NOT NULL AUTO_INCREMENT COMMENT '학생 고유 ID',
-  student_uid       VARCHAR(30)  NOT NULL COMMENT '학년이 바뀌어도 변하지 않는 학생 불변 고유번호',
   admission_year    SMALLINT     NOT NULL COMMENT '입학년도 (기수 — 3년 누적 기준표 매핑용)',
   name              VARCHAR(20)  NOT NULL COMMENT '학생 이름',
   email             VARCHAR(255) NOT NULL COMMENT '학생 이메일',
@@ -219,9 +218,6 @@ ALTER TABLE students
 
 ALTER TABLE students
   ADD CONSTRAINT UQ_students_email UNIQUE (email);
-
-ALTER TABLE students
-  ADD CONSTRAINT UQ_students_uid UNIQUE (student_uid);
 
 CREATE TABLE student_academic_records
 (
@@ -303,7 +299,6 @@ CREATE TABLE promotion_batch_items
   batch_item_id   INT          NOT NULL AUTO_INCREMENT COMMENT '진급 대상 항목 ID',
   batch_id        INT          NOT NULL COMMENT '진급 배치 ID',
   student_id      INT          NULL     COMMENT '매칭된 학생 고유 ID (신입/미매칭 시 NULL)',
-  student_uid     VARCHAR(30)  NOT NULL COMMENT '불변 학생 고유번호',
   student_name    VARCHAR(20)  NOT NULL COMMENT '학생 성명',
   prev_grade      TINYINT      NULL     COMMENT '이전 학년',
   prev_class      TINYINT      NULL     COMMENT '이전 반',

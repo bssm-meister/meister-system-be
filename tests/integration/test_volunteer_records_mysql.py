@@ -66,8 +66,8 @@ async def test_mysql_records_budget_race_scope_version_and_audit(monkeypatch, tm
             students = []
             for uid, class_no in zip(uuids[:2], [1, 2]):
                 await cur.execute(
-                    "INSERT INTO students (uuid,student_uid,admission_year,name,email) VALUES (%s,%s,2030,%s,%s)",
-                    (uid, uid[:20], "Test Student", uid + "@example.invalid"),
+                    "INSERT INTO students (uuid,admission_year,name,email) VALUES (%s,2030,%s,%s)",
+                    (uid, "Test Student", uid + "@example.invalid"),
                 )
                 students.append(cur.lastrowid)
                 await cur.execute(

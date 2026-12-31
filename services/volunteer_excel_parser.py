@@ -14,11 +14,13 @@ from defusedxml.ElementTree import ParseError, iterparse
 from pydantic import ValidationError
 
 from core.exceptions import AppException, ErrorCode
+from core.name_utils import parse_student_number, strip_homonym_suffix
 from core.security_utils import sanitize_excel_cell, validate_xlsx_workbook_limits
 from schemas.volunteer_imports import ImportRow, NeisVolunteerRow
 
 HEADERS = (
-    "student_uid",
+    "student_number",
+    "name",
     "confirmation_number",
     "title",
     "organization",
@@ -27,6 +29,36 @@ HEADERS = (
     "verified_is_holiday",
     "verified_has_no_classes",
     "verified_special_reason",
+)
+_STANDARD_HEADER_ALIASES = {
+    "학번": "student_number",
+    "학년": "grade",
+    "반": "class_no",
+    "번호": "number",
+    "이름": "name",
+    "성명": "name",
+    "이메일": "email",
+}
+_STANDARD_ALLOWED_HEADERS = frozenset(
+    {
+        "student_number",
+        "grade",
+        "class_no",
+        "number",
+        "name",
+        "email",
+        "confirmation_number",
+        "title",
+        "organization",
+        "activity_date",
+        "approved_hours",
+        "verified_is_holiday",
+        "verified_has_no_classes",
+        "verified_special_reason",
+    }
+)
+_STANDARD_CORE_REQUIRED = frozenset(
+    {"name", "confirmation_number", "title", "organization", "activity_date", "approved_hours"}
 )
 
 _NEIS_REQUIRED_HEADERS = {
@@ -310,11 +342,25 @@ def _parse_neis_volunteer_sheet(rows: list[tuple]):
 def _parse_standard_volunteer_sheet(rows: list[tuple]):
     if not rows:
         raise AppException(ErrorCode.VALIDATION_ERROR, "표준 봉사 업로드 템플릿 헤더가 필요합니다.")
-    header = tuple(rows[0]) if rows[0] is not None else ()
-    while header and _is_blank(header[-1]):
-        header = header[:-1]
-    if not header or tuple(header[:6]) != HEADERS[:6] or header != HEADERS[: len(header)]:
-        raise AppException(ErrorCode.VALIDATION_ERROR, "표준 봉사 업로드 템플릿 헤더가 필요합니다.")
+    raw_header = tuple(rows[0]) if rows[0] is not None else ()
+    while raw_header and _is_blank(raw_header[-1]):
+        raw_header = raw_header[:-1]
+    header = tuple(
+        _STANDARD_HEADER_ALIASES.get(h.strip(), h.strip()) if isinstance(h, str) else h for h in raw_header
+    )
+    header_set = set(header)
+    has_seat = {"grade", "class_no", "number"} <= header_set
+    has_student_number = "student_number" in header_set
+    if (
+        not header
+        or len(header) != len(header_set)
+        or not _STANDARD_CORE_REQUIRED <= header_set <= _STANDARD_ALLOWED_HEADERS
+        or not (has_seat or has_student_number)
+    ):
+        raise AppException(
+            ErrorCode.VALIDATION_ERROR,
+            "표준 봉사 업로드 템플릿 헤더가 필요합니다. (학번 또는 학년·반·번호, 이름 포함)",
+        )
     valid, errors = [], []
     total = 0
     for rownum, values in enumerate(rows[1:], 2):
@@ -326,11 +372,24 @@ def _parse_standard_volunteer_sheet(rows: list[tuple]):
         data = {
             k: sanitize_excel_cell(v) if isinstance(v, str) else v for k, v in zip(header, values) if v is not None
         }
-        for key in ("student_uid", "confirmation_number"):
+        for key in ("student_number", "confirmation_number"):
             value = data.get(key)
             # Excel only preserves 15 significant digits in numeric cells.
             if type(value) in (int, float) and 0 <= value < 10**15 and value == int(value):
                 data[key] = str(int(value))
+        for key in ("grade", "class_no", "number"):
+            value = data.get(key)
+            if isinstance(value, float) and value.is_integer():
+                data[key] = int(value)
+        if isinstance(data.get("name"), str):
+            data["name"] = strip_homonym_suffix(data["name"])
+        if (
+            data.get("student_number") is not None
+            and data.get("grade") is None
+            and parse_student_number(data["student_number"]) is None
+        ):
+            errors.append({"row": rownum, "reason": "INVALID_ROW"})
+            continue
         if hasattr(data.get("activity_date"), "date"):
             data["activity_date"] = data["activity_date"].date()
         try:
@@ -371,7 +430,7 @@ def parse_excel(path: Path):
         wb.close()
     if _is_neis_volunteer_sheet(rows):
         return _parse_neis_volunteer_sheet(rows)
-    if len(rows) > 501 or any(any(not _is_blank(cell) for cell in row[9:]) for row in rows):
+    if len(rows) > 501 or any(any(not _is_blank(cell) for cell in row[14:]) for row in rows):
         raise AppException(ErrorCode.VALIDATION_ERROR)
     return _parse_standard_volunteer_sheet(rows)
 

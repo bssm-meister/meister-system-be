@@ -471,7 +471,6 @@ async def test_neis_volunteer_strips_homonym_suffix_on_parse_and_match(tmp_path,
         {
             "student_id": 615,
             "uuid": user_uuid,
-            "student_uid": "202601615",
             "name": "차한별",
             "enrollment_status": "ENROLLED",
             "is_deleted": False,

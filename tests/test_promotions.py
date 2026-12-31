@@ -28,7 +28,7 @@ from services.promotions import reviewed_change
 
 def workbook(*rows):
     book = Workbook()
-    book.active.append(["학생고유번호", "학년", "반", "번호"])
+    book.active.append(["이름", "학번", "학년", "반", "번호"])
     for row in rows:
         book.active.append(row)
     data = BytesIO()
@@ -37,8 +37,8 @@ def workbook(*rows):
 
 
 def test_uid_matching_and_progression():
-    roster = parse_roster(workbook(["001", 2, 1, 5], [2, 1, 1, 3]))
-    assert set(roster) == {"001", "2"}
+    roster = parse_roster(workbook(["홍길동", "1101", 2, 1, 5], ["김영희", 10102, 2, 1, 3]))
+    assert set(roster) == {(1, 1, 1), (1, 1, 2)}
     assert classify(1, 2) == "PROMOTE"
     assert classify(1, 1) == "RETAIN"
     assert classify(3, None) == "GRADUATE"
@@ -49,11 +49,18 @@ def test_uid_matching_and_progression():
 
 @pytest.mark.security
 @pytest.mark.parametrize(
-    "row", [["001", 1, 1, 2], ["002", 2, 1, 5], ["=1+1", 2, 2, 1], ["002", 4, 1, 1], ["002", 1, 1, True]]
+    "row",
+    [
+        ["홍길동", "1101", 1, 1, 2],
+        ["김영희", "1102", 2, 1, 5],
+        ["=1+1", "1103", 2, 2, 1],
+        ["박민수", "1104", 4, 1, 1],
+        ["이서연", "1105", 1, 1, True],
+    ],
 )
 def test_invalid_roster(row):
     with pytest.raises(AppException):
-        parse_roster(workbook(["001", 2, 1, 5], row))
+        parse_roster(workbook(["홍길동", "1101", 2, 1, 5], row))
 
 
 @pytest.mark.security
@@ -156,7 +163,7 @@ async def test_upload_sessions_and_limits(monkeypatch, db_conn, redis_wrapper):
     async def upload(conn, actor, year, roster, ip):
         events.append("write")
         assert conn is db_conn and actor.role == "admin" and year == 2027
-        assert roster["001"].grade == 2
+        assert roster[(1, 1, 1)].grade == 2
         return routes.Uploaded(roster_token=token_urlsafe(), parsed_students_count=1)
 
     monkeypatch.setattr(Request, "form", form)
@@ -166,7 +173,7 @@ async def test_upload_sessions_and_limits(monkeypatch, db_conn, redis_wrapper):
     monkeypatch.setitem(app.dependency_overrides, get_db, session)
     monkeypatch.setitem(app.dependency_overrides, get_redis, lambda: redis_wrapper)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        padded = BytesIO(workbook(["001", 2, 1, 5]))
+        padded = BytesIO(workbook(["홍길동", "1101", 2, 1, 5]))
         with ZipFile(padded, "a") as archive:
             archive.writestr("xl/media/padding.bin", bytes(2097153))
         payload = {"files": {"file": ("test.xlsx", padded.getvalue())}, "data": {"target_year": "2027"}}
@@ -241,15 +248,15 @@ def test_grade_uses_lowest_area_only_if_eligible():
 def test_roster_integral_floats_and_timeout(monkeypatch):
     # openpyxl normally serializes 2.0 as 2. Force an Excel numeric cell with a decimal point.
     output = BytesIO()
-    with ZipFile(BytesIO(workbook([12, 2, 1, 5]))) as source, ZipFile(output, "w") as dest:
+    with ZipFile(BytesIO(workbook(["홍길동", 1112, 2, 1, 5]))) as source, ZipFile(output, "w") as dest:
         for name in source.namelist():
             data = source.read(name)
             if name.endswith("sheet1.xml"):
                 data = data.replace(b"</v>", b".0</v>")
             dest.writestr(name, data)
-    assert parse_roster(output.getvalue())["12"].grade == 2
+    assert parse_roster(output.getvalue())[(1, 1, 12)].grade == 2
     with pytest.raises(AppException):
-        parse_roster(workbook(["001", 2.5, 1, 5]))
+        parse_roster(workbook(["홍길동", "1101", 2.5, 1, 5]))
     monkeypatch.setattr(promotion_roster, "monotonic", iter([0, 1, 11]).__next__)
     with pytest.raises(AppException, match="제한 시간"):
         parse_roster(output.getvalue())
@@ -334,11 +341,11 @@ def test_prefilled_roster_template_round_trip():
     raw = build_roster_template_xlsx(
         [
             {
-                "student_uid": "2026000001",
                 "name": "구범준",
                 "grade": 1,
                 "class_no": 1,
                 "number": 1,
+                "email": "goo@bssm.hs.kr",
                 "department": "공통과정",
             }
         ]
@@ -346,11 +353,11 @@ def test_prefilled_roster_template_round_trip():
     wb = load_workbook(BytesIO(raw))
     ws = wb.active
     assert [c.value for c in ws[1]] == [
-        "학생고유번호",
         "이름",
         "현재학년",
         "현재반",
         "현재번호",
+        "이메일",
         "학년",
         "반",
         "번호",
@@ -363,6 +370,6 @@ def test_prefilled_roster_template_round_trip():
     out = BytesIO()
     wb.save(out)
     parsed = parse_roster(out.getvalue())
-    assert parsed["2026000001"].grade == 2
-    assert parsed["2026000001"].class_no == 1
-    assert parsed["2026000001"].number == 1
+    assert parsed[(1, 1, 1)].grade == 2
+    assert parsed[(1, 1, 1)].class_no == 1
+    assert parsed[(1, 1, 1)].number == 1

@@ -201,7 +201,7 @@ async def test_neis_homonym_suffix_stripped_in_attendance_and_grades(monkeypatch
 
     conn, _ = _make_conn(
         fetchall_return_value=[
-            {"student_id": 101, "student_uid": "20261301", "grade": 1, "class_no": 3, "number": 1, "name": "김철수 (2)"}
+            {"student_id": 101, "grade": 1, "class_no": 3, "number": 1, "name": "김철수 (2)"}
         ]
     )
     redis = MagicMock()
