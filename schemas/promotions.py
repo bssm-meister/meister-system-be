@@ -109,7 +109,11 @@ class RosterRow(StrictBaseModel):
             if parsed is None:
                 raise ValueError("학번 형식을 확인하세요.")
             pg, pc, pn = parsed
-            if self.current_grade is not None and (self.current_grade, self.current_class, self.current_number) != parsed:
+            if (
+                (self.current_grade is not None and self.current_grade != pg)
+                or (self.current_class is not None and self.current_class != pc)
+                or (self.current_number is not None and self.current_number != pn)
+            ):
                 raise ValueError("학번과 현재 학년·반·번호가 일치하지 않습니다.")
             self.current_grade, self.current_class, self.current_number = pg, pc, pn
         if self.current_grade is None or self.current_class is None or self.current_number is None:

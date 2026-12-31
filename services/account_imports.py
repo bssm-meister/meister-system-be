@@ -46,7 +46,7 @@ MAX_BYTES = 2 * 1024 * 1024
 INVITE_ONLY_MARKER = "!UNSET_INVITE_ONLY!"
 
 
-def parse_accounts(data, student):
+def parse_accounts(data, student, year=None):
     if len(data) > MAX_BYTES:
         raise AppException(ErrorCode.FILE_TOO_LARGE, "명단 파일은 2 MiB 이하여야 합니다.", status_code=413)
     if not data.startswith(b"PK\x03\x04"):
@@ -100,7 +100,8 @@ def parse_accounts(data, student):
                         value = strip_homonym_suffix(value)
                     values[k] = value
                 if portfolio_mode:
-                    key = f"{values.get('grade', '')}-{values.get('class_no', '')}-{values.get('number', '')}"
+                    year_prefix = f"{year}-" if year is not None else ""
+                    key = f"{year_prefix}{values.get('grade', '')}-{values.get('class_no', '')}-{values.get('number', '')}"
                     values["id"] = derive_student_placeholder_id(key)
                     values["email"] = derive_student_placeholder_email(key)
                 elif not values.get("id") and isinstance(values.get("email"), str) and values["email"].strip():
@@ -229,7 +230,7 @@ async def place_student(cur, row, year, year_id, pw, sync):
 
 async def import_accounts(actor, ip, data, year=None, sync=None, progress=None, *, redis, request):
     student = year is not None
-    rows = await run_in_threadpool(parse_accounts, data, student)
+    rows = await run_in_threadpool(parse_accounts, data, student, year)
     known = set()
     if sync:
         rows = [r for r in rows if r.grade == sync.grade and (sync.class_no is None or r.class_no == sync.class_no)]
