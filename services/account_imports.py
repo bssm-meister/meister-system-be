@@ -96,6 +96,8 @@ def parse_accounts(data, student):
                         values["email"] = derive_student_placeholder_email(raw_uid)
                 elif not values.get("id") and isinstance(values.get("email"), str) and values["email"].strip():
                     values["id"] = derive_login_id_from_email(values["email"])
+                if student and not (isinstance(values.get("student_uid"), str) and values["student_uid"].strip()):
+                    values["student_uid"] = str(uuid4())
                 try:
                     row = model.model_validate(values)
                 except ValidationError as exc:

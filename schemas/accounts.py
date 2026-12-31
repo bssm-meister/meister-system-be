@@ -52,6 +52,7 @@ class AccountRow(StrictBaseModel):
 
 
 class StudentRow(AccountRow, RosterRow):
+    student_uid: str | None = Field(default=None, max_length=36)
     admission_year: int | None = Field(default=None, ge=1900, le=9998)
 
 
@@ -147,7 +148,7 @@ class StudentPlacementView(StrictBaseModel):
 
 class StudentCreate(StrictBaseModel):
     name: str = Field(min_length=1, max_length=20)
-    student_uid: str = Field(min_length=1, max_length=30, pattern=r"\S")
+    student_uid: str | None = Field(default=None, max_length=36)
     grade: Annotated[int, Field(ge=1, le=3)]
     class_no: Annotated[int, Field(ge=1, le=127)]
     number: Annotated[int, Field(ge=1, le=127)]
@@ -166,10 +167,13 @@ class StudentCreate(StrictBaseModel):
             raise ValueError("학생 이름을 확인하세요.")
         return cleaned
 
-    @field_validator("student_uid")
+    @field_validator("student_uid", mode="before")
     @classmethod
-    def normalize_uid(cls, value: str) -> str:
-        return value.strip()
+    def normalize_uid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
 
     @field_validator("email", mode="before")
     @classmethod

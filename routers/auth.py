@@ -1213,7 +1213,7 @@ async def register_with_invitation(
                 if role_str == "student":
                     if yr_row is None:
                         raise AppException(ErrorCode.INACTIVE_YEAR, "활성 학년도 정보가 없어 학적을 생성할 수 없습니다.")
-                    student_uid = f"S{target_year}-{new_uuid[:8].upper()}"
+                    student_uid = new_uuid
                     await cur.execute(
                         """
                         INSERT INTO students (uuid, student_uid, admission_year, name, email, enrollment_status, is_deleted)

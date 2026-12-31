@@ -83,7 +83,7 @@ class Reassign(StrictBaseModel):
 
 
 class RosterRow(StrictBaseModel):
-    student_uid: str = Field(min_length=1, max_length=30)
+    student_uid: str = Field(min_length=1, max_length=36)
     grade: Grade
     class_no: Seat
     number: Seat
