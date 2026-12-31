@@ -83,11 +83,38 @@ class Reassign(StrictBaseModel):
 
 
 class RosterRow(StrictBaseModel):
-    student_uid: str = Field(min_length=1, max_length=36)
+    name: str = Field(min_length=1, max_length=20)
+    current_grade: Grade | None = None
+    current_class: Seat | None = None
+    current_number: Seat | None = None
+    student_number: str | None = Field(default=None, min_length=4, max_length=5)
+    email: str | None = Field(default=None, max_length=255)
     grade: Grade
     class_no: Seat
     number: Seat
     department: str | None = Field(default=None, max_length=60)
+
+    @model_validator(mode="after")
+    def resolve_identity(self):
+        from core.name_utils import parse_student_number, strip_homonym_suffix
+
+        cleaned_name = strip_homonym_suffix(self.name)
+        if not cleaned_name:
+            raise ValueError("학생 이름이 필요합니다.")
+        self.name = cleaned_name
+        if self.email is not None:
+            self.email = self.email.strip().lower() or None
+        if self.student_number is not None:
+            parsed = parse_student_number(self.student_number)
+            if parsed is None:
+                raise ValueError("학번 형식을 확인하세요.")
+            pg, pc, pn = parsed
+            if self.current_grade is not None and (self.current_grade, self.current_class, self.current_number) != parsed:
+                raise ValueError("학번과 현재 학년·반·번호가 일치하지 않습니다.")
+            self.current_grade, self.current_class, self.current_number = pg, pc, pn
+        if self.current_grade is None or self.current_class is None or self.current_number is None:
+            raise ValueError("학번 또는 현재 학년·반·번호가 모두 필요합니다.")
+        return self
 
 
 class Prepared(StrictBaseModel):
@@ -149,8 +176,8 @@ class Confirmed(StrictBaseModel):
 
 class SourceRosterStudent(StrictBaseModel):
     student_id: int
-    student_uid: str
     name: str
+    email: str | None = None
     current_grade: int | None
     current_class: int | None
     current_number: int | None

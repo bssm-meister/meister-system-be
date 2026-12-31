@@ -95,21 +95,41 @@ async def require_import_permission(conn, actor):
             raise AppException(ErrorCode.FORBIDDEN)
 
 
-async def match_student(conn, uid, year_id):
+async def match_student(conn, item: ImportRow, year_id):
+    normalized_name = _HOMONYM_SUFFIX_RE.sub("", (item.name or "").strip()).strip()
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT s.student_id FROM students s JOIN users u ON u.uuid=s.uuid
+            """SELECT s.student_id, s.email FROM students s JOIN users u ON u.uuid=s.uuid
             JOIN student_academic_records sar ON sar.student_id=s.student_id
-            WHERE s.student_uid=%s AND sar.year_id=%s AND COALESCE(s.is_deleted,FALSE)=FALSE
-                  AND (s.retention_until IS NULL OR s.retention_until>=DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR))
-            AND u.is_deleted=FALSE AND u.role=0 AND s.enrollment_status IN ('ENROLLED','RETAINED')
-            AND sar.record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN')""",
-            (uid, year_id),
+            WHERE sar.year_id=%s AND sar.grade=%s AND sar.`class`=%s AND sar.number=%s
+              AND REGEXP_REPLACE(s.name, '[[:space:]]*\\([0-9]+\\)$', '')=%s
+              AND COALESCE(s.is_deleted,FALSE)=FALSE
+              AND (s.retention_until IS NULL OR s.retention_until>=DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR))
+              AND u.is_deleted=FALSE AND u.role=0 AND s.enrollment_status IN ('ENROLLED','RETAINED')
+              AND sar.record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN')""",
+            (year_id, item.grade, item.class_no, item.number, normalized_name),
         )
-        row = await cur.fetchone()
-    if row is None:
+        rows = await cur.fetchall()
+        if item.email and rows:
+            rows = [r for r in rows if (r.get("email") or "").lower() == item.email.lower()]
+        if not rows and item.email:
+            await cur.execute(
+                """SELECT s.student_id, s.email FROM students s JOIN users u ON u.uuid=s.uuid
+                JOIN student_academic_records sar ON sar.student_id=s.student_id
+                WHERE sar.year_id=%s AND LOWER(s.email)=%s
+                  AND REGEXP_REPLACE(s.name, '[[:space:]]*\\([0-9]+\\)$', '')=%s
+                  AND COALESCE(s.is_deleted,FALSE)=FALSE
+                  AND (s.retention_until IS NULL OR s.retention_until>=DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR))
+                  AND u.is_deleted=FALSE AND u.role=0 AND s.enrollment_status IN ('ENROLLED','RETAINED')
+                  AND sar.record_status IN ('ACTIVE','RETAINED','TRANSFERRED_IN')""",
+                (year_id, item.email.lower(), normalized_name),
+            )
+            rows = await cur.fetchall()
+    if not rows:
         raise AppException(ErrorCode.NOT_FOUND)
-    return row["student_id"]
+    if len(rows) > 1:
+        raise AppException(ErrorCode.CONFLICT)
+    return rows[0]["student_id"]
 
 
 _HOMONYM_SUFFIX_RE = re.compile(r"\s*\(\d+\)$")
@@ -177,7 +197,7 @@ async def preview(database, actor, file, source, redis, *, request=None):
                             conn, item.grade, item.class_no, item.number, item.name, year["year_id"]
                         )
                     else:
-                        sid = await match_student(conn, item.student_uid, year["year_id"])
+                        sid = await match_student(conn, item, year["year_id"])
                     row = award_row(item, sid, year)
                     digest = fingerprint(item, sid, source_db)
                     async with conn.cursor(cursor=DictCursor) as cur:
@@ -313,11 +333,16 @@ async def prepare_import(conn, items, year):
                 _validate_range_hours(item)
         else:
             item = ImportRow.model_validate(entry["item"])
+            std_identity = ("std", item.grade, item.class_no, item.number, item.name, item.email)
+            if std_identity not in matched:
+                matched[std_identity] = await match_student(conn, item, year["year_id"])
+            if matched[std_identity] != sid:
+                raise AppException(ErrorCode.CONFLICT)
         days.add((sid, item.activity_date.isoformat()))
         prepared.append((item, award_row(item, sid, year)))
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT k.sid,k.day_key,s.student_uid,
+            """SELECT k.sid,k.day_key,
             COALESCE(SUM(CASE WHEN v.status='APPROVED' THEN COALESCE(v.approved_hours,v.applied_hours)
             ELSE v.applied_hours END),0) AS hours
             FROM JSON_TABLE(%s,'$[*]' COLUMNS(sid INT PATH '$[0]', day_key DATE PATH '$[1]')) AS k
@@ -325,15 +350,14 @@ async def prepare_import(conn, items, year):
             LEFT JOIN volunteer_records v ON v.student_id=k.sid AND v.activity_date=k.day_key
               AND v.is_deleted=FALSE AND v.is_disciplinary=FALSE AND v.is_counted_as_volunteer=TRUE
               AND v.status IN ('SUBMITTED','APPROVED')
-            GROUP BY k.sid,k.day_key,s.student_uid""",
+            GROUP BY k.sid,k.day_key""",
             (json.dumps(sorted(days)),),
         )
         totals = await cur.fetchall()
         used = {(r["sid"], r["day_key"]): Decimal(str(r["hours"])) for r in totals}
-        uids = {r["sid"]: r["student_uid"] for r in totals}
     for item, row in prepared:
         key = (row["student_id"], item.activity_date)
-        if key not in used or (isinstance(item, ImportRow) and uids[key[0]] != item.student_uid):
+        if key not in used:
             raise AppException(ErrorCode.CONFLICT)
         if isinstance(item, NeisVolunteerRow) and item.is_range:
             continue

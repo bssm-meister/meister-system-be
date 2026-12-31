@@ -117,17 +117,16 @@ class _PromotionCursor:
                         "batch_item_id": new_id,
                         "batch_id": p[0],
                         "student_id": p[1],
-                        "student_uid": p[2],
-                        "student_name": p[3],
-                        "prev_grade": p[4],
-                        "prev_class": p[5],
-                        "prev_number": p[6],
-                        "next_grade": p[7],
-                        "next_class": p[8],
-                        "next_number": p[9],
-                        "next_department": p[10],
-                        "change_type": p[11],
-                        "needs_review": bool(p[12]),
+                        "student_name": p[2],
+                        "prev_grade": p[3],
+                        "prev_class": p[4],
+                        "prev_number": p[5],
+                        "next_grade": p[6],
+                        "next_class": p[7],
+                        "next_number": p[8],
+                        "next_department": p[9],
+                        "change_type": p[10],
+                        "needs_review": bool(p[11]),
                         "is_confirmed": False,
                     }
                 )
@@ -225,8 +224,8 @@ class _PromotionCursor:
                 out.append(
                     {
                         "student_id": s["student_id"],
-                        "student_uid": s["student_uid"],
                         "name": s["name"],
+                        "email": s.get("email"),
                         "current_grade": r["grade"],
                         "current_class": r["class"],
                         "current_number": r["number"],
@@ -254,8 +253,8 @@ class _PromotionCursor:
                 out.append(
                     {
                         "student_id": s["student_id"],
-                        "student_uid": s["student_uid"],
                         "name": s["name"],
+                        "email": s.get("email"),
                         "uuid": s["uuid"],
                         "enrollment_status": s["enrollment_status"],
                         "admission_year": s["admission_year"],

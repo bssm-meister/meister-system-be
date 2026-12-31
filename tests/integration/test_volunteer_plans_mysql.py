@@ -67,8 +67,8 @@ async def test_mysql_plan_lifecycle_scope_concurrency_and_audit_rollback(redis_w
                 )
             for uid, class_no in zip(uuids[:2], [1, 2]):
                 await cur.execute(
-                    "INSERT INTO students (uuid, student_uid, admission_year, name, email) VALUES (%s, %s, 2025, %s, %s)",
-                    (uid, uid[:20], "Test Student", uid + "@example.invalid"),
+                    "INSERT INTO students (uuid, admission_year, name, email) VALUES (%s, 2025, %s, %s)",
+                    (uid, "Test Student", uid + "@example.invalid"),
                 )
                 students.append(cur.lastrowid)
                 await cur.execute(

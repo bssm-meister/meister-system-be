@@ -81,7 +81,7 @@ async def test_only_departures_are_queued_for_post_commit_revocation(kind, monke
     cur = AsyncMock()
     monkeypatch.setattr(promotions, "save_graduation", AsyncMock())
     item = {
-        "student_uid": "a",
+        "student_id": 1,
         "change_type": kind,
         "next_grade": 2,
         "next_class": 1,
@@ -89,7 +89,7 @@ async def test_only_departures_are_queued_for_post_commit_revocation(kind, monke
         "next_department": None,
     }
     _, pending = await promotions.apply_students(
-        cur, {"a": {"uuid": "s", "student_id": 1, "record_id": 1}}, [item], 2, 2027, 3, "admin"
+        cur, {1: {"uuid": "s", "student_id": 1, "record_id": 1}}, [item], 2, 2027, 3, "admin"
     )
     assert pending == (["s"] if kind in {"TRANSFER_OUT", "DROP_OUT"} else [])
 

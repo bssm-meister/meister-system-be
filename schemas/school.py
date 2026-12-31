@@ -36,8 +36,8 @@ NeisDiffStatus = Literal["NEW", "CHANGED", "MISMATCH", "UNCHANGED"]
 
 
 class NeisPreviewItem(StrictBaseModel):
-    student_uid: str
     id: str
+    email: str | None = None
     name: str
     grade: int
     class_no: int

@@ -165,8 +165,8 @@ def test_standard_template_backward_compatible_and_keeps_col_limit(tmp_path):
     p = tmp_path / "std.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.append(HEADERS[:6])
-    ws.append(["202600001", "CONF-1", "환경정화", "센터", date(2026, 5, 9), 2])
+    ws.append(HEADERS[:7])
+    ws.append(["1101", "홍길동", "CONF-1", "환경정화", "센터", date(2026, 5, 9), 2])
     wb.save(p)
     wb.close()
     total, valid, errors = parse_excel(p)
@@ -177,7 +177,7 @@ def test_standard_template_backward_compatible_and_keeps_col_limit(tmp_path):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.append((*HEADERS, "extra"))
-    ws.append(["u", "c", "t", "o", date(2026, 5, 9), 1, False, False, None, "bad"])
+    ws.append(["1101", "홍길동", "c", "t", "o", date(2026, 5, 9), 1, False, False, None, "bad"])
     wb.save(p_wide)
     wb.close()
     with pytest.raises(AppException):
@@ -189,8 +189,8 @@ def test_parse_excel_allows_over_15_cols_with_trailing_blanks_and_wide_neis(tmp_
     p_std_padded = tmp_path / "std_padded.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.append((*HEADERS[:6], None, None, None, None, None, None, None, None, None, None, None, None))
-    ws.append(["202600001", "CONF-2", "환경정화", "센터", date(2026, 5, 9), 2] + [None] * 12)
+    ws.append((*HEADERS[:7], None, None, None, None, None, None, None, None, None, None, None))
+    ws.append(["1101", "홍길동", "CONF-2", "환경정화", "센터", date(2026, 5, 9), 2] + [None] * 11)
     wb.save(p_std_padded)
     wb.close()
     total, valid, errors = parse_excel(p_std_padded)
@@ -216,7 +216,7 @@ def test_parse_excel_allows_over_15_cols_with_trailing_blanks_and_wide_neis(tmp_
     wb_std_ws = openpyxl.Workbook()
     ws_std_ws = wb_std_ws.active
     ws_std_ws.append(list(HEADERS))
-    ws_std_ws.append(["S20260001", "C-2", "환경 정화", "구청", date(2026, 4, 1), 2])
+    ws_std_ws.append(["1101", "홍길동", "C-2", "환경 정화", "구청", date(2026, 4, 1), 2])
     ws_std_ws.append(["   ", "", None])
     wb_std_ws.save(p_std_ws)
     wb_std_ws.close()
@@ -257,9 +257,8 @@ class NeisImportCursor(AwardCursor):
             ]
         elif "FROM JSON_TABLE" in norm and "DAY_KEY" in norm:
             for sid, day in json.loads(params[0]):
-                student = next(s for s in state.students if s["student_id"] == sid)
                 self._results.append(
-                    {"sid": sid, "day_key": date.fromisoformat(day), "student_uid": student["student_uid"], "hours": 0}
+                    {"sid": sid, "day_key": date.fromisoformat(day), "hours": 0}
                 )
         elif "SELECT FINGERPRINT FROM VOLUNTEER_IMPORT_ENTRIES" in norm:
             self._results = [
@@ -314,7 +313,6 @@ async def test_neis_preview_confirm_and_duplicate_detection(tmp_path, db_state, 
     db_state.students.append({
         "student_id": 515,
         "uuid": user_uuid,
-        "student_uid": "202601315",
         "name": "차한별",
         "enrollment_status": "ENROLLED",
         "is_deleted": False,

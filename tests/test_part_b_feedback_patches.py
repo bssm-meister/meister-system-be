@@ -165,7 +165,6 @@ async def test_item5_graduates_purge_cutoff_date_alias_and_future_guard(
         {
             "student_id": 881,
             "uuid": "88888888-8888-8888-8888-888888888881",
-            "student_uid": "S2022-881",
             "admission_year": 2022,
             "name": "기준일테스트생",
             "email": "grad881@bssm.hs.kr",

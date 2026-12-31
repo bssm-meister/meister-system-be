@@ -429,7 +429,6 @@ class InMemoryDBState:
             {
                 "student_id": 101,
                 "uuid": "33333333-3333-3333-3333-333333333333",
-                "student_uid": "20250201",
                 "admission_year": 2025,
                 "name": "홍길동",
                 "email": "student21@bssm.hs.kr",
@@ -440,7 +439,6 @@ class InMemoryDBState:
             {
                 "student_id": 102,
                 "uuid": "44444444-4444-4444-4444-444444444444",
-                "student_uid": "20250202",
                 "admission_year": 2025,
                 "name": "김타반",
                 "email": "student22@bssm.hs.kr",
@@ -870,10 +868,9 @@ class FakeCursor:
                 {
                     "student_id": new_id,
                     "uuid": params[0],
-                    "student_uid": params[1],
-                    "admission_year": params[2],
-                    "name": params[3],
-                    "email": params[4],
+                    "admission_year": params[1],
+                    "name": params[2],
+                    "email": params[3],
                     "enrollment_status": "ENROLLED",
                     "retention_until": None,
                     "is_deleted": False,
@@ -1309,8 +1306,6 @@ class FakeCursor:
             sid = int(params[0])
             for s in db.students:
                 if s["student_id"] == sid:
-                    if "STUDENT_UID = CONCAT" in norm_upper:
-                        s["student_uid"] = f"PURGED-{sid}"
                     s["name"] = f"파기완료_{sid}"
                     s["email"] = f"purged_{sid}@deleted.invalid"
                     s["is_deleted"] = True

@@ -159,8 +159,8 @@ async def test_preview_and_confirm_grades_creates_batch_and_skips_empty(monkeypa
     cur.lastrowid = 77
     cur.fetchall = AsyncMock(
         return_value=[
-            {"student_id": 101, "student_uid": "20261301", "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
-            {"student_id": 102, "student_uid": "20261302", "grade": 1, "class_no": 3, "number": 2, "name": "박지민"},
+            {"student_id": 101, "grade": 1, "class_no": 3, "number": 1, "name": "강승곤"},
+            {"student_id": 102, "grade": 1, "class_no": 3, "number": 2, "name": "박지민"},
         ]
     )
     cur.fetchone = AsyncMock(

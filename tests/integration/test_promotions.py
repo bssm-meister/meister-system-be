@@ -42,19 +42,19 @@ async def test_promotion_flow(mysql_conn, monkeypatch, redis_wrapper):
         )
         await cur.execute("INSERT INTO teachers(name,email) VALUES ('교사','teacher@example.org')")
         teacher = cur.lastrowid
-        await cur.execute("""INSERT INTO students(student_uid,uuid,name,email,admission_year)
-            VALUES ('001','s1','학생','s1@example.org',2026),('002',NULL,'졸업','s2@example.org',2024)""")
+        await cur.execute("""INSERT INTO students(uuid,name,email,admission_year)
+            VALUES ('s1','학생','s1@example.org',2026),(NULL,'졸업','s2@example.org',2024)""")
         await cur.execute(
             """INSERT INTO student_academic_records(student_id,year_id,grade,`class`,number)
-            SELECT student_id,%s,IF(student_uid='001',1,3),1,1 FROM students""",
+            SELECT student_id,%s,IF(email='s1@example.org',1,3),1,1 FROM students""",
             (year,),
         )
-        await cur.execute("SELECT student_id FROM students WHERE student_uid='002'")
+        await cur.execute("SELECT student_id FROM students WHERE email='s2@example.org'")
         graduate = (await cur.fetchone())["student_id"]
         await cur.execute("INSERT INTO users(uuid,id,password,role,is_deleted) VALUES ('s4','s4','unused',0,TRUE)")
         await cur.execute(
-            """INSERT INTO students(student_uid,uuid,name,email,admission_year)
-            VALUES ('004','s4','비활성','s4@example.org',2026)"""
+            """INSERT INTO students(uuid,name,email,admission_year)
+            VALUES ('s4','비활성','s4@example.org',2026)"""
         )
         await cur.execute(
             """INSERT INTO student_academic_records(student_id,year_id,grade,`class`,number)
@@ -76,7 +76,7 @@ async def test_promotion_flow(mysql_conn, monkeypatch, redis_wrapper):
                 (graduate, cur.lastrowid),
             )
         await cur.execute(
-            "INSERT INTO students(student_uid,name,email,admission_year) VALUES ('003','학생','new@example.org',2027)"
+            "INSERT INTO students(name,email,admission_year) VALUES ('학생','new@example.org',2027)"
         )
         newcomer = cur.lastrowid
     await mysql_conn.commit()
@@ -86,7 +86,7 @@ async def test_promotion_flow(mysql_conn, monkeypatch, redis_wrapper):
     async with mysql_conn.cursor() as cur:
         await cur.execute("SELECT year_id FROM academic_years WHERE year=2027")
         target = (await cur.fetchone())[0]
-        await cur.execute("SELECT COUNT(*) FROM promotion_batch_items WHERE student_uid='004'")
+        await cur.execute("SELECT COUNT(*) FROM promotion_batch_items WHERE student_name='비활성'")
         assert (await cur.fetchone())[0] == 0
         await cur.execute("SELECT description FROM merit_rules WHERE year_id=%s", (target,))
         assert await cur.fetchone() == ("특별 활동 기준",)
@@ -99,8 +99,8 @@ async def test_promotion_flow(mysql_conn, monkeypatch, redis_wrapper):
     with pytest.raises(AppException) as conflict:
         await promotions.prepare(*args, prep, None)
     assert conflict.value.status_code == 409
-    roster = {"001": RosterRow(student_uid="001", grade=2, class_no=3, number=4)}
-    roster["003"] = RosterRow(student_uid="003", grade=1, class_no=1, number=1)
+    roster = {(1, 1, 1): RosterRow(name="학생", current_grade=1, current_class=1, current_number=1, email="s1@example.org", grade=2, class_no=3, number=4)}
+    roster[(1, 1, 2)] = RosterRow(name="학생", current_grade=1, current_class=1, current_number=2, email="new@example.org", grade=1, class_no=1, number=1)
     first = await promotions.upload(*args, 2027, roster, None)
     upload = await promotions.upload(*args, 2027, roster, None)
     with pytest.raises(AppException) as stale:

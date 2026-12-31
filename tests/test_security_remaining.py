@@ -360,7 +360,6 @@ async def test_sec06_sec04_data03_sec11e_routes(
         {
             "student_id": 999,
             "uuid": "99999999-9999-9999-9999-999999999999",
-            "student_uid": "S2020-999",
             "admission_year": 2020,
             "name": "만료졸업생",
             "email": "expired999@bssm.hs.kr",

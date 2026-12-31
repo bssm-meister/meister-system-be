@@ -38,8 +38,7 @@ async def purge_expired_student_in_tx(
     await cur.execute(
         """
         UPDATE promotion_batch_items
-        SET student_name = CONCAT('파기완료_', COALESCE(student_id, batch_item_id)),
-            student_uid = CONCAT('PURGED-', COALESCE(student_id, batch_item_id))
+        SET student_name = CONCAT('파기완료_', COALESCE(student_id, batch_item_id))
         WHERE student_id = %s
         """,
         (sid,),
@@ -73,8 +72,7 @@ async def purge_expired_student_in_tx(
     await cur.execute(
         """
         UPDATE students
-        SET student_uid = CONCAT('PURGED-', student_id),
-            name = CONCAT('파기완료_', student_id),
+        SET name = CONCAT('파기완료_', student_id),
             email = CONCAT('purged_', student_id, '@deleted.invalid'),
             is_deleted = TRUE,
             retention_until = NULL

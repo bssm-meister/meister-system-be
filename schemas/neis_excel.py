@@ -9,7 +9,6 @@ from schemas.common import StrictBaseModel
 class AttendancePreviewItem(StrictBaseModel):
     row_number: int
     student_id: int
-    student_uid: str
     grade: int
     class_no: int
     number: int
@@ -94,7 +93,6 @@ class AttendanceConfirmResult(StrictBaseModel):
 class AttendanceRecordView(StrictBaseModel):
     attendance_id: int
     student_id: int
-    student_uid: str
     student_name: str
     year: int
     semester: int
@@ -135,7 +133,6 @@ class GradeSubjectScore(StrictBaseModel):
 
 class GradePreviewItem(StrictBaseModel):
     student_id: int
-    student_uid: str
     grade: int
     class_no: int
     number: int

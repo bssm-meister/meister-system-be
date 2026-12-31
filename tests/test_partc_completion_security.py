@@ -22,11 +22,11 @@ def make_book(path, *, formula=None, hyperlink=False, extra_sheet=False, headers
     w = openpyxl.Workbook()
     s = w.active
     s.append(headers)
-    s.append(["uid", "CERT", "title", "org", date(2035, 3, 5), 1, False, False, None])
+    s.append(["1101", "홍길동", "CERT", "title", "org", date(2035, 3, 5), 1, False, False, None])
     if formula:
-        s["C2"] = formula
+        s["D2"] = formula
     if hyperlink:
-        s["C2"].hyperlink = "https://example.invalid"
+        s["D2"].hyperlink = "https://example.invalid"
     if extra_sheet:
         w.create_sheet("hidden").sheet_state = "hidden"
     w.save(path)
@@ -49,7 +49,7 @@ def test_parser_sanitizes_text_and_masks_invalid_rows(tmp_path):
     total, valid, errors = parse_excel(p)
     assert total == 1 and not errors and valid[0][1].title == "'@cmd"
     w = openpyxl.load_workbook(p)
-    w.active["F2"] = 9
+    w.active["G2"] = 9
     w.save(p)
     w.close()
     total, valid, errors = parse_excel(p)
@@ -57,21 +57,21 @@ def test_parser_sanitizes_text_and_masks_invalid_rows(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "uid, confirmation, expected",
+    "student_num, confirmation, expected",
     [
-        (12345, 12345.0, ("12345", "12345")),
-        ("00123", "00001", ("00123", "00001")),
+        (1101, 12345.0, ("1101", "12345")),
+        ("10101", "00001", ("10101", "00001")),
         (1.5, 12345, None),
         (True, 12345, None),
-        (12345, 1234567890123456, None),
+        (1101, 1234567890123456, None),
     ],
 )
-def test_parser_normalizes_only_exact_numeric_identifiers(tmp_path, uid, confirmation, expected):
+def test_parser_normalizes_only_exact_numeric_identifiers(tmp_path, student_num, confirmation, expected):
     path = tmp_path / "ids.xlsx"
     make_book(path)
     wb = openpyxl.load_workbook(path)
-    wb.active["A2"] = uid
-    wb.active["B2"] = confirmation
+    wb.active["A2"] = student_num
+    wb.active["C2"] = confirmation
     wb.save(path)
     wb.close()
     total, valid, errors = parse_excel(path)
@@ -80,7 +80,7 @@ def test_parser_normalizes_only_exact_numeric_identifiers(tmp_path, uid, confirm
         assert not valid and errors == [{"row": 2, "reason": "INVALID_ROW"}]
     else:
         assert not errors
-        assert (valid[0][1].student_uid, valid[0][1].confirmation_number) == expected
+        assert (valid[0][1].student_number, valid[0][1].confirmation_number) == expected
 
 
 def test_excel_multipart_uses_only_the_upload_body_limit():

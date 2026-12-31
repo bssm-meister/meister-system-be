@@ -71,16 +71,16 @@ async def test_admin_workflows(mysql_conn, monkeypatch, tmp_path):
             (purged,),
         )
         await cur.execute(
-            """INSERT INTO students(uuid,student_uid,admission_year,name,email,is_deleted,enrollment_status)
-            VALUES(%s,'purged',2020,'파기완료','purged@deleted.invalid',1,'GRADUATED')""",
+            """INSERT INTO students(uuid,admission_year,name,email,is_deleted,enrollment_status)
+            VALUES(%s,2020,'파기완료','purged@deleted.invalid',1,'GRADUATED')""",
             (purged,),
         )
         await cur.execute("INSERT INTO academic_years(year,status,is_activated) VALUES(2026,'ACTIVE',TRUE)")
         year = cur.lastrowid
         await seed(cur, year)
-        await cur.execute("""INSERT INTO students(student_uid,admission_year,name,email,enrollment_status,graduated_at,retention_until)
-            VALUES ('old',2022,'졸업','old@example.org','GRADUATED',DATE(UTC_TIMESTAMP()+INTERVAL 9 HOUR),DATE(UTC_TIMESTAMP()+INTERVAL 9 HOUR)),
-            ('expired',2020,'만료','expired@example.org','GRADUATED',CURDATE()-INTERVAL 3 YEAR,CURDATE()-INTERVAL 1 YEAR)""")
+        await cur.execute("""INSERT INTO students(admission_year,name,email,enrollment_status,graduated_at,retention_until)
+            VALUES (2022,'졸업','old@example.org','GRADUATED',DATE(UTC_TIMESTAMP()+INTERVAL 9 HOUR),DATE(UTC_TIMESTAMP()+INTERVAL 9 HOUR)),
+            (2020,'만료','expired@example.org','GRADUATED',CURDATE()-INTERVAL 3 YEAR,CURDATE()-INTERVAL 1 YEAR)""")
         await mysql_conn.commit()
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -107,9 +107,9 @@ async def test_admin_workflows(mysql_conn, monkeypatch, tmp_path):
             await call("DELETE", "/admin/users/invitations/" + invites[0]["code"])
             columns = ["id", "name", "email"]
             data = excel(
-                columns + ["student_uid", "grade", "class_no", "number"],
-                ["s01", "학생", "a@example.org", "A001", 1, 1, 1],
-                ["s02", "학생", "b@example.org", "A002", 1, 2, 1],
+                columns + ["grade", "class_no", "number"],
+                ["s01", "학생", "a@example.org", 1, 1, 1],
+                ["s02", "학생", "b@example.org", 1, 2, 1],
             )
             teacher = excel(columns, ["t01", "교사", "t@example.org"])
             await call("POST", "/admin/users/batch/teachers", files={"file": ("t.xlsx", full_size_book(teacher))})
@@ -157,7 +157,7 @@ async def test_admin_workflows(mysql_conn, monkeypatch, tmp_path):
                 ids = {r["id"]: r["uuid"] for r in await cur.fetchall()}
                 user, other, t = ids["s01"], ids["s02"], ids["t01"]
                 await cur.execute("UPDATE users SET must_change_password=0")
-                await cur.execute("SELECT student_id FROM students WHERE student_uid='A001'")
+                await cur.execute("SELECT student_id FROM students WHERE email='a@example.org'")
                 sid = (await cur.fetchone())["student_id"]
                 await cur.execute(
                     """INSERT INTO teacher_yearly_assignments(teacher_id,year_id,position,grade,class)
@@ -433,13 +433,13 @@ async def test_departure_stops_sessions(mysql_conn, kind):
             await redis.sadd(f"user_refresh_jtis:{uid}", "test")
             await redis.setex(f"refresh_token:{uid}:test", 60, "test")
             await cur.execute(
-                "INSERT INTO students(student_uid,uuid,name,email,admission_year) VALUES(%s,%s,'전출',%s,2026)",
-                (uid[:20], uid, uid + "@example.org"),
+                "INSERT INTO students(uuid,name,email,admission_year) VALUES(%s,'전출',%s,2026)",
+                (uid, uid + "@example.org"),
             )
             sid = cur.lastrowid
             await mysql_conn.commit()
-            people = {"s": {"uuid": uid, "record_id": None, "student_id": sid}}
-            items = [{"student_uid": "S", "change_type": kind}]
+            people = {sid: {"uuid": uid, "record_id": None, "student_id": sid}}
+            items = [{"student_id": sid, "change_type": kind}]
             await mysql_conn.autocommit(False)
             _, departing = await apply_students(cur, people, items, 1, 2027, 1, uid)
             assert departing == [uid]

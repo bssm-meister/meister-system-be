@@ -27,10 +27,20 @@ from core.security_utils import (
 )
 from schemas.accounts import AccountRow, StudentRow
 from services.operations import operation, school_year
-from services.promotion_roster import HEADERS, IGNORED_PORTFOLIO_HEADERS
+from services.promotion_roster import IGNORED_PORTFOLIO_HEADERS
 
-COLUMNS = {**HEADERS, "아이디": "id", "이름": "name", "이메일": "email", "입학년도": "admission_year"}
-IGNORED_PORTFOLIO_PII_HEADERS = IGNORED_PORTFOLIO_HEADERS - {"이름"}
+COLUMNS = {
+    "아이디": "id",
+    "이름": "name",
+    "성명": "name",
+    "이메일": "email",
+    "학년": "grade",
+    "반": "class_no",
+    "번호": "number",
+    "학과": "department",
+    "입학년도": "admission_year",
+}
+IGNORED_PORTFOLIO_PII_HEADERS = IGNORED_PORTFOLIO_HEADERS
 MAX_BYTES = 2 * 1024 * 1024
 # Invalid bcrypt encoding. Only verified password recovery can set a usable password.
 INVITE_ONLY_MARKER = "!UNSET_INVITE_ONLY!"
@@ -55,7 +65,7 @@ def parse_accounts(data, student):
             keys = [COLUMNS.get(h, h) for h in raw_headers]
             portfolio_mode = (
                 student
-                and {"student_uid", "grade", "class_no", "number", "name"} <= set(keys)
+                and {"grade", "class_no", "number", "name"} <= set(keys)
                 and not ({"id", "email"} & set(keys))
             )
             effective_required = (required - {"id", "email"}) if portfolio_mode else required
@@ -84,27 +94,24 @@ def parse_accounts(data, student):
                     value = c.value.strip() if isinstance(c.value, str) else c.value
                     if isinstance(value, float) and value.is_integer():
                         value = int(value)
-                    if k in ("id", "student_uid") and type(value) is int:
+                    if k == "id" and type(value) is int:
                         value = str(value)
                     if k == "name" and isinstance(value, str):
                         value = strip_homonym_suffix(value)
                     values[k] = value
                 if portfolio_mode:
-                    raw_uid = values.get("student_uid")
-                    if isinstance(raw_uid, str) and raw_uid.strip():
-                        values["id"] = derive_student_placeholder_id(raw_uid)
-                        values["email"] = derive_student_placeholder_email(raw_uid)
+                    key = f"{values.get('grade', '')}-{values.get('class_no', '')}-{values.get('number', '')}"
+                    values["id"] = derive_student_placeholder_id(key)
+                    values["email"] = derive_student_placeholder_email(key)
                 elif not values.get("id") and isinstance(values.get("email"), str) and values["email"].strip():
                     values["id"] = derive_login_id_from_email(values["email"])
-                if student and not (isinstance(values.get("student_uid"), str) and values["student_uid"].strip()):
-                    values["student_uid"] = str(uuid4())
                 try:
                     row = model.model_validate(values)
                 except ValidationError as exc:
                     raise AppException(ErrorCode.INVALID_FILE_TYPE, f"{index}행의 등록 정보를 확인하세요.") from exc
                 unique = {("id", row.id.casefold()), ("email", row.email)}
                 if student:
-                    unique.update({("uid", row.student_uid.casefold()), (row.grade, row.class_no, row.number)})
+                    unique.add((row.grade, row.class_no, row.number))
                 if "id" not in keys and ("id", row.id.casefold()) in seen:
                     # Auto-derived login ID collision inside the same email-only batch: add a short random suffix.
                     base_id = row.id[:45]
@@ -114,7 +121,7 @@ def parse_accounts(data, student):
                     row = row.model_copy(update={"id": candidate})
                     unique = {("id", row.id.casefold()), ("email", row.email)}
                     if student:
-                        unique.update({("uid", row.student_uid.casefold()), (row.grade, row.class_no, row.number)})
+                        unique.add((row.grade, row.class_no, row.number))
                 if seen & unique:
                     raise AppException(ErrorCode.CONFLICT, f"{index}행에 중복된 계정 또는 학급 번호가 있습니다.")
                 seen.update(unique)
@@ -154,8 +161,6 @@ def student_mismatch_reason(current, record, row, year=None):
         return "재학/유급 상태가 아닌 학생입니다."
     if current["role"] != 0:
         return "학생 계정이 아닙니다."
-    if current["student_uid"].casefold() != row.student_uid.casefold():
-        return "학생고유번호가 일치하지 않습니다."
     if current["id"] != row.id:
         return "로그인 아이디가 기존 계정과 다릅니다."
     if (current["account_email"] or "").lower() != row.email:
@@ -177,10 +182,10 @@ def filter_roster_rows(rows, grade, class_no=None):
 
 async def place_student(cur, row, year, year_id, pw, sync):
     await cur.execute(
-        """SELECT s.student_id,s.student_uid,s.email,s.enrollment_status,s.is_deleted,
+        """SELECT s.student_id,s.email,s.enrollment_status,s.is_deleted,
         s.admission_year,u.id,u.role,u.email account_email,u.is_deleted disabled
-        FROM students s LEFT JOIN users u ON u.uuid=s.uuid WHERE s.student_uid=%s FOR UPDATE""",
-        (row.student_uid,),
+        FROM students s LEFT JOIN users u ON u.uuid=s.uuid WHERE s.email=%s FOR UPDATE""",
+        (row.email,),
     )
     current = await cur.fetchone()
     if current:
@@ -207,9 +212,9 @@ async def place_student(cur, row, year, year_id, pw, sync):
             raise AppException(ErrorCode.VALIDATION_ERROR)
         uid = await insert_student_account(cur, row, pw)
         await cur.execute(
-            """INSERT INTO students(uuid,student_uid,admission_year,name,email)
-            VALUES(%s,%s,%s,%s,%s)""",
-            (uid, row.student_uid, row.admission_year or year - row.grade + 1, row.name, row.email),
+            """INSERT INTO students(uuid,admission_year,name,email)
+            VALUES(%s,%s,%s,%s)""",
+            (uid, row.admission_year or year - row.grade + 1, row.name, row.email),
         )
         sid = cur.lastrowid
     await cur.execute(
@@ -233,12 +238,12 @@ async def import_accounts(actor, ip, data, year=None, sync=None, progress=None, 
         async with operation(actor, ip, "NEIS_MATCH", "STUDENT", year) as (_, cur):
             await school_year(cur, year)
             await cur.execute(
-                """SELECT s.student_uid FROM students s
-                JOIN JSON_TABLE(%s,'$[*]' COLUMNS(uid VARCHAR(30) PATH '$')) AS roster
-                ON s.student_uid=roster.uid COLLATE utf8mb4_unicode_ci""",
-                (json.dumps([row.student_uid for row in rows]),),
+                """SELECT s.email FROM students s
+                JOIN JSON_TABLE(%s,'$[*]' COLUMNS(email VARCHAR(255) PATH '$')) AS roster
+                ON s.email=roster.email COLLATE utf8mb4_unicode_ci""",
+                (json.dumps([row.email for row in rows]),),
             )
-            known = {r["student_uid"].casefold() for r in await cur.fetchall()}
+            known = {r["email"].lower() for r in await cur.fetchall()}
     if progress:
         await progress(0, len(rows))
     action = "NEIS_SYNC" if sync else "ACCOUNT_IMPORT"
@@ -294,7 +299,7 @@ async def import_accounts(actor, ip, data, year=None, sync=None, progress=None, 
             for row in rows:
                 if sync:
                     plain_pw = None
-                    pw_hash = None if row.student_uid.casefold() in known else INVITE_ONLY_MARKER
+                    pw_hash = None if row.email.lower() in known else INVITE_ONLY_MARKER
                     target_row = row
                 else:
                     plain_pw, pw_hash = prepared_passwords[row.email.lower()]
@@ -309,7 +314,6 @@ async def import_accounts(actor, ip, data, year=None, sync=None, progress=None, 
                             "name": target_row.name,
                             "initial_password": plain_pw,
                             "id": target_row.id,
-                            "student_uid": target_row.student_uid,
                         }
                     )
             await cur.execute(
@@ -345,7 +349,6 @@ async def import_accounts(actor, ip, data, year=None, sync=None, progress=None, 
                             "name": row.name,
                             "initial_password": plain_pw,
                             "id": row.id,
-                            "student_uid": None,
                         }
                     )
     if sync:

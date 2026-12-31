@@ -9,6 +9,7 @@ from asyncmy.errors import IntegrityError
 
 from core.audit import AuditAction, record_audit_log
 from core.exceptions import AppException, ErrorCode
+from core.name_utils import strip_homonym_suffix
 from schemas.common import KST, now_kst_iso
 from schemas.promotions import (
     ALL_DELEGATED_PERMISSIONS,
@@ -90,7 +91,7 @@ async def lock_years(cur, year, *, actor_uuid: str | None = None):
 
 async def students(cur, source, target):
     await cur.execute(
-        """SELECT s.student_id,s.student_uid,s.name,s.uuid,s.enrollment_status,
+        """SELECT s.student_id,s.name,s.email,s.uuid,s.enrollment_status,
         s.admission_year,r.grade,r.`class` AS class_no,r.number,r.department,r.record_status,r.record_id
         FROM students s LEFT JOIN users su ON su.uuid=s.uuid LEFT JOIN student_academic_records r ON r.student_id=s.student_id AND r.year_id=%s
         WHERE COALESCE(s.is_deleted,FALSE)=FALSE AND COALESCE(su.is_deleted,FALSE)=FALSE AND s.enrollment_status IN ('ENROLLED','RETAINED','LEAVE_OF_ABSENCE')
@@ -102,7 +103,7 @@ async def students(cur, source, target):
     await cur.execute("SELECT record_id FROM student_academic_records WHERE year_id=%s LIMIT 1 FOR UPDATE", (target,))
     if await cur.fetchone():
         raise AppException(ErrorCode.CONFLICT, "대상 연도에 학적이 이미 존재합니다.")
-    return {r["student_uid"].casefold(): r for r in rows}
+    return {int(r["student_id"]): r for r in rows}
 
 
 def fingerprint(people, keys):
@@ -119,7 +120,34 @@ async def upload(conn, actor, year, roster, ip):
     async with transaction(conn, actor, "PROMOTION_UPLOAD", year, ip, {"count": len(roster)}) as cur:
         source, target = await lock_years(cur, year, actor_uuid=actor.uuid)
         people = await students(cur, source, target)
-        keys = set(roster) | {k for k, v in people.items() if v["record_id"]}
+        by_seat_and_name: dict[tuple[int, int, int, str], list[int]] = {}
+        by_email_and_name: dict[tuple[str, str], list[int]] = {}
+        for sid, p in people.items():
+            norm_name = strip_homonym_suffix(p.get("name") or "")
+            if p.get("grade") is not None and p.get("class_no") is not None and p.get("number") is not None:
+                by_seat_and_name.setdefault((p["grade"], p["class_no"], p["number"], norm_name), []).append(sid)
+            if p.get("email"):
+                by_email_and_name.setdefault((p["email"].lower(), norm_name), []).append(sid)
+
+        matched_entries: dict[int, object] = {}
+        unmatched_entries: list[object] = []
+        for entry in roster.values():
+            norm_name = strip_homonym_suffix(entry.name)
+            candidates = by_seat_and_name.get(
+                (entry.current_grade, entry.current_class, entry.current_number, norm_name), []
+            )
+            if entry.email and candidates:
+                candidates = [
+                    sid for sid in candidates if (people[sid].get("email") or "").lower() == entry.email.lower()
+                ]
+            if not candidates and entry.email:
+                candidates = by_email_and_name.get((entry.email.lower(), norm_name), [])
+            if len(candidates) == 1 and candidates[0] not in matched_entries:
+                matched_entries[candidates[0]] = entry
+            else:
+                unmatched_entries.append(entry)
+
+        matched_sids = set(matched_entries) | {sid for sid, v in people.items() if v["record_id"]}
         await cur.execute(
             """UPDATE promotion_batches SET status='CANCELLED',teacher_mappings=NULL
             WHERE target_year_id=%s AND created_by=%s AND status='PREVIEW' AND roster_hash IS NOT NULL""",
@@ -128,21 +156,20 @@ async def upload(conn, actor, year, roster, ip):
         await cur.execute(
             """INSERT INTO promotion_batches
             (source_year_id,target_year_id,created_by,roster_hash,source_hash) VALUES (%s,%s,%s,%s,%s)""",
-            (source, target, actor.uuid, digest(token), fingerprint(people, keys)),
+            (source, target, actor.uuid, digest(token), fingerprint(people, matched_sids)),
         )
         batch = cur.lastrowid
         items = []
-        for key in sorted(keys):
-            person = people.get(key, {})
-            entry = roster.get(key)
-            change = classify(person.get("grade"), entry.grade if entry else None) if person else "UNMATCHED"
+        for sid in sorted(matched_sids):
+            person = people[sid]
+            entry = matched_entries.get(sid)
+            change = classify(person.get("grade"), entry.grade if entry else None)
             if person.get("enrollment_status") == "LEAVE_OF_ABSENCE" and not entry:
                 change = "LEAVE"
             items.append(
                 (
                     batch,
-                    person.get("student_id"),
-                    person["student_uid"] if person else entry.student_uid,
+                    sid,
                     person.get("name", "미매칭"),
                     person.get("grade"),
                     person.get("class_no"),
@@ -155,10 +182,27 @@ async def upload(conn, actor, year, roster, ip):
                     change != "PROMOTE" or person.get("enrollment_status") == "LEAVE_OF_ABSENCE",
                 )
             )
+        for entry in unmatched_entries:
+            items.append(
+                (
+                    batch,
+                    None,
+                    entry.name or "미매칭",
+                    entry.current_grade,
+                    entry.current_class,
+                    entry.current_number,
+                    entry.grade,
+                    entry.class_no,
+                    entry.number,
+                    entry.department,
+                    "UNMATCHED",
+                    True,
+                )
+            )
         await cur.executemany(
             """INSERT INTO promotion_batch_items
-            (batch_id,student_id,student_uid,student_name,prev_grade,prev_class,prev_number,next_grade,next_class,
-             next_number,next_department,change_type,needs_review) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (batch_id,student_id,student_name,prev_grade,prev_class,prev_number,next_grade,next_class,
+             next_number,next_department,change_type,needs_review) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             items,
         )
     return Uploaded(roster_token=token, parsed_students_count=len(roster))
@@ -174,7 +218,7 @@ async def template_students(conn) -> list[dict]:
         if not year_row:
             return []
         await cur.execute(
-            """SELECT s.student_uid, s.name, r.grade, r.`class` AS class_no, r.number, r.department
+            """SELECT s.name, s.email, r.grade, r.`class` AS class_no, r.number, r.department
             FROM student_academic_records r
             JOIN students s ON s.student_id = r.student_id
             LEFT JOIN users su ON su.uuid = s.uuid
@@ -207,7 +251,7 @@ async def source_roster(conn, target_year=None):
                 raise AppException(ErrorCode.NOT_FOUND, "이전 학년도를 찾을 수 없습니다.")
 
         await cur.execute(
-            """SELECT s.student_id,s.student_uid,s.name,
+            """SELECT s.student_id,s.name,s.email,
                r.grade AS current_grade,r.`class` AS current_class,r.number AS current_number,
                r.department,s.enrollment_status
             FROM students s
@@ -301,11 +345,10 @@ async def connected_upload(conn, actor, body, ip):
                     person.get("enrollment_status") == "LEAVE_OF_ABSENCE"
                 )
 
-            item_keys.add(person["student_uid"].casefold())
+            item_keys.add(sid)
             resolved_items.append(
                 (
                     sid,
-                    person["student_uid"],
                     person["name"],
                     prev_grade,
                     person.get("class_no"),
@@ -333,8 +376,8 @@ async def connected_upload(conn, actor, body, ip):
         batch = cur.lastrowid
         await cur.executemany(
             """INSERT INTO promotion_batch_items
-            (batch_id,student_id,student_uid,student_name,prev_grade,prev_class,prev_number,next_grade,next_class,
-             next_number,next_department,change_type,needs_review) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (batch_id,student_id,student_name,prev_grade,prev_class,prev_number,next_grade,next_class,
+             next_number,next_department,change_type,needs_review) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             [(batch, *row) for row in resolved_items],
         )
     return Uploaded(roster_token=token, parsed_students_count=len(resolved_items))
@@ -360,7 +403,7 @@ async def get_batch(cur, actor, year, token=None):
 
 async def load_items(cur, batch_id):
     await cur.execute(
-        """SELECT student_id,student_uid,student_name,prev_grade,prev_class,next_grade,next_class,
+        """SELECT student_id,student_name,prev_grade,prev_class,next_grade,next_class,
         next_number,next_department,change_type,needs_review FROM promotion_batch_items
         WHERE batch_id=%s ORDER BY batch_item_id FOR UPDATE""",
         (batch_id,),
@@ -564,7 +607,7 @@ async def apply_students(cur, people, items, target, target_year, batch_id, acto
     graduates = []
     day = datetime.now(KST).date().isoformat()
     for item in items:
-        person = people[item["student_uid"].casefold()]
+        person = people[int(item["student_id"])]
         sid, uid, kind = person["student_id"], person["uuid"], item["change_type"]
         _, record_status, enrollment = STATES[kind]
         if kind == "GRADUATE":
@@ -628,7 +671,7 @@ async def confirm(conn, actor, body, ip, *, redis):
         ):
             raise AppException(ErrorCode.VALIDATION_ERROR, "명단 검수를 완료하세요.")
         people = await students(cur, source, target)
-        keys = {i["student_uid"].casefold() for i in items} | {k for k, v in people.items() if v["record_id"]}
+        keys = {int(i["student_id"]) for i in items} | {k for k, v in people.items() if v["record_id"]}
         if fingerprint(people, keys) != batch["source_hash"]:
             raise AppException(ErrorCode.CONFLICT, "학적이 변경되었습니다. 명단을 다시 업로드하세요.")
         await ensure_ready(cur, target)

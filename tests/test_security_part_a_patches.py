@@ -333,7 +333,6 @@ async def test_patch4_purge_endpoints_rollback_db_and_skip_file_delete_on_audit_
         {
             "student_id": 777,
             "uuid": exp_uuid,
-            "student_uid": "S2020-777",
             "admission_year": 2020,
             "name": "롤백대상생",
             "email": "rollback777@bssm.hs.kr",

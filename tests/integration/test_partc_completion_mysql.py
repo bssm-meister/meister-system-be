@@ -76,11 +76,13 @@ async def env(monkeypatch, tmp_path):
             data = {"uuid": uid, "id": uid, "name": "Test", "role": role, "role_code": code, "year_id": yid}
             if role == "student":
                 await cur.execute(
-                    "INSERT INTO students(uuid,student_uid,admission_year,name,email) VALUES(%s,%s,2034,%s,%s)",
-                    (uid, uid[:20], "Test", uid + "@example.invalid"),
+                    "INSERT INTO students(uuid,admission_year,name,email) VALUES(%s,2034,%s,%s)",
+                    (uid, "Test", uid + "@example.invalid"),
                 )
                 data["student_id"] = int(cur.lastrowid)
-                data["student_uid"] = uid[:20]
+                data["grade"] = 2
+                data["class_no"] = index + 1
+                data["number"] = 1
                 await cur.execute(
                     "INSERT INTO student_academic_records(student_id,year_id,grade,`class`,number) VALUES(%s,%s,2,%s,1)",
                     (data["student_id"], yid, index + 1),
@@ -465,8 +467,8 @@ async def test_point_threshold_concurrency_dedup_and_audit_rollback(env):
 async def test_excel_preview_owner_once_duplicate_and_skip_errors(env):
     database, _, _, a, c, h, tmp = env
     rows = [
-        [a[0].student_uid, "CERT-1", "활동", "기관", "2035-03-06", 1, False, False, None],
-        ["missing-uid", "CERT-X", "활동", "기관", "2035-03-06", 1, False, False, None],
+        [f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "CERT-1", "활동", "기관", "2035-03-06", 1, False, False, None],
+        ["39999", "없는학생", "CERT-X", "활동", "기관", "2035-03-06", 1, False, False, None],
     ]
     large_workbook = io.BytesIO(workbook(rows))
     with ZipFile(large_workbook, "a") as archive:
@@ -474,13 +476,13 @@ async def test_excel_preview_owner_once_duplicate_and_skip_errors(env):
     data = large_workbook.getvalue()
     assert len(data) > 2 * 1024 * 1024
     assert (await upload(c, h, data, who=3)).status_code == 403
-    for uid in (a[1].student_uid, "missing-uid"):
-        denied = await upload(c, h, workbook([[uid, "CERT-X", "활동", "기관", "2035-03-06", 1]]), who=3)
-        assert denied.status_code == 403 and uid not in denied.text
+    for snum, sname in ((f"{a[1].grade}{a[1].class_no:02d}{a[1].number:02d}", a[1].name), ("39999", "없는학생")):
+        denied = await upload(c, h, workbook([[snum, sname, "CERT-X", "활동", "기관", "2035-03-06", 1]]), who=3)
+        assert denied.status_code == 403 and snum not in denied.text
     r = await upload(c, h, data)
     assert r.status_code == 200, r.text
     p = r.json()["data"]
-    assert p["valid_rows_count"] == p["error_rows_count"] == 1 and "student_uid" not in json.dumps(p["errors"])
+    assert p["valid_rows_count"] == p["error_rows_count"] == 1 and "student_number" not in json.dumps(p["errors"])
     token = p["preview_token"]
     path = "/api/v2/volunteer/records/upload-excel/confirm"
     assert (await c.post(path, headers=h(3), json={"preview_token": token, "skip_errors": True})).status_code == 403
@@ -513,8 +515,8 @@ async def test_excel_confirm_revalidates_atomic_budget_and_year(env):
     database, _, _, a, c, h, _ = env
     content = workbook(
         [
-            [a[0].student_uid, "CERT-A", "활동A", "기관", "2035-03-07", 1.5, False, False, None],
-            [a[0].student_uid, "CERT-B", "활동B", "기관", "2035-03-07", 1.5, False, False, None],
+            [f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "CERT-A", "활동A", "기관", "2035-03-07", 1.5, False, False, None],
+            [f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "CERT-B", "활동B", "기관", "2035-03-07", 1.5, False, False, None],
         ]
     )
     r = await upload(c, h, content, source="NEIS")
@@ -528,7 +530,7 @@ async def test_excel_confirm_revalidates_atomic_budget_and_year(env):
         h,
         workbook(
             [
-                [a[0].student_uid, "OTHER", "활동", "기관", "2035-03-07", 1, False, False, None],
+                [f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "OTHER", "활동", "기관", "2035-03-07", 1, False, False, None],
             ]
         ),
     )
@@ -543,7 +545,7 @@ async def test_excel_confirm_revalidates_atomic_budget_and_year(env):
         assert (await cur.fetchone())[0] == 1
     next_day = workbook(
         [
-            [a[0].student_uid, "NEXT", "활동", "기관", "2035-03-08", 1, False, False, None],
+            [f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "NEXT", "활동", "기관", "2035-03-08", 1, False, False, None],
         ]
     )
     r = await upload(c, h, next_day)
@@ -595,7 +597,7 @@ async def test_excel_concurrent_previews_dedup_and_confirmation_audit_rollback(e
     from services import volunteer_imports
 
     database, redis, _, a, c, h, _ = env
-    content = workbook([[a[0].student_uid, "STABLE-ID", "활동", "기관", "2035-03-05", 1, False, False, None]])
+    content = workbook([[f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "STABLE-ID", "활동", "기관", "2035-03-05", 1, False, False, None]])
     previews = [await upload(c, h, content) for _ in range(2)]
     tokens = [r.json()["data"]["preview_token"] for r in previews]
     async with database() as first, database() as second:
@@ -613,10 +615,10 @@ async def test_excel_concurrent_previews_dedup_and_confirmation_audit_rollback(e
         async with first.cursor() as cur:
             await cur.execute("SELECT COUNT(*) FROM volunteer_records WHERE student_id=%s", (a[0].student_id,))
             assert (await cur.fetchone())[0] == 1
-    changed = workbook([[a[0].student_uid, "STABLE-ID", "바뀐 제목", "다른 기관", "2035-03-07", 2, False, False, None]])
+    changed = workbook([[f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "STABLE-ID", "바뀐 제목", "다른 기관", "2035-03-07", 2, False, False, None]])
     r = await upload(c, h, changed)
     assert r.json()["data"]["valid_rows_count"] == 0, r.text
-    other = workbook([[a[0].student_uid, "STABLE-ID-2", "활동", "기관", "2035-03-06", 1, False, False, None]])
+    other = workbook([[f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, "STABLE-ID-2", "활동", "기관", "2035-03-06", 1, False, False, None]])
     token = (await upload(c, h, other)).json()["data"]["preview_token"]
     async with database() as conn, conn.cursor() as cur:
         await cur.execute("""CREATE TRIGGER partc_completion_audit_failure BEFORE INSERT ON system_audit_logs
@@ -714,7 +716,7 @@ async def test_import_multiple_dates_keeps_daily_budget_and_confirmation_numbers
     database, _, _, a, c, h, _ = env
     data = workbook(
         [
-            [a[0].student_uid, f"BATCH-{i}", "활동", "기관", day, 1, False, False, None]
+            [f"{a[0].grade}{a[0].class_no:02d}{a[0].number:02d}", a[0].name, f"BATCH-{i}", "활동", "기관", day, 1, False, False, None]
             for i, day in enumerate(("2035-03-05", "2035-03-05", "2035-03-06"))
         ]
     )

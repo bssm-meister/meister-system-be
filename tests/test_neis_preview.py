@@ -29,7 +29,7 @@ def make_xlsx(*rows) -> bytes:
     return stream.getvalue()
 
 
-HEADERS = ["아이디", "이름", "이메일", "학생고유번호", "학년", "반", "번호"]
+HEADERS = ["아이디", "이름", "이메일", "학년", "반", "번호"]
 
 
 def test_neis_preview_routes_registered_and_secured():
@@ -57,11 +57,11 @@ def test_neis_sync_dry_run_schema():
 async def test_preview_students_classifies_all_four_statuses(monkeypatch):
     xlsx = make_xlsx(
         HEADERS,
-        ["stu_same", "김동일", "same@bssm.hs.kr", "U001", 2, 1, 1],
-        ["stu_chg", "박개명", "chg@bssm.hs.kr", "U002", 2, 1, 2],
-        ["stu_mis", "최불일치", "mis@bssm.hs.kr", "U003", 2, 1, 3],
-        ["stu_new", "정신규", "new@bssm.hs.kr", "U004", 2, 1, 4],
-        ["stu_other_cls", "다른반", "other@bssm.hs.kr", "U999", 2, 2, 1],
+        ["stu_same", "김동일", "same@bssm.hs.kr", 2, 1, 1],
+        ["stu_chg", "박개명", "chg@bssm.hs.kr", 2, 1, 2],
+        ["stu_mis", "최불일치", "mis@bssm.hs.kr", 2, 1, 3],
+        ["stu_new", "정신규", "new@bssm.hs.kr", 2, 1, 4],
+        ["stu_other_cls", "다른반", "other@bssm.hs.kr", 2, 2, 1],
     )
     actor = SimpleNamespace(uuid=str(uuid4()), id="admin01", role="admin")
     import_called = AsyncMock()
@@ -71,10 +71,9 @@ async def test_preview_students_classifies_all_four_statuses(monkeypatch):
         def __init__(self):
             self._q = [
                 {"year_id": 10, "year": 2026, "status": "ACTIVE"},  # school_year
-                [  # students by uid
+                [  # students by email
                     {
                         "student_id": 1,
-                        "student_uid": "U001",
                         "name": "김동일",
                         "email": "same@bssm.hs.kr",
                         "enrollment_status": "ENROLLED",
@@ -87,7 +86,6 @@ async def test_preview_students_classifies_all_four_statuses(monkeypatch):
                     },
                     {
                         "student_id": 2,
-                        "student_uid": "U002",
                         "name": "박구명",
                         "email": "chg@bssm.hs.kr",
                         "enrollment_status": "ENROLLED",
@@ -100,7 +98,6 @@ async def test_preview_students_classifies_all_four_statuses(monkeypatch):
                     },
                     {
                         "student_id": 3,
-                        "student_uid": "U003",
                         "name": "최불일치",
                         "email": "mis@bssm.hs.kr",
                         "enrollment_status": "ENROLLED",
@@ -123,9 +120,9 @@ async def test_preview_students_classifies_all_four_statuses(monkeypatch):
                 ],
                 [],  # existing students by email
                 [  # active seats
-                    {"student_uid": "U001", "grade": 2, "class_no": 1, "number": 1},
-                    {"student_uid": "U002", "grade": 2, "class_no": 1, "number": 5},
-                    {"student_uid": "U003", "grade": 2, "class_no": 1, "number": 3},
+                    {"email": "same@bssm.hs.kr", "grade": 2, "class_no": 1, "number": 1},
+                    {"email": "chg@bssm.hs.kr", "grade": 2, "class_no": 1, "number": 5},
+                    {"email": "mis@bssm.hs.kr", "grade": 2, "class_no": 1, "number": 3},
                 ],
             ]
 
@@ -166,16 +163,16 @@ async def test_preview_students_classifies_all_four_statuses(monkeypatch):
         "mismatch_count": 1,
         "unchanged_count": 1,
     }
-    by_uid = {item.student_uid: item for item in validated.items}
-    assert by_uid["U001"].status == "UNCHANGED"
-    assert by_uid["U002"].status == "CHANGED"
-    assert by_uid["U002"].current_name == "박구명"
-    assert by_uid["U002"].current_number == 5
-    assert "이름 변경" in by_uid["U002"].reason and "번호 변경" in by_uid["U002"].reason
-    assert by_uid["U003"].status == "MISMATCH"
-    assert by_uid["U003"].reason is not None
-    assert by_uid["U004"].status == "NEW"
-    assert by_uid["U004"].current_grade is None
+    by_email = {item.email: item for item in validated.items}
+    assert by_email["same@bssm.hs.kr"].status == "UNCHANGED"
+    assert by_email["chg@bssm.hs.kr"].status == "CHANGED"
+    assert by_email["chg@bssm.hs.kr"].current_name == "박구명"
+    assert by_email["chg@bssm.hs.kr"].current_number == 5
+    assert "이름 변경" in by_email["chg@bssm.hs.kr"].reason and "번호 변경" in by_email["chg@bssm.hs.kr"].reason
+    assert by_email["mis@bssm.hs.kr"].status == "MISMATCH"
+    assert by_email["mis@bssm.hs.kr"].reason is not None
+    assert by_email["new@bssm.hs.kr"].status == "NEW"
+    assert by_email["new@bssm.hs.kr"].current_grade is None
 
 
 async def test_preview_class_students_db_only_and_inbox(monkeypatch, tmp_path):
@@ -188,8 +185,8 @@ async def test_preview_class_students_db_only_and_inbox(monkeypatch, tmp_path):
                 {"year_id": 10, "year": 2026, "status": "ACTIVE"},
                 [
                     {
-                        "student_uid": "U001",
                         "id": "student21",
+                        "email": "hong@bssm.hs.kr",
                         "name": "홍길동",
                         "grade": 2,
                         "class_no": 1,
@@ -223,7 +220,7 @@ async def test_preview_class_students_db_only_and_inbox(monkeypatch, tmp_path):
     assert model.items[0].current_name == "홍길동"
 
     # Now place inbox file -> roster_source="INBOX"
-    xlsx = make_xlsx(HEADERS, ["new21", "신입생", "new21@bssm.hs.kr", "U777", 2, 1, 2])
+    xlsx = make_xlsx(HEADERS, ["new21", "신입생", "new21@bssm.hs.kr", 2, 1, 2])
     (tmp_path / "2026.xlsx").write_bytes(xlsx)
 
     class InboxCursor:
@@ -262,7 +259,7 @@ async def test_preview_class_students_db_only_and_inbox(monkeypatch, tmp_path):
 async def test_preview_class_students_ignores_symlink(monkeypatch, tmp_path):
     monkeypatch.setattr(neis, "INBOX", tmp_path)
     real = tmp_path / "real.xlsx"
-    real.write_bytes(make_xlsx(HEADERS, ["s1", "가나다", "s1@bssm.hs.kr", "U1", 2, 1, 1]))
+    real.write_bytes(make_xlsx(HEADERS, ["s1", "가나다", "s1@bssm.hs.kr", 2, 1, 1]))
     (tmp_path / "2026.xlsx").symlink_to(real)
     assert neis.read_inbox_if_exists(2026) is None
 
@@ -270,8 +267,8 @@ async def test_preview_class_students_ignores_symlink(monkeypatch, tmp_path):
 async def test_preview_detects_seat_conflict_and_duplicate_login_for_new(monkeypatch):
     xlsx = make_xlsx(
         HEADERS,
-        ["dup_id", "신규A", "a@bssm.hs.kr", "UNEW1", 2, 1, 1],
-        ["ok_id", "신규B", "b@bssm.hs.kr", "UNEW2", 2, 1, 2],
+        ["dup_id", "신규A", "a@bssm.hs.kr", 2, 1, 1],
+        ["ok_id", "신규B", "b@bssm.hs.kr", 2, 1, 2],
     )
     actor = SimpleNamespace(uuid=str(uuid4()), id="admin01", role="admin")
 
@@ -282,7 +279,7 @@ async def test_preview_detects_seat_conflict_and_duplicate_login_for_new(monkeyp
                 [],  # by_uid
                 [{"id": "dup_id", "email": "other@bssm.hs.kr"}],  # existing login id
                 [],  # existing student emails
-                [{"student_uid": "UEXIST", "grade": 2, "class_no": 1, "number": 2}],  # seat 2 occupied
+                [{"email": "exist@bssm.hs.kr", "grade": 2, "class_no": 1, "number": 2}],  # seat 2 occupied
             ]
 
         async def execute(self, _sql, _params=()):

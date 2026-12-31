@@ -656,7 +656,6 @@ async def test_vuln12_pii_complete_purge_session_revoke_and_storage_gc_critical(
         {
             "student_id": 998,
             "uuid": exp_uuid,
-            "student_uid": "S2021-998",
             "admission_year": 2021,
             "name": "졸업만료생",
             "email": "grad998@bssm.hs.kr",
@@ -676,11 +675,9 @@ async def test_vuln12_pii_complete_purge_session_revoke_and_storage_gc_critical(
     )
     assert r_purge.status_code == 200
     purged_user = next(u for u in db_state.users if u["uuid"] == exp_uuid)
-    purged_stu = next(s for s in db_state.students if s["student_id"] == 998)
     assert purged_user["id"] == f"purged_{exp_uuid}"
     assert purged_user["password"] == "!PURGED!"
     assert purged_user["email"] is None
-    assert purged_stu["student_uid"] == "PURGED-998"
     assert not any(r["student_id"] == 998 for r in db_state.student_academic_records)
     assert await raw_redis.get(f"user_token_revoked_at:{exp_uuid}") is not None
 
