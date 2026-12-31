@@ -14,7 +14,7 @@ SourceType = Literal["1365", "NEIS"]
 
 
 class ImportRow(VerifiedExceptions):
-    student_uid: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30)]
+    student_uid: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]
     confirmation_number: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
     title: Title
     organization: Organization

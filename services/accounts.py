@@ -473,8 +473,10 @@ async def create_student(actor, ip, body):
     admission_year = body.admission_year or (body.target_year - body.grade + 1)
     if admission_year > body.target_year:
         raise AppException(ErrorCode.VALIDATION_ERROR, "입학년도는 대상 학년도보다 클 수 없습니다.")
-    email = body.email or derive_student_placeholder_email(body.student_uid)
-    base_id = body.id or (derive_login_id_from_email(body.email) if body.email else derive_student_placeholder_id(body.student_uid))
+    user_uuid = str(uuid4())
+    student_uid = (body.student_uid or "").strip() or str(uuid4())
+    email = body.email or derive_student_placeholder_email(student_uid)
+    base_id = body.id or (derive_login_id_from_email(body.email) if body.email else derive_student_placeholder_id(student_uid))
     issued_initial_password: str | None = None
     if body.initial_password is not None:
         ensure_password_complexity(body.initial_password, username=base_id, email=email)
@@ -484,12 +486,11 @@ async def create_student(actor, ip, body):
         pw_hash = await hash_password(issued_initial_password)
     else:
         pw_hash = INVITE_ONLY_MARKER
-    user_uuid = str(uuid4())
     details = {"target_year": body.target_year, "grade": body.grade, "class_no": body.class_no, "number": body.number}
-    async with operation(actor, ip, "CREATE_STUDENT_ACCOUNT", "STUDENT", body.student_uid, details) as (_, cur):
+    async with operation(actor, ip, "CREATE_STUDENT_ACCOUNT", "STUDENT", student_uid, details) as (_, cur):
         year_row = await school_year(cur, body.target_year, write=True)
         year_id = year_row["year_id"]
-        await cur.execute("SELECT student_id FROM students WHERE student_uid=%s LIMIT 1 FOR UPDATE", (body.student_uid,))
+        await cur.execute("SELECT student_id FROM students WHERE student_uid=%s LIMIT 1 FOR UPDATE", (student_uid,))
         if await cur.fetchone():
             raise AppException(ErrorCode.CONFLICT, "이미 등록된 학생고유번호입니다.")
         await cur.execute(
@@ -521,7 +522,7 @@ async def create_student(actor, ip, body):
         await cur.execute(
             """INSERT INTO students(uuid,student_uid,admission_year,name,email)
             VALUES(%s,%s,%s,%s,%s)""",
-            (user_uuid, body.student_uid, admission_year, clean_name, email),
+            (user_uuid, student_uid, admission_year, clean_name, email),
         )
         student_id = cur.lastrowid
         await cur.execute(
@@ -532,7 +533,7 @@ async def create_student(actor, ip, body):
     return {
         "user_uuid": user_uuid,
         "student_id": student_id,
-        "student_uid": body.student_uid,
+        "student_uid": student_uid,
         "id": login_id,
         "email": email,
         "name": clean_name,
