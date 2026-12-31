@@ -233,7 +233,9 @@ async def login(
 ) -> dict[str, Any]:
     """[AUTH-01] 사용자 로그인 (IP Rate Limit, DUMMY_HASH 타이밍 방어, Access+Refresh 발급)."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rate_limit:login:{client_ip}", limit=20, window_seconds=60)
+    await check_rate_limit(
+        redis, f"rate_limit:login:{client_ip}", limit=get_settings().RATE_LIMIT_LOGIN_IP, window_seconds=60
+    )
 
     identifier = req.username.strip()
     async with conn.cursor(**_cursor_kwargs()) as cur:
@@ -400,7 +402,9 @@ async def refresh_session(
 ) -> dict[str, Any]:
     """[AUTH-02] Refresh Token Rotation(RTR) 원자적 소비 및 재발급."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rate_limit:refresh:{client_ip}", limit=30, window_seconds=60)
+    await check_rate_limit(
+        redis, f"rate_limit:refresh:{client_ip}", limit=get_settings().RATE_LIMIT_REFRESH_IP, window_seconds=60
+    )
 
     payload = decode_token(req.refresh_token, TokenPurpose.REFRESH)
     user_uuid = str(payload["sub"])
@@ -602,7 +606,9 @@ async def send_otp(
 ) -> dict[str, Any]:
     """[AUTH-05] 이메일 OTP 6자리 인증번호 발송 (60초 쿨다운, IP 10회/분)."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rate_limit:otp:{client_ip}", limit=10, window_seconds=60)
+    await check_rate_limit(
+        redis, f"rate_limit:otp:{client_ip}", limit=get_settings().RATE_LIMIT_AUTH_IP, window_seconds=60
+    )
 
     email = req.email.strip().lower()
     if not validate_email_format(email):
@@ -812,7 +818,9 @@ async def verify_otp_code(
 ) -> dict[str, Any]:
     """[AUTH-06] 이메일 OTP 검증 (최대 5회 제한) 및 10분 1회성 토큰 발급."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rate_limit:otp_verify:{client_ip}", limit=10, window_seconds=60)
+    await check_rate_limit(
+        redis, f"rate_limit:otp_verify:{client_ip}", limit=get_settings().RATE_LIMIT_AUTH_IP, window_seconds=60
+    )
 
     email = req.email.strip().lower()
 
@@ -893,7 +901,9 @@ async def forgot_password(
 ) -> dict[str, Any]:
     """[AUTH-07] 1회성 reset_token 기반 비밀번호 재설정 및 전체 세션 무효화."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rate_limit:forgot_pw:{client_ip}", limit=10, window_seconds=60)
+    await check_rate_limit(
+        redis, f"rate_limit:forgot_pw:{client_ip}", limit=get_settings().RATE_LIMIT_AUTH_IP, window_seconds=60
+    )
 
     email = req.email.strip().lower()
     payload = decode_token(req.reset_token, TokenPurpose.RESET_PASSWORD)
@@ -1012,7 +1022,9 @@ async def register_with_invitation(
 ) -> dict[str, Any]:
     """[AUTH-08] 초대 코드 기반 회원가입 (Rate Limit, 1회성 가입 토큰 검증, 단일 MySQL 트랜잭션)."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rate_limit:register:{client_ip}", limit=10, window_seconds=60)
+    await check_rate_limit(
+        redis, f"rate_limit:register:{client_ip}", limit=get_settings().RATE_LIMIT_AUTH_IP, window_seconds=60
+    )
 
     email = req.email.strip().lower()
     if not validate_email_format(email):

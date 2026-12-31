@@ -420,7 +420,12 @@ async def download_with_ticket(
 ) -> StreamingResponse:
     """[STOR-03] IP Rate Limit + Redis Lua 원자적 1회 소비 티켓 검증 후 파일 스트리밍 다운로드."""
     client_ip = get_client_ip(request)
-    await check_rate_limit(redis, f"rl:upload_download:{client_ip}", limit=120, window_seconds=60)
+    await check_rate_limit(
+        redis,
+        f"rl:upload_download:{client_ip}",
+        limit=get_settings().RATE_LIMIT_UPLOAD_DOWNLOAD_IP,
+        window_seconds=60,
+    )
     ticket_data = await consume_download_ticket(redis, ticket, file_path)
     if ticket_data["file_path"].startswith("exports/"):
         await verify_export_session(redis, ticket, ticket_data, request)

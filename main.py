@@ -119,7 +119,12 @@ async def readiness_check(
     redis: StrictRedisWrapper = Depends(get_redis),
 ) -> dict[str, Any]:
     """MySQL 및 Redis 연결을 실제 점검하는 Readiness Probe 엔드포인트."""
-    await check_rate_limit(redis, f"rate_limit:health_ready:{get_client_ip(request)}", limit=60, window_seconds=60)
+    await check_rate_limit(
+        redis,
+        f"rate_limit:health_ready:{get_client_ip(request)}",
+        limit=get_settings().RATE_LIMIT_HEALTH_READY_IP,
+        window_seconds=60,
+    )
     try:
         async with acquire_db(acquire_timeout=2.0, request=request) as conn, conn.cursor() as cur:
             await cur.execute("SELECT 1")
