@@ -5,7 +5,7 @@ from asyncmy.cursors import DictCursor
 from core.authorization import authorize_point_mutation, authorize_student_access
 from core.exceptions import AppException, ErrorCode
 from schemas.points import PointBatchView, PointDeleted, PointView
-from services.merit_rules import validate_sign
+from services.merit_rules import rule_point_range, validate_sign
 from services.partd_dates import kst_today
 from services.point_alerts import send_thresholds
 from services.volunteer_access import lock_actor
@@ -93,10 +93,32 @@ def _authorize_point_grant_or_admin(actor) -> None:
         raise AppException(ErrorCode.FORBIDDEN)
 
 
+def _resolve_grant_points(rule, requested_points):
+    default_abs = abs(rule["default_points"])
+    if requested_points is None:
+        return default_abs
+    if requested_points == 0:
+        raise AppException(ErrorCode.VALIDATION_ERROR, "부여 점수는 0일 수 없습니다.")
+    req_abs = abs(requested_points)
+    if rule["type"] == "MERIT" and requested_points < 0:
+        raise AppException(ErrorCode.INVALID_POINT_SIGN)
+    spec = rule_point_range(rule["default_points"], rule.get("description"))
+    if spec is None:
+        if req_abs != default_abs:
+            raise AppException(ErrorCode.VALIDATION_ERROR, "고정 점수 규정은 점수를 변경할 수 없습니다.")
+        return default_abs
+    lo, hi, step = spec
+    if req_abs < lo or req_abs > hi:
+        raise AppException(ErrorCode.VALIDATION_ERROR, f"허용 점수 범위({lo:g}~{hi:g}점)를 벗어났습니다.")
+    if step > 0 and ((req_abs - lo) % step) != 0:
+        raise AppException(ErrorCode.VALIDATION_ERROR, f"점수는 {step:g}점 단위로 입력해야 합니다.")
+    return req_abs
+
+
 async def _load_grant_rule_and_verify_teacher(conn, actor, year_id, payload):
     async with conn.cursor(cursor=DictCursor) as cur:
         await cur.execute(
-            """SELECT rule_id,type,default_points,title,related_area FROM merit_rules
+            """SELECT rule_id,type,default_points,title,description,related_area FROM merit_rules
             WHERE year_id=%s AND rule_code=%s AND is_active=TRUE FOR SHARE""",
             (year_id, payload.rule_code),
         )
@@ -134,7 +156,7 @@ async def _insert_point_for_student(conn, actor, year_id, student_id, rule, payl
                 grade,
                 rule["rule_id"],
                 "+" if rule["type"] == "MERIT" else "-",
-                abs(rule["default_points"]),
+                _resolve_grant_points(rule, payload.points),
                 payload.reason,
                 rule["related_area"],
                 payload.occurred_at,
