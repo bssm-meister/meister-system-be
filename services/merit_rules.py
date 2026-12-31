@@ -1,5 +1,8 @@
 """연도별 생활규정. 삭제는 비활성화하며 기부여 내역은 변경하지 않습니다."""
 
+import re
+from decimal import Decimal
+
 from asyncmy.cursors import DictCursor
 from asyncmy.errors import IntegrityError
 
@@ -10,6 +13,34 @@ from services.volunteer_access import lock_actor
 from services.volunteer_audit import audit_plan
 from services.volunteer_db import plan_transaction
 from services.volunteer_plans import _active_year
+
+_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[~∼–]\s*(\d+(?:\.\d+)?)\s*점?")
+_EXTRA_RE = re.compile(r"최대\s*(\d+(?:\.\d+)?)\s*점\s*(?:까지)?\s*추가")
+_PER_PERIOD_RE = re.compile(r"교시당\s*(\d+(?:\.\d+)?)\s*점")
+
+
+def rule_point_range(default_points, description: str | None) -> tuple[Decimal, Decimal, Decimal] | None:
+    """description의 범위/추가/교시당 표기에서 (min_abs, max_abs, step_abs)를 반환합니다."""
+    if not description:
+        return None
+    base = abs(Decimal(str(default_points)))
+    if m := _RANGE_RE.search(description):
+        lo, hi = Decimal(m.group(1)), Decimal(m.group(2))
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo > 0 and hi > lo:
+            step = Decimal(1) if lo == int(lo) and hi == int(hi) else Decimal("0.5")
+            return (lo, hi, step)
+    if m := _EXTRA_RE.search(description):
+        extra = Decimal(m.group(1))
+        if extra > 0:
+            step = Decimal(1) if base == int(base) and extra == int(extra) else Decimal("0.5")
+            return (base, base + extra, step)
+    if m := _PER_PERIOD_RE.search(description):
+        unit = Decimal(m.group(1))
+        if unit > 0:
+            return (unit, unit * Decimal(10), unit)
+    return None
 
 
 def validate_sign(kind, points):

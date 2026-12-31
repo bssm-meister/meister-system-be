@@ -88,7 +88,7 @@ def _build_merit_prompts(year_num: int, extracted_text: str) -> tuple[str, str]:
         "규칙:\n"
         "- 상점은 type=\"MERIT\", points는 양수(예: 1, 2, 3), code는 \"M-01\", \"M-02\" 형식\n"
         "- 벌점은 type=\"DEMERIT\", points는 음수(예: -1, -2, -3, -5, -10), code는 \"D-01\", \"D-02\" 형식\n"
-        "- 점수 범위 표기(예: 1~2점, 1~5점, 3~5점)는 대표 기본점수(최소 또는 최대)를 points에 넣고 description에 범위를 적으세요.\n"
+        "- 점수 범위 표기(예: 1~2점, 1~5점, 3~5점), 추가 부여(예: 최대 5점 추가), 교시당 배점(예: 교시당 2점)은 대표 기본점수(최소값)를 points에 넣고 원문 표현을 그대로 description에 적으세요.\n"
         "- 선도위원회/기숙사위원회 즉시 회부 항목처럼 점수가 없는 항목은 warnings에 요약하고 rules에서 제외하거나 -10 등 대표값 없이 제외하세요.\n"
         "- related_area는 가능하면 \"인성/직업의식\"으로 두세요.\n"
         "- warnings에는 관리자 확인이 꼭 필요한 사항만 간결한 1문장씩 최대 5개 이내로 작성하세요."

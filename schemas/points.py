@@ -64,6 +64,7 @@ class PointCreate(StrictBaseModel):
     reason: Text
     occurred_at: date
     related_area: RelatedArea | None = None
+    points: Points | None = None
 
 
 class PointBatchCreate(StrictBaseModel):
@@ -72,6 +73,7 @@ class PointBatchCreate(StrictBaseModel):
     reason: Text
     occurred_at: date
     related_area: RelatedArea | None = None
+    points: Points | None = None
 
     @model_validator(mode="after")
     def unique_students(self):
