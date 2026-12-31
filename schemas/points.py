@@ -58,6 +58,14 @@ class RuleView(RuleCreate):
     year: int
 
 
+class RuleBatchDelete(StrictBaseModel):
+    rule_ids: list[Annotated[int, Field(gt=0, le=2147483647)]] = Field(min_length=1, max_length=500)
+
+
+class RuleBatchDeleteResult(StrictBaseModel):
+    deleted_count: int
+
+
 class PointCreate(StrictBaseModel):
     student_id: int = Field(gt=0, le=2147483647)
     rule_code: Code

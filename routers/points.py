@@ -18,6 +18,8 @@ from schemas.points import (
     PointPage,
     PointUpdate,
     PointView,
+    RuleBatchDelete,
+    RuleBatchDeleteResult,
     RuleCreate,
     RuleUpdate,
     RuleView,
@@ -80,6 +82,19 @@ async def update_rule(
 ):
     return SrFormat[RuleView].ok(
         data=await merit_rules.mutate_rule(conn, actor, rule_id=rule_id, payload=payload, request=request)
+    )
+
+
+@points_router.post("/merit/rules/batch-delete", response_model=SrFormat[RuleBatchDeleteResult])
+async def delete_rules_batch(
+    request: Request,
+    payload: RuleBatchDelete,
+    actor: Annotated[Actor, Depends(require_roles("admin"))],
+    conn: Db,
+    redis: Redis,
+):
+    return SrFormat[RuleBatchDeleteResult].ok(
+        data=await merit_rules.delete_rules_batch(conn, actor, payload.rule_ids, request=request)
     )
 
 

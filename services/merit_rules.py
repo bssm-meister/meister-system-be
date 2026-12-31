@@ -7,7 +7,7 @@ from asyncmy.cursors import DictCursor
 from asyncmy.errors import IntegrityError
 
 from core.exceptions import AppException, ErrorCode
-from schemas.points import RuleView
+from schemas.points import RuleBatchDeleteResult, RuleView
 from services.partc_scope import academic_year
 from services.volunteer_access import lock_actor
 from services.volunteer_audit import audit_plan
@@ -161,3 +161,30 @@ async def mutate_rule(conn, actor, *, payload=None, rule_id=None, delete=False, 
             },
         )
         return RuleView.model_validate(after)
+
+
+async def delete_rules_batch(conn, actor, rule_ids: list[int], *, request=None) -> RuleBatchDeleteResult:
+    if actor.role != "admin":
+        raise AppException(ErrorCode.FORBIDDEN)
+    unique_ids = list(dict.fromkeys(rule_ids))
+    if not unique_ids:
+        return RuleBatchDeleteResult(deleted_count=0)
+    async with plan_transaction(conn):
+        year = await _active_year(conn)
+        await lock_actor(conn, actor)
+        async with conn.cursor(cursor=DictCursor) as cur:
+            await cur.executemany(
+                "DELETE FROM merit_rules WHERE rule_id=%s AND year_id=%s",
+                [(rid, year["year_id"]) for rid in unique_ids],
+            )
+            deleted_count = int(cur.rowcount or 0)
+        await audit_plan(
+            conn,
+            actor,
+            "MERIT_RULE_BATCH_DELETE",
+            None,
+            request=request,
+            target_type="MERIT_RULE",
+            details={"requested_count": len(unique_ids), "deleted_count": deleted_count},
+        )
+        return RuleBatchDeleteResult(deleted_count=deleted_count)
