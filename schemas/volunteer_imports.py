@@ -39,7 +39,12 @@ class ImportRow(VerifiedExceptions):
             parsed = parse_student_number(self.student_number)
             if parsed is None:
                 raise ValueError("학번 형식을 확인하세요.")
-            if self.grade is not None and (self.grade, self.class_no, self.number) != parsed:
+            pg, pc, pn = parsed
+            if (
+                (self.grade is not None and self.grade != pg)
+                or (self.class_no is not None and self.class_no != pc)
+                or (self.number is not None and self.number != pn)
+            ):
                 raise ValueError("학번과 학년·반·번호가 일치하지 않습니다.")
             self.grade, self.class_no, self.number = parsed
         if self.grade is None or self.class_no is None or self.number is None:

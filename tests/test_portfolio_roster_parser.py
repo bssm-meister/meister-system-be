@@ -189,3 +189,49 @@ def test_parse_accounts_rejects_formula_in_ignored_portfolio_pii_and_unknown_col
             _make_xlsx([*headers, "임의열"], ["구민준", "공통과정", 1, 1, 1, "구부모", "s2026001", "s2026001@bssm.hs.kr", "x"]),
             student=True,
         )
+
+
+def test_parse_accounts_scopes_portfolio_placeholder_by_year():
+    headers = ["이름", "학과", "학년", "반", "번호"]
+    row = ["구민준", "공통과정", 1, 1, 1]
+    parsed_2026 = parse_accounts(_make_xlsx(headers, row), student=True, year=2026)
+    parsed_2027 = parse_accounts(_make_xlsx(headers, row), student=True, year=2027)
+    assert parsed_2026[0].id == "pre_2026-1-1-1"
+    assert parsed_2026[0].email == "pending-2026-1-1-1@pending.local"
+    assert parsed_2027[0].id == "pre_2027-1-1-1"
+    assert parsed_2027[0].email == "pending-2027-1-1-1@pending.local"
+    assert parsed_2026[0].email != parsed_2027[0].email
+
+
+def test_student_number_cross_checks_partial_seat_fields():
+    from datetime import date
+    from decimal import Decimal
+
+    from pydantic import ValidationError
+
+    from schemas.promotions import RosterRow
+    from schemas.volunteer_imports import ImportRow
+
+    with pytest.raises(ValidationError):
+        RosterRow(
+            name="홍길동",
+            student_number="1101",
+            current_class=2,
+            current_number=9,
+            grade=2,
+            class_no=1,
+            number=1,
+        )
+    with pytest.raises(ValidationError):
+        ImportRow(
+            name="홍길동",
+            student_number="1101",
+            class_no=2,
+            number=9,
+            confirmation_number="C1",
+            title="봉사",
+            organization="기관",
+            activity_date=date(2026, 3, 2),
+            approved_hours=Decimal("1.0"),
+        )
+
