@@ -107,7 +107,7 @@ class Settings(BaseModel):
     DATABASE_PASSWORD: str = ""
     DATABASE_CHARSET: str = "utf8mb4"
     DATABASE_POOL_MIN: int = 2
-    DATABASE_POOL_MAX: int = 15
+    DATABASE_POOL_MAX: int = 30
     DATABASE_SSL_MODE: str = "disabled"
     DATABASE_SSL_CA: str = ""
 
@@ -115,7 +115,7 @@ class Settings(BaseModel):
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_PASSWORD: str = ""
     REDIS_SSL_CA: str = ""
-    REDIS_POOL_MAX: int = 25
+    REDIS_POOL_MAX: int = 50
     REDIS_SOCKET_TIMEOUT: float = 3.0
     REDIS_SOCKET_CONNECT_TIMEOUT: float = 2.0
 
@@ -129,6 +129,13 @@ class Settings(BaseModel):
     ADMIN_ALLOWED_IPS: list[str] = Field(default_factory=list)
     AUDIT_HMAC_KEY: str = ""
     ADMIN_REGISTRATION_CODE: str = ""
+
+    # IP Rate Limits (requests / 60s; sized for school shared NAT IP with 250+ concurrent users)
+    RATE_LIMIT_LOGIN_IP: int = 600
+    RATE_LIMIT_REFRESH_IP: int = 1000
+    RATE_LIMIT_AUTH_IP: int = 200
+    RATE_LIMIT_UPLOAD_DOWNLOAD_IP: int = 1000
+    RATE_LIMIT_HEALTH_READY_IP: int = 240
 
     # Email / OTP
     EMAIL_PROVIDER: str = "console"
@@ -323,13 +330,13 @@ def load_settings(env: Mapping[str, str] | None = None, *, validate: bool = True
         DATABASE_PASSWORD=source.get("DATABASE_PASSWORD") or "",
         DATABASE_CHARSET=(source.get("DATABASE_CHARSET") or "utf8mb4").strip(),
         DATABASE_POOL_MIN=_parse_int(source.get("DATABASE_POOL_MIN"), 2),
-        DATABASE_POOL_MAX=_parse_int(source.get("DATABASE_POOL_MAX"), 15),
+        DATABASE_POOL_MAX=_parse_int(source.get("DATABASE_POOL_MAX"), 30),
         DATABASE_SSL_MODE=(source.get("DATABASE_SSL_MODE") or "disabled").strip().lower(),
         DATABASE_SSL_CA=(source.get("DATABASE_SSL_CA") or "").strip(),
         REDIS_URL=(source.get("REDIS_URL") or "redis://localhost:6379/0").strip(),
         REDIS_PASSWORD=source.get("REDIS_PASSWORD") or "",
         REDIS_SSL_CA=(source.get("REDIS_SSL_CA") or "").strip(),
-        REDIS_POOL_MAX=_parse_int(source.get("REDIS_POOL_MAX"), 25),
+        REDIS_POOL_MAX=_parse_int(source.get("REDIS_POOL_MAX"), 50),
         REDIS_SOCKET_TIMEOUT=_parse_float(source.get("REDIS_SOCKET_TIMEOUT"), 3.0),
         REDIS_SOCKET_CONNECT_TIMEOUT=_parse_float(source.get("REDIS_SOCKET_CONNECT_TIMEOUT"), 2.0),
         JWT_SECRET_KEY=raw_jwt_secret,
@@ -341,6 +348,11 @@ def load_settings(env: Mapping[str, str] | None = None, *, validate: bool = True
         ADMIN_ALLOWED_IPS=_parse_csv(source.get("ADMIN_ALLOWED_IPS"), []),
         AUDIT_HMAC_KEY=(source.get("AUDIT_HMAC_KEY") or "").strip(),
         ADMIN_REGISTRATION_CODE=(source.get("ADMIN_REGISTRATION_CODE") or "").strip(),
+        RATE_LIMIT_LOGIN_IP=_parse_int(source.get("RATE_LIMIT_LOGIN_IP"), 600),
+        RATE_LIMIT_REFRESH_IP=_parse_int(source.get("RATE_LIMIT_REFRESH_IP"), 1000),
+        RATE_LIMIT_AUTH_IP=_parse_int(source.get("RATE_LIMIT_AUTH_IP"), 200),
+        RATE_LIMIT_UPLOAD_DOWNLOAD_IP=_parse_int(source.get("RATE_LIMIT_UPLOAD_DOWNLOAD_IP"), 1000),
+        RATE_LIMIT_HEALTH_READY_IP=_parse_int(source.get("RATE_LIMIT_HEALTH_READY_IP"), 240),
         EMAIL_PROVIDER=(source.get("EMAIL_PROVIDER") or "console").strip().lower(),
         SMTP_HOST=(source.get("SMTP_HOST") or "smtp.gmail.com").strip(),
         SMTP_PORT=_parse_int(source.get("SMTP_PORT"), 587),
